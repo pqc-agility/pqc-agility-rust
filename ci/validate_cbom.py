@@ -1,20 +1,21 @@
 """Validates CycloneDX 1.6 documents against the official schema (tag 1.6.1, checked by hash).
 
-Usage: python ci/validate_cbom.py <schema folder> <document>...
-Needs `jsonschema`. The schema files are downloaded into the folder when they are missing.
+Usage: python ci/validate_cbom.py <document>...
+Needs `jsonschema`. The schema files are kept in ci/cyclonedx-1.6.1 (see its README); nothing is
+downloaded.
 """
 
 import hashlib
 import json
 import pathlib
 import sys
-import urllib.request
 
 from jsonschema import Draft7Validator, FormatChecker
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT7
 
-BASE = "https://raw.githubusercontent.com/CycloneDX/specification/8a27bfd1be5be0dcb2c208a34d2f4fa0b6d75bd7/schema/"
+# Copies from github.com/CycloneDX/specification at 8a27bfd1be5be0dcb2c208a34d2f4fa0b6d75bd7 (1.6.1).
+FOLDER = pathlib.Path(__file__).resolve().parent / "cyclonedx-1.6.1"
 SCHEMAS = {
     "bom-1.6.schema.json": "efc54d749e32a6e16abd19394b80b4c67d846e12c782e04505130375f94ea541",
     "spdx.schema.json": "c41917196639055e9f9670811bac23ef777732144f3ff5a2f39686f61580dbe6",
@@ -22,21 +23,15 @@ SCHEMAS = {
 }
 
 
-def load(folder: pathlib.Path, name: str) -> dict:
-    path = folder / name
-    if not path.exists():
-        with urllib.request.urlopen(BASE + name, timeout=30) as r:  # noqa: S310 (fixed https URL)
-            path.write_bytes(r.read())
-    data = path.read_bytes()
+def load(name: str) -> dict:
+    data = (FOLDER / name).read_bytes()
     if hashlib.sha256(data).hexdigest() != SCHEMAS[name]:
         sys.exit(f"{name}: unexpected SHA-256")
     return json.loads(data)
 
 
 def main() -> None:
-    folder = pathlib.Path(sys.argv[1])
-    folder.mkdir(parents=True, exist_ok=True)
-    schemas = {n: load(folder, n) for n in SCHEMAS}
+    schemas = {n: load(n) for n in SCHEMAS}
     registry = Registry().with_resources(
         (uri, Resource.from_contents(s, default_specification=DRAFT7))
         for n, s in schemas.items()
@@ -45,10 +40,10 @@ def main() -> None:
     validator = Draft7Validator(
         schemas["bom-1.6.schema.json"], registry=registry, format_checker=FormatChecker()
     )
-    if len(sys.argv) < 3:
+    if len(sys.argv) < 2:
         sys.exit("no documents given")
     failed = False
-    for doc in sys.argv[2:]:
+    for doc in sys.argv[1:]:
         bom = json.loads(pathlib.Path(doc).read_text(encoding="utf-8"))
         errors = list(validator.iter_errors(bom))
         for e in errors[:20]:
