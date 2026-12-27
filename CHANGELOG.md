@@ -7,6 +7,8 @@ says what to check when you update.
 
 ## [Unreleased]
 
+## [0.1.0-beta.8] - 2026-12-27
+
 ### Changed
 - The specification pin includes the C ABI contract for language packages (interface contracts,
   Section 4.6) and its shared tests (`binding-requests-v1`, `json-text-v1`). The library itself is
@@ -78,7 +80,8 @@ says what to check when you update.
 
 First public beta.
 
-[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.7...HEAD
+[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.8...HEAD
+[0.1.0-beta.8]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.7...v0.1.0-beta.8
 [0.1.0-beta.7]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.6...v0.1.0-beta.7
 [0.1.0-beta.6]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.5...v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.4...v0.1.0-beta.5
