@@ -1117,3 +1117,39 @@ fn security_categories_and_profile_minimums() {
             .all(|f| f.finding_type != FindingType::BelowMinimumSecurityCategory)
     );
 }
+
+/// `json-text-v1`: how the strict reader reads each request text (the C ABI parses requests with
+/// it). The texts were recorded from the core over its C ABI; this keeps the reader and the
+/// vectors in step.
+#[test]
+fn json_text_suite() {
+    use pqc_agility_core::json::{StrictJsonError, from_str_strict};
+    let doc = load("json-text-v1.json");
+    let texts = doc["texts"].as_array().unwrap();
+    assert!(texts.len() >= 79, "the suite lists every text");
+    for t in texts {
+        let text = match t.get("text") {
+            Some(s) => s.as_str().unwrap().to_owned(),
+            None => {
+                let n = &t["nested"];
+                let depth = usize::try_from(n["depth"].as_u64().unwrap()).unwrap();
+                match n["kind"].as_str().unwrap() {
+                    "arrays" => format!("{}{}", "[".repeat(depth), "]".repeat(depth)),
+                    "objects" => format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth)),
+                    k => panic!("unknown nesting kind {k}"),
+                }
+            }
+        };
+        let got = match from_str_strict(&text) {
+            Ok(_) => "parsed",
+            Err(StrictJsonError::Syntax) => "not_json",
+            Err(StrictJsonError::DuplicateKey) => "duplicate_name",
+        };
+        assert_eq!(
+            got,
+            t["core"].as_str().unwrap(),
+            "{}",
+            text.chars().take(60).collect::<String>()
+        );
+    }
+}
