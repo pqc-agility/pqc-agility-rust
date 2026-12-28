@@ -7,6 +7,10 @@ says what to check when you update.
 
 ## [Unreleased]
 
+## [0.1.0-beta.10] - 2026-12-28
+
+Before updating, run the schema upgrade `2026-12-inventory-connections.sql` (see Changed).
+
 ### Changed
 - **The provisioning and erasure parts may run without a `secrets` section.** A part used only for
   policy administration (assigning profiles, importing a policy pack, evaluating policy, exporting
@@ -146,7 +150,8 @@ says what to check when you update.
 
 First public beta.
 
-[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.9...HEAD
+[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.10...HEAD
+[0.1.0-beta.10]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.9...v0.1.0-beta.10
 [0.1.0-beta.9]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.8...v0.1.0-beta.9
 [0.1.0-beta.8]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.7...v0.1.0-beta.8
 [0.1.0-beta.7]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.6...v0.1.0-beta.7
