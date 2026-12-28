@@ -23,7 +23,9 @@
 //! The types of the core library are re-exported: [`Engine`], [`FieldContext`], [`Binding`],
 //! and the provisioning requests.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use pqc_agility_core::chain::{ConnectionTls, ProviderChain, TlsOffer};
 use pqc_agility_core::checkpoint::{AuditCheckpoint, CheckpointSigner};
@@ -90,6 +92,98 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// When this process last recorded each provider inventory (its database and what was observed).
+/// The same inventory is written again only after an hour, as the database refreshes an unchanged
+/// row at most hourly too; an engine opened for every request then costs no extra write.
+static INVENTORY_RECORDED: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+const INVENTORY_REFRESH: Duration = Duration::from_secs(3600);
+
+/// Records the provider inventory unless this process recorded the same one within the hour. A
+/// failure does not stop the engine, as the inventory is evidence and not a protection: it writes
+/// one JSON line to standard error instead (`inventory_not_recorded`).
+fn record_inventory_once(
+    key: String,
+    part: &str,
+    write: impl FnOnce() -> std::result::Result<u64, StoreError>,
+) {
+    let now = Instant::now();
+    let recent = INVENTORY_RECORDED.lock().is_ok_and(|m| {
+        m.get(&key)
+            .is_some_and(|t| now.saturating_duration_since(*t) < INVENTORY_REFRESH)
+    });
+    if recent {
+        return;
+    }
+    match write() {
+        Ok(_) => {
+            if let Ok(mut m) = INVENTORY_RECORDED.lock() {
+                if m.len() >= 1024 {
+                    m.clear();
+                }
+                m.insert(key, now);
+            }
+        }
+        Err(e) => warn_line(&inventory_warning(part, &Error::from(e))),
+    }
+}
+
+/// The `inventory_not_recorded` line: the reason code and the store's message (no secrets).
+fn inventory_warning(part: &str, e: &Error) -> String {
+    serde_json::json!({
+        "pqca_warning": "inventory_not_recorded",
+        "part": part,
+        "reason": e.reason,
+        "message": format!("the provider inventory was not recorded: {}", e.message),
+    })
+    .to_string()
+}
+
+/// Writes one line to standard error (the application's logs, Twelve-Factor). A closed or broken
+/// standard error is ignored: a warning must never stop a part from opening.
+fn warn_line(line: &str) {
+    use std::io::Write as _;
+    if writeln!(std::io::stderr().lock(), "{line}").is_err() {
+        // Nothing else can be done with a warning that cannot be written.
+    }
+}
+
+/// Unicode format characters (category Cf), such as bidirectional overrides and zero-width
+/// characters: refused, like control characters, in names that reach logs and the CBOM.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0xAD | 0x600..=0x605
+            | 0x61C
+            | 0x6DD
+            | 0x70F
+            | 0x890..=0x891
+            | 0x8E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// A name for logs and the CBOM: trimmed, 1 to `max` characters, no control or format characters.
+fn clean_name(v: &str, max: usize) -> Option<String> {
+    let v = v.trim();
+    (!v.is_empty()
+        && v.chars().count() <= max
+        && !v.chars().any(|c| c.is_control() || is_format_char(c)))
+    .then(|| v.to_owned())
+}
 
 impl From<StoreError> for Error {
     fn from(e: StoreError) -> Self {
@@ -533,13 +627,9 @@ impl Deployment {
     }
 
     /// Writes [`Self::tls12_warnings`] to standard error, so the opt-out stays visible in the logs.
-    #[allow(
-        clippy::print_stderr,
-        reason = "a startup warning the application's log collection receives (Twelve-Factor logs)"
-    )]
     fn warn_tls12(&self, part: &str) {
         for line in self.tls12_warnings(part) {
-            eprintln!("{line}");
+            warn_line(&line);
         }
     }
 
@@ -547,11 +637,7 @@ impl Deployment {
     /// `HOSTNAME`, else `COMPUTERNAME`, else the Linux host name. Refused in the production
     /// profile when none is set; `development` in the development profile.
     fn node_id(&self) -> Result<String> {
-        let valid = |v: String| {
-            let v = v.trim().to_owned();
-            (!v.is_empty() && v.chars().count() <= 200 && !v.chars().any(char::is_control))
-                .then_some(v)
-        };
+        let valid = |v: String| clean_name(&v, 200);
         let named = format!("{}_NODE_ID", self.database_prefix);
         if let Ok(v) = std::env::var(&named) {
             return valid(v)
@@ -758,14 +844,9 @@ impl Deployment {
 
         let language_runtime = match cfg(opt_str(&c, "language_runtime"))? {
             None => "Rust".to_owned(),
-            Some(v)
-                if !v.trim().is_empty()
-                    && v.chars().count() <= 100
-                    && !v.chars().any(char::is_control) =>
-            {
-                v.trim().to_owned()
+            Some(v) => {
+                clean_name(v, 100).ok_or_else(|| Error::config("language_runtime is invalid"))?
             }
-            Some(_) => return Err(Error::config("language_runtime is invalid")),
         };
 
         let provisioning = c.get("provisioning").cloned().unwrap_or(Value::Null);
@@ -1114,14 +1195,25 @@ impl FromConfig for Engine {
                 &cfg,
                 secrets.clone(),
             )?);
-            store.record_inventory(
-                &chain,
-                &inventory,
-                &service,
-                &node_id,
-                &d.language_runtime,
-                &d.connections(),
-            )?;
+            let key = format!(
+                "postgres|{}|{}|{}|{}|{service}|{node_id}|{}|{}|{inventory:?}",
+                cfg.host,
+                cfg.port,
+                cfg.database,
+                cfg.keys_schema,
+                d.language_runtime,
+                ConnectionTls::list_json(&d.connections()),
+            );
+            record_inventory_once(key, "engine", || {
+                store.record_inventory(
+                    &chain,
+                    &inventory,
+                    &service,
+                    &node_id,
+                    &d.language_runtime,
+                    &d.connections(),
+                )
+            });
             let (subject, wire) = ports(store.clone(), &secrets)?;
             (store.clone(), secrets, store, subject, wire)
         } else {
@@ -1139,14 +1231,24 @@ impl FromConfig for Engine {
                 &cfg,
                 secrets.clone(),
             ));
-            store.record_inventory(
-                &chain,
-                &inventory,
-                &service,
-                &node_id,
-                &d.language_runtime,
-                &d.connections(),
-            )?;
+            let key = format!(
+                "mysql|{}|{}|{}|{service}|{node_id}|{}|{}|{inventory:?}",
+                cfg.host,
+                cfg.port,
+                cfg.keys_schema,
+                d.language_runtime,
+                ConnectionTls::list_json(&d.connections()),
+            );
+            record_inventory_once(key, "engine", || {
+                store.record_inventory(
+                    &chain,
+                    &inventory,
+                    &service,
+                    &node_id,
+                    &d.language_runtime,
+                    &d.connections(),
+                )
+            });
             let (subject, wire) = ports(store.clone(), &secrets)?;
             (store.clone(), secrets, store, subject, wire)
         };
@@ -1797,8 +1899,72 @@ mod inventory_tests {
             with(r#""Python 3.14.2""#).unwrap().language_runtime,
             "Python 3.14.2"
         );
-        for bad in [r#""""#, r#""a\nb""#, "3"] {
+        // Control and format characters (a bidirectional override, a zero-width space) are refused.
+        for bad in [
+            r#""""#,
+            r#""a\nb""#,
+            "3",
+            r#""Rust\u202e""#,
+            r#""Ru\u200bst""#,
+        ] {
             assert_eq!(with(bad).unwrap_err().reason, "invalid_config", "{bad}");
         }
+    }
+
+    #[test]
+    fn names_refuse_format_characters() {
+        assert_eq!(clean_name("  node-1 ", 200).as_deref(), Some("node-1"));
+        assert_eq!(clean_name("nœud-1", 200).as_deref(), Some("nœud-1"));
+        for bad in [
+            "",
+            " ",
+            "a\u{202e}b",
+            "a\u{2066}b",
+            "\u{feff}a",
+            "a\u{e0041}",
+            "a\tb",
+        ] {
+            assert_eq!(clean_name(bad, 200), None, "{bad:?}");
+        }
+        assert_eq!(clean_name(&"a".repeat(201), 200), None);
+    }
+
+    #[test]
+    fn an_inventory_is_written_once_per_hour_and_a_failure_only_warns() {
+        let key = |n: &str| format!("test|{n}|{:?}", std::thread::current().id());
+        let calls = std::cell::Cell::new(0);
+        let write = || {
+            calls.set(calls.get() + 1);
+            Ok(1)
+        };
+        record_inventory_once(key("same"), "engine", write);
+        record_inventory_once(key("same"), "engine", write);
+        assert_eq!(calls.get(), 1, "the same inventory is written once");
+        record_inventory_once(key("other"), "engine", write);
+        assert_eq!(calls.get(), 2, "another inventory is written");
+
+        // A failed write returns normally (the engine opens) and is not remembered.
+        let failing = || {
+            calls.set(calls.get() + 1);
+            Err(StoreError::unavailable("postgres unavailable"))
+        };
+        record_inventory_once(key("failing"), "engine", failing);
+        record_inventory_once(key("failing"), "engine", failing);
+        assert_eq!(calls.get(), 4, "a failure is tried again at the next open");
+
+        let line: Value = serde_json::from_str(&inventory_warning(
+            "engine",
+            &Error::from(StoreError::unavailable("postgres unavailable")),
+        ))
+        .unwrap();
+        assert_eq!(line["pqca_warning"], "inventory_not_recorded");
+        assert_eq!(line["part"], "engine");
+        assert_eq!(line["reason"], "store_unavailable");
+        assert!(
+            line["message"]
+                .as_str()
+                .unwrap()
+                .contains("postgres unavailable")
+        );
     }
 }

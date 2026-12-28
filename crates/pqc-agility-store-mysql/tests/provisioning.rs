@@ -1209,6 +1209,32 @@ fn live_cbom_shows_the_current_keys_and_modules() {
     // The policy administration role can export too.
     let full = e.policy_admin().export_cbom(all).unwrap();
     assert!(full.contains(&org) && full.contains("cbom-pod"));
+
+    // One row per distinct observation: the same one again adds no row (the upsert, with the
+    // runtime role's grant), and a changed runtime adds one.
+    let again = format!("{service}-again");
+    let rows = || -> u64 {
+        e.pol_pool
+            .get_conn()
+            .unwrap()
+            .exec_first(
+            "SELECT COUNT(*) FROM security_keys.crypto_provider_inventory WHERE service_name = ?",
+            (again.as_str(),),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let record = |runtime: &str| {
+        e.rt.record_inventory(&e.chain, &report, &again, "cbom-pod", runtime, &connections)
+            .unwrap()
+    };
+    record("Rust");
+    let first = rows();
+    assert!(first >= 1);
+    record("Rust");
+    assert_eq!(rows(), first);
+    record("Rust 1.94");
+    assert_eq!(rows(), first * 2);
 }
 
 /// The attacker's rebuild: changes `new_value` of the last event, recomputes its `row_hash`, and

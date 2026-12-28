@@ -7,9 +7,14 @@ says what to check when you update.
 
 ## [Unreleased]
 
-## [0.1.0-beta.10] - 2026-12-28
+## [0.1.0-beta.11] - 2026-12-28
 
-Before updating, run the schema upgrade `2026-12-inventory-connections.sql` (see Changed).
+Before updating, run the schema upgrades `2026-12-inventory-connections.sql`, then
+`2026-12-inventory-content-hash.sql` (see Changed).
+
+`0.1.0-beta.10` was tagged but never published: a review before its release found that engines
+wrote provider-inventory rows on every open, and stopped if that write failed. Its changes are
+listed here, with that fixed.
 
 ### Changed
 - **The provisioning and erasure parts may run without a `secrets` section.** A part used only for
@@ -27,19 +32,30 @@ Before updating, run the schema upgrade `2026-12-inventory-connections.sql` (see
   lists every node's cryptographic modules without code in the application. Each row now also
   holds the node's outbound connections and the TLS they accept (`connections_json`). What to
   check when updating:
-  * Run the schema upgrade `2026-12-inventory-connections.sql` (MySQL, MariaDB or PostgreSQL, from
-    `spec/schema/<dialect>/upgrades/`) before updating: an engine whose inventory cannot be written
-    does not start (the store's reason).
+  * Run the schema upgrades `2026-12-inventory-connections.sql` and then
+    `2026-12-inventory-content-hash.sql` (MySQL, MariaDB or PostgreSQL, from
+    `spec/schema/<dialect>/upgrades/`) as the schema owner before updating.
+  * One row is kept per distinct observation (`content_sha256`, unique): an unchanged observation
+    only has its time refreshed, at most hourly, and a process skips the write for an hour after
+    recording the same one. An engine opened for every request (PHP-FPM, serverless) therefore
+    adds no rows.
+  * The inventory is evidence, not a protection: if it cannot be written, the engine still opens
+    and writes one JSON line to standard error,
+    `{"pqca_warning": "inventory_not_recorded", "part": ..., "reason": ..., "message": ...}`.
   * The node name is `<database prefix>_NODE_ID`, else `HOSTNAME`, else `COMPUTERNAME`, else the
     Linux host name. In the production profile, set `<database prefix>_NODE_ID` where none of
     these is set (for example on macOS): otherwise `invalid_input`, naming the variable.
-  * The runtime role writes to `crypto_provider_inventory`; the reference grants already allow it.
+  * The runtime role inserts into `crypto_provider_inventory` and may update its two time columns
+    (`observed_datetime`, `observed_datetime_epoch`); the second upgrade grants that.
+  * `node_id` and `language_runtime` refuse control and Unicode format characters (such as
+    bidirectional overrides).
   * `record_inventory` (PostgreSQL and MySQL stores) takes the connections as a new last argument.
 - **TLS 1.2 stays allowed in production only by `<prefix>_TLS_MIN_VERSION=1.2`, and is now
   visible:** at startup each such connection writes one JSON line to standard error,
   `{"pqca_warning": "tls12_allowed", "part": ..., "connection": ..., "env_prefix": ..., "message": ...}`,
   and the CBOM lists it as a TLS 1.2 protocol entry marked quantum-vulnerable. Nothing is refused:
-  when a regime ends TLS 1.2 is recorded in its policy pack, not in the library.
+  when a regime ends TLS 1.2 is recorded in its policy pack, not in the library. A standard error
+  that cannot be written is ignored.
 
 ### Added
 - **CBOM protocol entries:** one per TLS version a node's connections accept, with its cipher
@@ -150,8 +166,8 @@ Before updating, run the schema upgrade `2026-12-inventory-connections.sql` (see
 
 First public beta.
 
-[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.10...HEAD
-[0.1.0-beta.10]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.9...v0.1.0-beta.10
+[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.11...HEAD
+[0.1.0-beta.11]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.9...v0.1.0-beta.11
 [0.1.0-beta.9]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.8...v0.1.0-beta.9
 [0.1.0-beta.8]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.7...v0.1.0-beta.8
 [0.1.0-beta.7]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.6...v0.1.0-beta.7

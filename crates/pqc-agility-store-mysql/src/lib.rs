@@ -498,10 +498,16 @@ impl Sql {
                  last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? \
                  WHERE org_id <=> ? AND data_subject_id = ?"
             ),
+            // One row per distinct observation (content_sha256); an unchanged one gets its time
+            // refreshed at most hourly, so the newest observation stays current for the CBOM. The
+            // epoch is assigned last: both conditions read the stored value.
             inventory_insert: format!(
                 "INSERT INTO {k}.crypto_provider_inventory (observation_id, node_id, service_name, library_version, language_runtime, \
                  backend, provider_name, provider_version, validated_module, cmvp_certificate, algorithms_json, observed_datetime, \
-                 observed_datetime_epoch, connections_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                 observed_datetime_epoch, connections_json, content_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE \
+                 observed_datetime = IF(observed_datetime_epoch < VALUES(observed_datetime_epoch) - 3600000, VALUES(observed_datetime), observed_datetime), \
+                 observed_datetime_epoch = IF(observed_datetime_epoch < VALUES(observed_datetime_epoch) - 3600000, VALUES(observed_datetime_epoch), observed_datetime_epoch)"
             ),
             tomb_check: format!(
                 "SELECT 1 FROM {k}.data_subject_tombstones WHERE org_id <=> ? AND data_subject_id = ? AND key_label = ? \
@@ -616,6 +622,13 @@ impl MySqlStore {
                 Backend::Native => "native",
                 Backend::Core => "core",
             };
+            let content = o.content_sha256(
+                env!("CARGO_PKG_VERSION"),
+                node_id,
+                service_name,
+                language_runtime,
+                &connections,
+            );
             let params: Vec<mysql::Value> = vec![
                 id.into(),
                 node_id.into(),
@@ -631,6 +644,7 @@ impl MySqlStore {
                 time::datetime(ms).into(),
                 i64::try_from(ms).unwrap_or(i64::MAX).into(),
                 connections.as_str().into(),
+                content.into(),
             ];
             c.exec_drop(&self.sql.inventory_insert, params)
                 .map_err(db)?;

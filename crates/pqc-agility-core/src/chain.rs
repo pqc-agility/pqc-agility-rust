@@ -106,6 +106,44 @@ pub struct ProviderObservation {
 }
 
 impl ProviderObservation {
+    /// `content_sha256` of the provider inventory: SHA-256 (hex) of the observation without its
+    /// time, in a fixed JSON form. The stores keep one row per distinct value, so an engine that
+    /// opens often writes a new row only when what it observes changes.
+    #[must_use]
+    pub fn content_sha256(
+        &self,
+        library_version: &str,
+        node_id: &str,
+        service_name: &str,
+        language_runtime: &str,
+        connections_json: &str,
+    ) -> String {
+        use sha2::{Digest, Sha256};
+        let backend = match self.backend {
+            Backend::Native => "native",
+            Backend::Core => "core",
+        };
+        let text = serde_json::json!([
+            "pqca-inventory-v1",
+            library_version,
+            node_id,
+            service_name,
+            language_runtime,
+            backend,
+            self.provider_name,
+            self.provider_version,
+            self.validated_module,
+            self.cmvp_certificate,
+            self.algorithms_json(),
+            connections_json,
+        ])
+        .to_string();
+        Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
     /// `algorithms_json`: `[{"algorithm": .., "role": .., "validated": ..}, ..]`.
     pub fn algorithms_json(&self) -> String {
         serde_json::Value::Array(

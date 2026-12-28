@@ -344,10 +344,16 @@ impl Sql {
                 "UPDATE {k}.data_subject_tombstones SET reinstated_datetime = $1, reinstated_by_sm_memb_id = $2 \
                  WHERE org_id IS NOT DISTINCT FROM $3 AND data_subject_id = $4 AND key_label = $5 AND reinstated_datetime IS NULL"
             ),
+            // One row per distinct observation (content_sha256); an unchanged one gets its time
+            // refreshed at most hourly, so the newest observation stays current for the CBOM.
             inventory_insert: format!(
-                "INSERT INTO {k}.crypto_provider_inventory (observation_id, node_id, service_name, library_version, language_runtime, \
+                "INSERT INTO {k}.crypto_provider_inventory AS i (observation_id, node_id, service_name, library_version, language_runtime, \
                  backend, provider_name, provider_version, validated_module, cmvp_certificate, algorithms_json, observed_datetime, \
-                 observed_datetime_epoch, connections_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"
+                 observed_datetime_epoch, connections_json, content_sha256) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+                 ON CONFLICT (content_sha256) DO UPDATE SET observed_datetime = EXCLUDED.observed_datetime, \
+                 observed_datetime_epoch = EXCLUDED.observed_datetime_epoch \
+                 WHERE i.observed_datetime_epoch < EXCLUDED.observed_datetime_epoch - 3600000"
             ),
         }
     }
@@ -497,9 +503,9 @@ impl PgStore {
         if service_name.is_empty() || node_id.is_empty() || language_runtime.is_empty() {
             return Err(StoreError::invalid_input("inventory context"));
         }
-        let connections: serde_json::Value =
-            serde_json::from_str(&ConnectionTls::list_json(connections))
-                .map_err(|_| StoreError::data("connections_json"))?;
+        let connections_text = ConnectionTls::list_json(connections);
+        let connections: serde_json::Value = serde_json::from_str(&connections_text)
+            .map_err(|_| StoreError::data("connections_json"))?;
         let mut written: u64 = 0;
         for o in chain.observe(report) {
             let now = SystemTime::now();
@@ -512,6 +518,13 @@ impl PgStore {
             };
             let algorithms: serde_json::Value = serde_json::from_str(&o.algorithms_json())
                 .map_err(|_| StoreError::data("algorithms_json"))?;
+            let content = o.content_sha256(
+                env!("CARGO_PKG_VERSION"),
+                node_id,
+                service_name,
+                language_runtime,
+                &connections_text,
+            );
             self.execute(
                 &self.sql.inventory_insert,
                 &[
@@ -529,6 +542,7 @@ impl PgStore {
                     &now,
                     &epoch_ms(now),
                     &connections,
+                    &content,
                 ],
             )?;
             written = written.saturating_add(1);
