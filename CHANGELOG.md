@@ -14,6 +14,8 @@ says what to check when you update.
     `store_unavailable` message (it said only "postgres unavailable").
   - A stored value with a property the library does not write (such as a whole database row)
     names the property, when it is a plain name, and lists the accepted ones (`value_malformed`).
+- The checkpoint signer's connection (AWS KMS or Vault Transit) set to accept TLS 1.2 writes the
+  `tls12_allowed` line in the production profile, like the other parts' connections.
 
 ## [0.1.0-beta.11] - 2026-12-28
 

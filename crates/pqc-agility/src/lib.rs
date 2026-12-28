@@ -141,6 +141,20 @@ fn inventory_warning(part: &str, e: &Error) -> String {
 
 /// Writes one line to standard error (the application's logs, Twelve-Factor). A closed or broken
 /// standard error is ignored: a warning must never stop a part from opening.
+/// The `tls12_allowed` warning line of one connection.
+pub(crate) fn tls12_warning_line(part: &str, connection: &str, env_prefix: &str) -> String {
+    serde_json::json!({
+        "pqca_warning": "tls12_allowed",
+        "part": part,
+        "connection": connection,
+        "env_prefix": env_prefix,
+        "message": format!(
+            "{env_prefix}_TLS_MIN_VERSION=1.2: this connection accepts TLS 1.2, which has no post-quantum key exchange"
+        ),
+    })
+    .to_string()
+}
+
 fn warn_line(line: &str) {
     use std::io::Write as _;
     if writeln!(std::io::stderr().lock(), "{line}").is_err() {
@@ -610,19 +624,7 @@ impl Deployment {
             .borrow()
             .iter()
             .filter(|c| c.allows_tls12())
-            .map(|c| {
-                serde_json::json!({
-                    "pqca_warning": "tls12_allowed",
-                    "part": part,
-                    "connection": c.connection,
-                    "env_prefix": c.env_prefix,
-                    "message": format!(
-                        "{}_TLS_MIN_VERSION=1.2: this connection accepts TLS 1.2, which has no post-quantum key exchange",
-                        c.env_prefix
-                    ),
-                })
-                .to_string()
-            })
+            .map(|c| tls12_warning_line(part, &c.connection, &c.env_prefix))
             .collect()
     }
 

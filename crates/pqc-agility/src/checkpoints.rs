@@ -190,6 +190,7 @@ impl AuditCheckpoints {
                 if !self.development && c.tls13_only.is_none() {
                     c.tls13_only = Some(true);
                 }
+                self.warn_tls12(prefix, c.tls13_only);
                 plain_http(c.allow_plain_http)?;
                 Arc::new(
                     pqc_agility_keywrap_awskms::AwsKmsCheckpointSigner::new(
@@ -208,6 +209,7 @@ impl AuditCheckpoints {
                 if !self.development && server.tls13_only.is_none() {
                     server.tls13_only = Some(true);
                 }
+                self.warn_tls12(prefix, server.tls13_only);
                 plain_http(server.allow_plain_http)?;
                 let token = pqc_agility_secrets_vault::token_from_env(prefix)
                     .map_err(|e| err(e.to_string()))?;
@@ -217,6 +219,21 @@ impl AuditCheckpoints {
                 )
             }
         })
+    }
+}
+
+impl AuditCheckpoints {
+    /// The `tls12_allowed` line for a signer connection set to accept TLS 1.2 in the production
+    /// profile, as for the other parts' connections.
+    fn tls12_line(&self, prefix: &str, tls13_only: Option<bool>) -> Option<String> {
+        (!self.development && tls13_only == Some(false))
+            .then(|| crate::tls12_warning_line("checkpoints", "checkpoint_signer", prefix))
+    }
+
+    fn warn_tls12(&self, prefix: &str, tls13_only: Option<bool>) {
+        if let Some(line) = self.tls12_line(prefix, tls13_only) {
+            crate::warn_line(&line);
+        }
     }
 }
 
@@ -235,4 +252,34 @@ pub fn generate_checkpoint_key(chain: Arc<ProviderChain>) -> Result<Value> {
         "signer_key_id": signer.key_id(),
         "public_key_b64": STANDARD.encode(public_key),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn checkpoints(development: bool) -> AuditCheckpoints {
+        AuditCheckpoints::parse(
+            &Value::Null,
+            development,
+            Arc::new(ProviderChain::new(Vec::new(), false)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_signer_that_accepts_tls12_is_named_in_a_warning_line() {
+        let line = checkpoints(false)
+            .tls12_line("PQCA_CKPT_KMS", Some(false))
+            .unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["pqca_warning"], "tls12_allowed");
+        assert_eq!(v["part"], "checkpoints");
+        assert_eq!(v["connection"], "checkpoint_signer");
+        assert_eq!(v["env_prefix"], "PQCA_CKPT_KMS");
+        // TLS 1.3 only, or the development profile: no line.
+        assert!(checkpoints(false).tls12_line("P", Some(true)).is_none());
+        assert!(checkpoints(true).tls12_line("P", Some(false)).is_none());
+    }
 }
