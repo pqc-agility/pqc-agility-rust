@@ -68,6 +68,11 @@ pub fn nist_security_category(algorithm: &str) -> Option<u8> {
         .and_then(|(_, _, c)| *c)
 }
 
+/// Every registry algorithm, in registry order (for the startup inventory).
+pub fn registry_algorithms() -> impl Iterator<Item = &'static str> {
+    REGISTRY_CATEGORIES.iter().map(|(n, _, _)| *n)
+}
+
 /// The registry type of an algorithm (`cipher`, `kem`, `signature`, `mac`, `kdf`, `key_wrap`,
 /// `hash`), or `None` when it is not in the registry.
 pub fn registry_algorithm_type(algorithm: &str) -> Option<&'static str> {
@@ -417,6 +422,9 @@ pub struct ProviderUse {
     pub node_id: String,
     /// The observation.
     pub observation: crate::chain::ProviderObservation,
+    /// The node's outbound connections and the TLS they accept (`connections_json`); empty when
+    /// the node did not record them.
+    pub connections: Vec<crate::chain::ConnectionTls>,
 }
 
 /// One finding (a proposed transition action).

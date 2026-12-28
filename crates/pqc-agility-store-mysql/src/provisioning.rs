@@ -23,7 +23,7 @@ use mysql::{Transaction, TxOpts};
 use pqc_agility_core::audit::{AuditEvent, GENESIS, canonical_details, canonical_details_from_str};
 use pqc_agility_core::cbom::{CbomInput, CbomKey, CbomOptions, CbomPurpose, to_cyclonedx};
 use pqc_agility_core::chain::ProviderChain;
-use pqc_agility_core::chain::ProviderObservation;
+use pqc_agility_core::chain::{ConnectionTls, ProviderObservation};
 use pqc_agility_core::checkpoint::{
     AuditCheckpoint, CheckpointHead, CheckpointSigner, CheckpointWalk, sign_checkpoint,
 };
@@ -1605,12 +1605,14 @@ impl MySqlProvisioning {
             bool,
             Option<String>,
             String,
+            Option<String>,
         );
         let rows: Vec<Row> = conn
             .exec(
                 format!(
                     "SELECT i.service_name, i.node_id, i.provider_name, i.provider_version, i.backend, i.validated_module, \
-                     i.cmvp_certificate, CAST(i.algorithms_json AS CHAR) FROM {k}.crypto_provider_inventory i \
+                     i.cmvp_certificate, CAST(i.algorithms_json AS CHAR), CAST(i.connections_json AS CHAR) \
+                     FROM {k}.crypto_provider_inventory i \
                      JOIN (SELECT node_id, service_name, provider_name, MAX(observed_datetime_epoch) AS latest \
                            FROM {k}.crypto_provider_inventory \
                            WHERE observed_datetime >= DATE_SUB(CAST(? AS DATE), INTERVAL ? DAY) \
@@ -1634,11 +1636,21 @@ impl MySqlProvisioning {
                     validated,
                     cmvp,
                     json,
+                    connections,
                 )| {
                     let algorithms = ProviderObservation::parse_algorithms_json(&json).ok_or(
                         ProvisioningError::Store(StoreError::data("inventory algorithms_json")),
                     )?;
+                    let connections = match connections {
+                        None => Vec::new(),
+                        Some(json) => ConnectionTls::parse_list_json(&json).ok_or(
+                            ProvisioningError::Store(StoreError::data(
+                                "inventory connections_json",
+                            )),
+                        )?,
+                    };
                     Ok(ProviderUse {
+                        connections,
                         service_name,
                         node_id,
                         observation: ProviderObservation {

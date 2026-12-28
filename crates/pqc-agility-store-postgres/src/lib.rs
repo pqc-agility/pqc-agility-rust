@@ -19,7 +19,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use postgres::Row;
 use postgres::types::{FromSql, ToSql, Type};
-use pqc_agility_core::chain::{CapabilityReport, ProviderChain};
+use pqc_agility_core::chain::{CapabilityReport, ConnectionTls, ProviderChain};
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
     BlindIndexKeyRecord, BlindIndexMode, Counterparty, CounterpartyRepository, EncryptionKeyRecord,
@@ -347,7 +347,7 @@ impl Sql {
             inventory_insert: format!(
                 "INSERT INTO {k}.crypto_provider_inventory (observation_id, node_id, service_name, library_version, language_runtime, \
                  backend, provider_name, provider_version, validated_module, cmvp_certificate, algorithms_json, observed_datetime, \
-                 observed_datetime_epoch) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"
+                 observed_datetime_epoch, connections_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"
             ),
         }
     }
@@ -482,8 +482,9 @@ impl PgStore {
         self.execute(&self.sql.replay_purge, &[&now])
     }
 
-    /// Records what each provider serves on this node after the startup capability check
-    /// (`crypto_provider_inventory`); returns the number of rows written.
+    /// Records what each provider serves on this node after the startup capability check, and
+    /// the TLS each of the node's connections accepts (`crypto_provider_inventory`); returns the
+    /// number of rows written.
     pub fn record_inventory(
         &self,
         chain: &ProviderChain,
@@ -491,10 +492,14 @@ impl PgStore {
         service_name: &str,
         node_id: &str,
         language_runtime: &str,
+        connections: &[ConnectionTls],
     ) -> StoreResult<u64> {
         if service_name.is_empty() || node_id.is_empty() || language_runtime.is_empty() {
             return Err(StoreError::invalid_input("inventory context"));
         }
+        let connections: serde_json::Value =
+            serde_json::from_str(&ConnectionTls::list_json(connections))
+                .map_err(|_| StoreError::data("connections_json"))?;
         let mut written: u64 = 0;
         for o in chain.observe(report) {
             let now = SystemTime::now();
@@ -523,6 +528,7 @@ impl PgStore {
                     &algorithms,
                     &now,
                     &epoch_ms(now),
+                    &connections,
                 ],
             )?;
             written = written.saturating_add(1);

@@ -1494,6 +1494,7 @@ dependencies = [
  "pqc-agility-secrets-vault",
  "pqc-agility-store-mysql",
  "pqc-agility-store-postgres",
+ "rustls",
  "serde_json",
  "zeroize",
 ]

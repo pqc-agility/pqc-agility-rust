@@ -25,7 +25,7 @@
 
 use std::sync::Arc;
 
-use pqc_agility_core::chain::ProviderChain;
+use pqc_agility_core::chain::{ConnectionTls, ProviderChain, TlsOffer};
 use pqc_agility_core::checkpoint::{AuditCheckpoint, CheckpointSigner};
 use pqc_agility_core::engine::{
     FieldPolicyRepository, KeyMetadataRepository, SecretKeyStore, SecretKeyWriter, StoreError,
@@ -438,9 +438,143 @@ struct Deployment {
     accept_v1_subject_values: bool,
     audit_checkpoints: Value,
     provisioning: Value,
+    /// The language and runtime of the part, for the provider inventory (set by each language
+    /// package; `Rust` otherwise).
+    language_runtime: String,
+    /// The outbound connections built so far and the TLS each accepts.
+    connections: std::cell::RefCell<Vec<ConnectionTls>>,
+}
+
+/// What rustls with the aws-lc-rs provider (the TLS of every connection the library opens)
+/// offers: TLS 1.3 only, or TLS 1.3 and 1.2.
+fn tls_offers(tls13_only: bool) -> Vec<TlsOffer> {
+    use rustls::crypto::SupportedKxGroup;
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut versions = vec![("1.3", rustls::ProtocolVersion::TLSv1_3)];
+    if !tls13_only {
+        versions.push(("1.2", rustls::ProtocolVersion::TLSv1_2));
+    }
+    versions
+        .into_iter()
+        .map(|(name, version)| {
+            let cipher_suites = provider
+                .cipher_suites
+                .iter()
+                .filter(|cs| {
+                    use rustls::{ProtocolVersion as V, SupportedCipherSuite as S};
+                    matches!(
+                        (cs, version),
+                        (S::Tls13(_), V::TLSv1_3) | (S::Tls12(_), V::TLSv1_2)
+                    )
+                })
+                .filter_map(|cs| cs.suite().as_str())
+                .map(|n| n.replacen("TLS13_", "TLS_", 1))
+                .collect();
+            let key_exchange_groups = provider
+                .kx_groups
+                .iter()
+                .filter(|g| SupportedKxGroup::usable_for_version(**g, version))
+                .filter_map(|g| g.name().as_str())
+                .map(str::to_owned)
+                .collect();
+            TlsOffer {
+                version: name.to_owned(),
+                cipher_suites,
+                key_exchange_groups,
+            }
+        })
+        .collect()
 }
 
 impl Deployment {
+    /// Notes a connection as it is built: TLS 1.3 only when `tls13_only` is `Some(true)`, TLS 1.3
+    /// and 1.2 otherwise, none without TLS.
+    fn note(&self, connection: &str, env_prefix: &str, uses_tls: bool, tls13_only: Option<bool>) {
+        self.connections.borrow_mut().push(ConnectionTls {
+            connection: connection.to_owned(),
+            env_prefix: env_prefix.to_owned(),
+            tls: if uses_tls {
+                tls_offers(tls13_only == Some(true))
+            } else {
+                Vec::new()
+            },
+        });
+    }
+
+    /// The connections noted so far.
+    fn connections(&self) -> Vec<ConnectionTls> {
+        self.connections.borrow().clone()
+    }
+
+    /// In the production profile, one JSON line for each connection that accepts TLS 1.2
+    /// (`<prefix>_TLS_MIN_VERSION=1.2`); none in the development profile.
+    fn tls12_warnings(&self, part: &str) -> Vec<String> {
+        if self.development {
+            return Vec::new();
+        }
+        self.connections
+            .borrow()
+            .iter()
+            .filter(|c| c.allows_tls12())
+            .map(|c| {
+                serde_json::json!({
+                    "pqca_warning": "tls12_allowed",
+                    "part": part,
+                    "connection": c.connection,
+                    "env_prefix": c.env_prefix,
+                    "message": format!(
+                        "{}_TLS_MIN_VERSION=1.2: this connection accepts TLS 1.2, which has no post-quantum key exchange",
+                        c.env_prefix
+                    ),
+                })
+                .to_string()
+            })
+            .collect()
+    }
+
+    /// Writes [`Self::tls12_warnings`] to standard error, so the opt-out stays visible in the logs.
+    #[allow(
+        clippy::print_stderr,
+        reason = "a startup warning the application's log collection receives (Twelve-Factor logs)"
+    )]
+    fn warn_tls12(&self, part: &str) {
+        for line in self.tls12_warnings(part) {
+            eprintln!("{line}");
+        }
+    }
+
+    /// The name of this node in the provider inventory: `<database prefix>_NODE_ID`, else
+    /// `HOSTNAME`, else `COMPUTERNAME`, else the Linux host name. Refused in the production
+    /// profile when none is set; `development` in the development profile.
+    fn node_id(&self) -> Result<String> {
+        let valid = |v: String| {
+            let v = v.trim().to_owned();
+            (!v.is_empty() && v.chars().count() <= 200 && !v.chars().any(char::is_control))
+                .then_some(v)
+        };
+        let named = format!("{}_NODE_ID", self.database_prefix);
+        if let Ok(v) = std::env::var(&named) {
+            return valid(v)
+                .ok_or_else(|| Error::new("invalid_input", format!("{named} is invalid")));
+        }
+        let found = ["HOSTNAME", "COMPUTERNAME"]
+            .iter()
+            .find_map(|n| std::env::var(n).ok().and_then(valid))
+            .or_else(|| {
+                std::fs::read_to_string("/proc/sys/kernel/hostname")
+                    .ok()
+                    .and_then(valid)
+            });
+        match found {
+            Some(v) => Ok(v),
+            None if self.development => Ok("development".to_owned()),
+            None => Err(Error::new(
+                "invalid_input",
+                format!("set {named}: the node name for the provider inventory"),
+            )),
+        }
+    }
+
     fn parse(config_json: &str) -> Result<Self> {
         let c = parse(config_json).map_err(|_| Error::config("config is not JSON"))?;
         only_keys(
@@ -459,6 +593,7 @@ impl Deployment {
                 "subject_values",
                 "audit_checkpoints",
                 "provisioning",
+                "language_runtime",
             ],
         )?;
         if c.get("config_version").and_then(Value::as_u64) != Some(1) {
@@ -621,6 +756,18 @@ impl Deployment {
         let audit_checkpoints = c.get("audit_checkpoints").cloned().unwrap_or(Value::Null);
         AuditCheckpoints::check(&audit_checkpoints)?;
 
+        let language_runtime = match cfg(opt_str(&c, "language_runtime"))? {
+            None => "Rust".to_owned(),
+            Some(v)
+                if !v.trim().is_empty()
+                    && v.chars().count() <= 100
+                    && !v.chars().any(char::is_control) =>
+            {
+                v.trim().to_owned()
+            }
+            Some(_) => return Err(Error::config("language_runtime is invalid")),
+        };
+
         let provisioning = c.get("provisioning").cloned().unwrap_or(Value::Null);
         only_keys(
             &provisioning,
@@ -645,6 +792,8 @@ impl Deployment {
             accept_v1_subject_values,
             audit_checkpoints,
             provisioning,
+            language_runtime,
+            connections: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -669,6 +818,12 @@ impl Deployment {
                         "key_wrapping: plain HTTP is refused in the production profile",
                     ));
                 }
+                self.note(
+                    "key_wrapping",
+                    prefix,
+                    !server.address.starts_with("http://"),
+                    server.tls13_only,
+                );
                 let token = pqc_agility_secrets_vault::token_from_env(prefix).map_err(vault)?;
                 Arc::new(
                     pqc_agility_keywrap_transit::TransitKeyWrapper::new(
@@ -691,6 +846,11 @@ impl Deployment {
                         "key_wrapping: plain HTTP is refused in the production profile",
                     ));
                 }
+                let plain = c
+                    .endpoint
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("http://"));
+                self.note("key_wrapping", prefix, !plain, c.tls13_only);
                 Arc::new(
                     pqc_agility_keywrap_awskms::AwsKmsKeyWrapper::new(
                         &c,
@@ -720,6 +880,12 @@ impl Deployment {
                         "database.credentials: plain HTTP is refused in the production profile",
                     ));
                 }
+                self.note(
+                    "database_credentials",
+                    prefix,
+                    !server.address.starts_with("http://"),
+                    server.tls13_only,
+                );
                 let token = pqc_agility_secrets_vault::token_from_env(prefix).map_err(vault)?;
                 Some(Arc::new(
                     pqc_agility_secrets_vault::VaultDatabaseCredentials::new(
@@ -739,6 +905,12 @@ impl Deployment {
         let mut cfg = pqc_agility_store_postgres::PgConfig::from_env(&self.database_prefix)?;
         self.check_database_tls(cfg.require_tls)?;
         self.production_tls13(&mut cfg.tls13_only);
+        self.note(
+            "database",
+            &self.database_prefix,
+            cfg.require_tls,
+            cfg.tls13_only,
+        );
         cfg.credentials = credentials;
         Ok(cfg)
     }
@@ -769,6 +941,12 @@ impl Deployment {
         let mut cfg = pqc_agility_store_mysql::MySqlConfig::from_env(&self.database_prefix)?;
         self.check_database_tls(cfg.require_tls)?;
         self.production_tls13(&mut cfg.tls13_only);
+        self.note(
+            "database",
+            &self.database_prefix,
+            cfg.require_tls,
+            cfg.tls13_only,
+        );
         cfg.credentials = credentials;
         Ok(cfg)
     }
@@ -799,6 +977,12 @@ impl Deployment {
                         "secrets: plain HTTP is refused in the production profile",
                     ));
                 }
+                self.note(
+                    "secrets",
+                    env_prefix,
+                    !c.server.address.starts_with("http://"),
+                    c.server.tls13_only,
+                );
                 let token = pqc_agility_secrets_vault::token_from_env(env_prefix).map_err(vault)?;
                 let store = Arc::new(
                     pqc_agility_secrets_vault::VaultKvStore::new(&c, token, chain.clone())
@@ -821,6 +1005,11 @@ impl Deployment {
                         "secrets: plain HTTP is refused in the production profile",
                     ));
                 }
+                let plain = c
+                    .endpoint
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("http://"));
+                self.note("secrets", env_prefix, !plain, c.tls13_only);
                 let store = Arc::new(
                     pqc_agility_secrets_aws::AwsSecretsStore::new(
                         &c,
@@ -875,7 +1064,11 @@ impl FromConfig for Engine {
             return Err(Error::config("secrets is required to open an engine"));
         }
         let ttl = d.key_ttl_seconds;
+        let node_id = d.node_id()?;
         let chain = d.chain()?;
+        // What each provider serves of the registry, for the provider inventory (Section 6.2).
+        let registry: Vec<&str> = pqc_agility_core::policy::registry_algorithms().collect();
+        let inventory = chain.check(&registry);
         let external = d.external_store(&chain)?;
         let kind = d.database;
         type Ports = (
@@ -921,6 +1114,14 @@ impl FromConfig for Engine {
                 &cfg,
                 secrets.clone(),
             )?);
+            store.record_inventory(
+                &chain,
+                &inventory,
+                &service,
+                &node_id,
+                &d.language_runtime,
+                &d.connections(),
+            )?;
             let (subject, wire) = ports(store.clone(), &secrets)?;
             (store.clone(), secrets, store, subject, wire)
         } else {
@@ -938,9 +1139,18 @@ impl FromConfig for Engine {
                 &cfg,
                 secrets.clone(),
             ));
+            store.record_inventory(
+                &chain,
+                &inventory,
+                &service,
+                &node_id,
+                &d.language_runtime,
+                &d.connections(),
+            )?;
             let (subject, wire) = ports(store.clone(), &secrets)?;
             (store.clone(), secrets, store, subject, wire)
         };
+        d.warn_tls12("engine");
         let chain_for_engine = chain.clone();
         Ok(Engine::new(
             &service,
@@ -1038,6 +1248,7 @@ impl Provisioning {
                 settings,
             )?)
         };
+        d.warn_tls12("provisioning");
         Ok(inner)
     }
 
@@ -1500,5 +1711,94 @@ mod secrets_tests {
         ));
         assert_eq!(e.reason, "invalid_config");
         assert_eq!(e.message, pqc_agility_core::engine::NO_SECRETS_STORE);
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+
+    #[test]
+    fn tls13_only_offers_the_post_quantum_group_first() {
+        let only = tls_offers(true);
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].version, "1.3");
+        assert_eq!(only[0].key_exchange_groups[0], "X25519MLKEM768");
+        assert!(
+            only[0]
+                .cipher_suites
+                .iter()
+                .all(|s| s.starts_with("TLS_AES_") || s.starts_with("TLS_CHACHA20"))
+        );
+        let both = tls_offers(false);
+        assert_eq!(
+            both.iter().map(|t| t.version.as_str()).collect::<Vec<_>>(),
+            ["1.3", "1.2"]
+        );
+        // TLS 1.2 has no post-quantum key exchange.
+        assert!(!both[1].post_quantum_key_exchange());
+        assert!(both[1].cipher_suites.iter().all(|s| s.contains("_WITH_")));
+    }
+
+    #[test]
+    fn connections_are_noted_and_tls12_is_named() {
+        let d = Deployment::parse(
+            r#"{"config_version": 1, "profile": "production", "service_name": "t",
+                "database": {"kind": "postgresql", "env_prefix": "PQCA_INV"}}"#,
+        )
+        .unwrap();
+        assert_eq!(d.language_runtime, "Rust");
+        d.note("database", "PQCA_INV", true, Some(true));
+        d.note("secrets", "PQCA_INV_VAULT", true, Some(false));
+        let c = d.connections();
+        assert!(!c[0].allows_tls12() && c[1].allows_tls12());
+        let round = ConnectionTls::parse_list_json(&ConnectionTls::list_json(&c)).unwrap();
+        assert_eq!(round, c);
+    }
+
+    #[test]
+    fn tls12_is_named_in_production_only() {
+        let config = |profile: &str| {
+            format!(
+                r#"{{"config_version": 1, "profile": "{profile}", "service_name": "t",
+                    "database": {{"kind": "postgresql", "env_prefix": "PQCA_INV"}}}}"#
+            )
+        };
+        let d = Deployment::parse(&config("production")).unwrap();
+        d.note("database", "PQCA_INV", true, Some(true));
+        d.note("secrets", "PQCA_INV_VAULT", true, Some(false));
+        let lines = d.tls12_warnings("engine");
+        assert_eq!(lines.len(), 1);
+        let w: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(w["pqca_warning"], "tls12_allowed");
+        assert_eq!(
+            (&w["part"], &w["connection"], &w["env_prefix"]),
+            (
+                &"engine".into(),
+                &"secrets".into(),
+                &"PQCA_INV_VAULT".into()
+            )
+        );
+        let dev = Deployment::parse(&config("development")).unwrap();
+        dev.note("secrets", "PQCA_INV_VAULT", true, None);
+        assert!(dev.tls12_warnings("engine").is_empty());
+    }
+
+    #[test]
+    fn language_runtime_is_checked() {
+        let with = |v: &str| {
+            Deployment::parse(&format!(
+                r#"{{"config_version": 1, "profile": "development", "language_runtime": {v},
+                    "database": {{"kind": "postgresql", "env_prefix": "PQCA_INV"}}}}"#
+            ))
+        };
+        assert_eq!(
+            with(r#""Python 3.14.2""#).unwrap().language_runtime,
+            "Python 3.14.2"
+        );
+        for bad in [r#""""#, r#""a\nb""#, "3"] {
+            assert_eq!(with(bad).unwrap_err().reason, "invalid_config", "{bad}");
+        }
     }
 }

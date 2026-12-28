@@ -119,6 +119,7 @@ fn validated_module_findings() {
 
     // A node serving everything from a provider outside a validated module.
     let unvalidated = ProviderUse {
+        connections: Vec::new(),
         service_name: "crm".into(),
         node_id: "pod-1".into(),
         observation: ProviderObservation {
@@ -154,6 +155,7 @@ fn validated_module_findings() {
     // A second node: a validated module for the approved algorithms; the classical component of
     // the hybrid runs outside it, which is permitted.
     let fips_node = ProviderUse {
+        connections: Vec::new(),
         service_name: "crm".into(),
         node_id: "pod-2".into(),
         observation: ProviderObservation {
@@ -170,6 +172,7 @@ fn validated_module_findings() {
         },
     };
     let classical = ProviderUse {
+        connections: Vec::new(),
         service_name: "crm".into(),
         node_id: "pod-2".into(),
         observation: ProviderObservation {

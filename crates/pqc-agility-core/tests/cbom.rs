@@ -4,7 +4,9 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use pqc_agility_core::cbom::{CbomInput, CbomKey, CbomOptions, CbomPurpose, to_cyclonedx};
-use pqc_agility_core::chain::{ProviderObservation, ServedAlgorithm, ServedRole};
+use pqc_agility_core::chain::{
+    ConnectionTls, ProviderObservation, ServedAlgorithm, ServedRole, TlsOffer,
+};
 use pqc_agility_core::policy::ProviderUse;
 use pqc_agility_core::provider::Backend;
 use serde_json::Value;
@@ -31,6 +33,25 @@ fn key(
             "2026-12-{:02}T10:00:00Z",
             version.saturating_add(9)
         )),
+    }
+}
+
+fn tls13() -> TlsOffer {
+    TlsOffer {
+        version: "1.3".into(),
+        cipher_suites: vec![
+            "TLS_AES_256_GCM_SHA384".into(),
+            "TLS_AES_128_GCM_SHA256".into(),
+        ],
+        key_exchange_groups: vec!["X25519MLKEM768".into(), "secp384r1".into(), "X25519".into()],
+    }
+}
+
+fn tls12() -> TlsOffer {
+    TlsOffer {
+        version: "1.2".into(),
+        cipher_suites: vec!["TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384".into()],
+        key_exchange_groups: vec!["secp384r1".into(), "X25519".into()],
     }
 }
 
@@ -109,6 +130,18 @@ fn input() -> CbomInput {
                     })
                     .into(),
             },
+            connections: vec![
+                ConnectionTls {
+                    connection: "database".into(),
+                    env_prefix: "PQCA_DB".into(),
+                    tls: vec![tls13()],
+                },
+                ConnectionTls {
+                    connection: "secrets".into(),
+                    env_prefix: "PQCA_VAULT".into(),
+                    tls: vec![tls13(), tls12()],
+                },
+            ],
         }],
     }
 }
@@ -190,4 +223,85 @@ fn tenants_and_nodes_only_on_request() {
     for shown in [ORG_A, ORG_B, "node-secret-name"] {
         assert!(full.contains(shown), "{shown}");
     }
+}
+
+#[test]
+fn tls_of_the_nodes_connections_is_listed_as_protocols() {
+    let doc: Value = serde_json::from_str(&to_cyclonedx(&input(), CbomOptions::default())).unwrap();
+    let all = doc["components"].as_array().unwrap();
+    let named = |n: &str| all.iter().find(|c| c["name"] == n).unwrap();
+    let t13 = named("TLS 1.3");
+    let p = &t13["cryptoProperties"];
+    assert_eq!(p["assetType"], "protocol");
+    assert_eq!(p["protocolProperties"]["type"], "tls");
+    assert_eq!(p["protocolProperties"]["version"], "1.3");
+    assert_eq!(
+        p["protocolProperties"]["cipherSuites"][0]["name"],
+        "TLS_AES_256_GCM_SHA384"
+    );
+    assert_eq!(prop(t13, "post-quantum-key-exchange"), Some("offered"));
+    assert_eq!(prop(t13, "quantum-vulnerable"), Some("false"));
+    assert_eq!(prop(t13, "connections"), Some("database, secrets"));
+    // TLS 1.2 has no post-quantum key exchange: visible, marked, and not refused.
+    let t12 = named("TLS 1.2");
+    assert_eq!(prop(t12, "quantum-vulnerable"), Some("true"));
+    assert_eq!(prop(t12, "connections"), Some("secrets"));
+    // The service depends on both.
+    let crm = doc["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["ref"] == "service/crm")
+        .unwrap();
+    let on: Vec<&str> = crm["dependsOn"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        on.contains(&"crypto/protocol/tls@1.3") && on.contains(&"crypto/protocol/tls@1.2"),
+        "{on:?}"
+    );
+    // Prefixes are configuration, not shown.
+    assert!(!doc.to_string().contains("PQCA_VAULT"));
+}
+
+#[test]
+fn cert_in_minimum_elements_for_algorithms_and_keys() {
+    let doc: Value = serde_json::from_str(&to_cyclonedx(&input(), CbomOptions::default())).unwrap();
+    let all = doc["components"].as_array().unwrap();
+    let named = |n: &str| all.iter().find(|c| c["name"] == n).unwrap();
+    // Algorithms: OID from the standard, classical security level in bits.
+    let mldsa = &named("ML-DSA-65")["cryptoProperties"];
+    assert_eq!(mldsa["oid"], "2.16.840.1.101.3.4.3.18");
+    assert_eq!(mldsa["algorithmProperties"]["classicalSecurityLevel"], 192);
+    let composite = &named("MLDSA65-Ed25519-SHA512")["cryptoProperties"];
+    assert_eq!(composite["oid"], "1.3.6.1.5.5.7.6.48");
+    assert!(
+        composite["algorithmProperties"]
+            .get("classicalSecurityLevel")
+            .is_none()
+    );
+    let aes = &named("AES-256-CTR")["cryptoProperties"];
+    assert!(aes.get("oid").is_none(), "no OID is assigned to AES-CTR");
+    assert_eq!(aes["algorithmProperties"]["classicalSecurityLevel"], 256);
+    let mldsa87 = &named("ML-DSA-87")["cryptoProperties"];
+    assert_eq!(mldsa87["oid"], "2.16.840.1.101.3.4.3.19");
+    assert_eq!(
+        mldsa87["algorithmProperties"]["classicalSecurityLevel"],
+        256
+    );
+    // Keys: id, size for symmetric keys only, activation date.
+    let enc = &named("customer-pii v2 (encryption)")["cryptoProperties"]["relatedCryptoMaterialProperties"];
+    assert_eq!(enc["id"], "customer-pii/v2/encryption");
+    assert_eq!(enc["size"], 256);
+    assert_eq!(enc["activationDate"], enc["creationDate"]);
+    let mac = &named("customer-pii v2 (blind-index)")["cryptoProperties"]["relatedCryptoMaterialProperties"];
+    assert_eq!(mac["size"], 512);
+    let signing = &named("customer-pii v2 (authentication)")["cryptoProperties"]["relatedCryptoMaterialProperties"];
+    assert!(
+        signing.get("size").is_none(),
+        "no size in bits for a post-quantum key"
+    );
 }

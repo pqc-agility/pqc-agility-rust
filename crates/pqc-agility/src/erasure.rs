@@ -43,7 +43,7 @@ impl Erasure {
     pub fn from_config(config_json: &str) -> Result<Self> {
         let d = Deployment::parse(config_json)?;
         let chain = d.chain()?;
-        Ok(if d.database == DatabaseKind::Postgres {
+        let erasure = if d.database == DatabaseKind::Postgres {
             let cfg = d.pg_config()?;
             Self::Postgres(pqc_agility_store_postgres::erasure::PgErasureService::new(
                 cfg.pool()?,
@@ -59,7 +59,9 @@ impl Erasure {
                 &cfg.subject_schema,
                 chain,
             )?)
-        })
+        };
+        d.warn_tls12("erasure");
+        Ok(erasure)
     }
 
     /// Records a retention rule for a data subject (`key_label` `None`: every label); returns

@@ -992,7 +992,7 @@ fn validated_module_findings_from_the_provider_inventory() {
     assert!(report.is_complete());
     let service = format!("payments-{}", &uuid()[24..]);
     assert_eq!(
-        e.rt.record_inventory(&e.chain, &report, &service, "pod-1", "Rust 1.94")
+        e.rt.record_inventory(&e.chain, &report, &service, "pod-1", "Rust 1.94", &[])
             .unwrap(),
         1
     );
@@ -1113,8 +1113,29 @@ fn live_cbom_shows_the_current_keys_and_modules() {
     p.add_key_version(&r, &who).unwrap();
     let report = e.chain.check(&["AES-256-CTR", "ML-DSA-65", "HMAC-SHA512"]);
     let service = format!("cbom-{}", &uuid()[24..]);
-    e.rt.record_inventory(&e.chain, &report, &service, "cbom-pod", "Rust")
-        .unwrap();
+    // One connection accepts TLS 1.2 as well: it is listed, marked, and tied to the service.
+    let offer = |version: &str, groups: &[&str]| pqc_agility_core::chain::TlsOffer {
+        version: version.into(),
+        cipher_suites: vec!["TLS_AES_256_GCM_SHA384".into()],
+        key_exchange_groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+    };
+    let connections = [pqc_agility_core::chain::ConnectionTls {
+        connection: "database".into(),
+        env_prefix: "PQCA_DB".into(),
+        tls: vec![
+            offer("1.3", &["X25519MLKEM768", "X25519"]),
+            offer("1.2", &["X25519"]),
+        ],
+    }];
+    e.rt.record_inventory(
+        &e.chain,
+        &report,
+        &service,
+        "cbom-pod",
+        "Rust",
+        &connections,
+    )
+    .unwrap();
 
     let json = p.export_cbom(CbomOptions::default()).unwrap();
     if let Ok(dir) = std::env::var("PQCA_CBOM_OUT_DIR") {
@@ -1149,6 +1170,30 @@ fn live_cbom_shows_the_current_keys_and_modules() {
         );
     }
     find(&service);
+    let uses = doc["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["ref"] == format!("service/{service}"))
+        .cloned()
+        .unwrap();
+    let uses: Vec<&str> = uses["dependsOn"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        uses.iter()
+            .any(|r| r.starts_with("crypto/protocol/tls@1.2")),
+        "{uses:?}"
+    );
+    assert!(
+        uses.iter()
+            .any(|r| r.starts_with("crypto/protocol/tls@1.3")),
+        "{uses:?}"
+    );
+    assert_eq!(material(&format!("{label} v2 (encryption)"))["size"], 256);
     // No secret-store reference, tenant, or node name; tenants appear on request.
     const REFS: &str = "SELECT secret_key_ref FROM security_keys.message_encryption_keys WHERE org_id = $1::text::uuid AND secret_key_ref IS NOT NULL \
         UNION ALL SELECT subject_kek_ref FROM security_keys.message_encryption_keys WHERE org_id = $1::text::uuid AND subject_kek_ref IS NOT NULL \

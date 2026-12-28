@@ -26,7 +26,7 @@ use base64::engine::general_purpose::STANDARD;
 use postgres::{GenericClient, Row, Transaction};
 use pqc_agility_core::audit::{AuditEvent, GENESIS, canonical_details, canonical_details_from_str};
 use pqc_agility_core::cbom::{CbomInput, CbomKey, CbomOptions, CbomPurpose, to_cyclonedx};
-use pqc_agility_core::chain::{ProviderChain, ProviderObservation};
+use pqc_agility_core::chain::{ConnectionTls, ProviderChain, ProviderObservation};
 use pqc_agility_core::checkpoint::{
     AuditCheckpoint, CheckpointHead, CheckpointSigner, CheckpointWalk, sign_checkpoint,
 };
@@ -1681,7 +1681,7 @@ impl PgProvisioning {
             .query(
                 &format!(
                     "SELECT i.service_name, i.node_id, i.provider_name, i.provider_version, i.backend, i.validated_module, \
-                     i.cmvp_certificate, i.algorithms_json::text FROM {k}.crypto_provider_inventory i \
+                     i.cmvp_certificate, i.algorithms_json::text, i.connections_json::text FROM {k}.crypto_provider_inventory i \
                      JOIN (SELECT node_id, service_name, provider_name, MAX(observed_datetime_epoch) AS latest \
                            FROM {k}.crypto_provider_inventory \
                            WHERE observed_datetime >= $1::text::date - $2::integer \
@@ -1699,7 +1699,14 @@ impl PgProvisioning {
                 let algorithms = ProviderObservation::parse_algorithms_json(&text(r, 7)?).ok_or(
                     ProvisioningError::Store(StoreError::data("inventory algorithms_json")),
                 )?;
+                let connections = match opt_text(r, 8)? {
+                    None => Vec::new(),
+                    Some(json) => ConnectionTls::parse_list_json(&json).ok_or(
+                        ProvisioningError::Store(StoreError::data("inventory connections_json")),
+                    )?,
+                };
                 Ok(ProviderUse {
+                    connections,
                     service_name: text(r, 0)?,
                     node_id: text(r, 1)?,
                     observation: ProviderObservation {

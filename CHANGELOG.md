@@ -19,6 +19,34 @@ says what to check when you update.
   In Rust, `ProvisioningError` has a new variant `NotConfigured` (an exhaustive `match` needs an
   arm for it), `SecretKeyWriter` has a new method `configured` with a default, and
   `engine::NoSecretWriter` is the writer of such a part.
+- **Engines record their provider inventory when they start** (Blueprint Section 6.2), so the CBOM
+  lists every node's cryptographic modules without code in the application. Each row now also
+  holds the node's outbound connections and the TLS they accept (`connections_json`). What to
+  check when updating:
+  * Run the schema upgrade `2026-12-inventory-connections.sql` (MySQL, MariaDB or PostgreSQL, from
+    `spec/schema/<dialect>/upgrades/`) before updating: an engine whose inventory cannot be written
+    does not start (the store's reason).
+  * The node name is `<database prefix>_NODE_ID`, else `HOSTNAME`, else `COMPUTERNAME`, else the
+    Linux host name. In the production profile, set `<database prefix>_NODE_ID` where none of
+    these is set (for example on macOS): otherwise `invalid_input`, naming the variable.
+  * The runtime role writes to `crypto_provider_inventory`; the reference grants already allow it.
+  * `record_inventory` (PostgreSQL and MySQL stores) takes the connections as a new last argument.
+- **TLS 1.2 stays allowed in production only by `<prefix>_TLS_MIN_VERSION=1.2`, and is now
+  visible:** at startup each such connection writes one JSON line to standard error,
+  `{"pqca_warning": "tls12_allowed", "part": ..., "connection": ..., "env_prefix": ..., "message": ...}`,
+  and the CBOM lists it as a TLS 1.2 protocol entry marked quantum-vulnerable. Nothing is refused:
+  when a regime ends TLS 1.2 is recorded in its policy pack, not in the library.
+
+### Added
+- **CBOM protocol entries:** one per TLS version a node's connections accept, with its cipher
+  suites and key exchange groups (the post-quantum group X25519MLKEM768 is offered first for TLS
+  1.3); each service depends on them.
+- **CBOM fields from CERT-In's minimum elements** (Technical Guidelines on SBOM, QBOM, CBOM,
+  AIBOM and HBOM, version 2.0, Table 9): algorithms have `oid` (from their standards; none where
+  no identifier is assigned, such as AES-CTR) and `classicalSecurityLevel`; keys have `id`,
+  `size` (symmetric keys only) and `activationDate`.
+- **`language_runtime`** in the configuration: the language package that opens the engine names
+  itself and its runtime for the inventory; Rust programs get `Rust`.
 
 ## [0.1.0-beta.9] - 2026-12-28
 

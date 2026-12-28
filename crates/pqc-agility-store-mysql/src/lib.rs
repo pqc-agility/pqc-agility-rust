@@ -27,7 +27,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use mysql::prelude::Queryable;
 use mysql::{OptsBuilder, SslOpts};
-use pqc_agility_core::chain::{CapabilityReport, ProviderChain};
+use pqc_agility_core::chain::{CapabilityReport, ConnectionTls, ProviderChain};
 use pqc_agility_core::credentials::DatabaseCredentials;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
@@ -501,7 +501,7 @@ impl Sql {
             inventory_insert: format!(
                 "INSERT INTO {k}.crypto_provider_inventory (observation_id, node_id, service_name, library_version, language_runtime, \
                  backend, provider_name, provider_version, validated_module, cmvp_certificate, algorithms_json, observed_datetime, \
-                 observed_datetime_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                 observed_datetime_epoch, connections_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ),
             tomb_check: format!(
                 "SELECT 1 FROM {k}.data_subject_tombstones WHERE org_id <=> ? AND data_subject_id = ? AND key_label = ? \
@@ -588,9 +588,10 @@ impl MySqlStore {
         Ok(Self::with_pool(pool, config, material))
     }
 
-    /// Records what each provider serves on this node after the startup capability check
-    /// (`crypto_provider_inventory`, CBOM evidence; input to validated-module findings). Returns
-    /// the number of rows written. `chain` supplies the randomness for the observation identifiers.
+    /// Records what each provider serves on this node after the startup capability check, and
+    /// the TLS each of the node's connections accepts (`crypto_provider_inventory`, CBOM
+    /// evidence; input to validated-module findings). Returns the number of rows written.
+    /// `chain` supplies the randomness for the observation identifiers.
     pub fn record_inventory(
         &self,
         chain: &ProviderChain,
@@ -598,7 +599,9 @@ impl MySqlStore {
         service_name: &str,
         node_id: &str,
         language_runtime: &str,
+        connections: &[ConnectionTls],
     ) -> StoreResult<u64> {
+        let connections = ConnectionTls::list_json(connections);
         if service_name.is_empty() || node_id.is_empty() || language_runtime.is_empty() {
             return Err(StoreError::invalid_input("inventory context"));
         }
@@ -627,6 +630,7 @@ impl MySqlStore {
                 o.algorithms_json().into(),
                 time::datetime(ms).into(),
                 i64::try_from(ms).unwrap_or(i64::MAX).into(),
+                connections.as_str().into(),
             ];
             c.exec_drop(&self.sql.inventory_insert, params)
                 .map_err(db)?;

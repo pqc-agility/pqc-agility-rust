@@ -139,6 +139,96 @@ impl ProviderObservation {
     }
 }
 
+/// What one outbound connection offers in one TLS version (`connections_json`, CBOM protocol
+/// entries).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TlsOffer {
+    /// `1.3` or `1.2`.
+    pub version: String,
+    /// Cipher suites offered in this version, by IANA name, most preferred first.
+    pub cipher_suites: Vec<String>,
+    /// Key exchange groups offered in this version, by IANA name, most preferred first.
+    pub key_exchange_groups: Vec<String>,
+}
+
+impl TlsOffer {
+    /// Whether a post-quantum key exchange (an ML-KEM group) is offered.
+    pub fn post_quantum_key_exchange(&self) -> bool {
+        self.key_exchange_groups.iter().any(|g| g.contains("MLKEM"))
+    }
+}
+
+/// One outbound connection of a node and the TLS versions it accepts.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConnectionTls {
+    /// What it connects to: `database`, `database_credentials`, `secrets` or `key_wrapping`.
+    pub connection: String,
+    /// The prefix of its environment variables.
+    pub env_prefix: String,
+    /// The TLS versions it accepts, newest first; empty when it does not use TLS (development).
+    pub tls: Vec<TlsOffer>,
+}
+
+impl ConnectionTls {
+    /// Whether this connection accepts TLS 1.2.
+    pub fn allows_tls12(&self) -> bool {
+        self.tls.iter().any(|t| t.version == "1.2")
+    }
+
+    /// `connections_json`: `[{"connection": .., "env_prefix": .., "tls": [{"version": ..,
+    /// "cipher_suites": [..], "key_exchange_groups": [..]}]}]`.
+    pub fn list_json(list: &[Self]) -> String {
+        serde_json::Value::Array(
+            list.iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "connection": c.connection,
+                        "env_prefix": c.env_prefix,
+                        "tls": c.tls.iter().map(|t| serde_json::json!({
+                            "version": t.version,
+                            "cipher_suites": t.cipher_suites,
+                            "key_exchange_groups": t.key_exchange_groups,
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect(),
+        )
+        .to_string()
+    }
+
+    /// Parses `connections_json`.
+    pub fn parse_list_json(json: &str) -> Option<Vec<Self>> {
+        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+        let strings = |v: &serde_json::Value| -> Option<Vec<String>> {
+            v.as_array()?
+                .iter()
+                .map(|s| s.as_str().map(str::to_owned))
+                .collect()
+        };
+        v.as_array()?
+            .iter()
+            .map(|c| {
+                Some(ConnectionTls {
+                    connection: c.get("connection")?.as_str()?.to_owned(),
+                    env_prefix: c.get("env_prefix")?.as_str()?.to_owned(),
+                    tls: c
+                        .get("tls")?
+                        .as_array()?
+                        .iter()
+                        .map(|t| {
+                            Some(TlsOffer {
+                                version: t.get("version")?.as_str()?.to_owned(),
+                                cipher_suites: strings(t.get("cipher_suites")?)?,
+                                key_exchange_groups: strings(t.get("key_exchange_groups")?)?,
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                })
+            })
+            .collect()
+    }
+}
+
 /// Ordered list of providers.
 pub struct ProviderChain {
     providers: Vec<Arc<dyn CryptoProvider>>,
