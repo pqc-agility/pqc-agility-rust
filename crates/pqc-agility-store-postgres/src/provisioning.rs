@@ -1694,17 +1694,19 @@ impl PgProvisioning {
                 &[&as_of, &window],
             )
             .map_err(dbe)?;
+        // The runtime roles can insert rows: one the library did not write (algorithms or
+        // connections that do not parse) is left out, so it cannot stop the export or the
+        // evaluation for every service.
         rows.iter()
-            .map(|r| {
-                let algorithms = ProviderObservation::parse_algorithms_json(&text(r, 7)?).ok_or(
-                    ProvisioningError::Store(StoreError::data("inventory algorithms_json")),
-                )?;
-                let connections = match opt_text(r, 8)? {
+            .filter_map(|r| {
+                let algorithms = ProviderObservation::parse_algorithms_json(&text(r, 7).ok()?)?;
+                let connections = match opt_text(r, 8).ok()? {
                     None => Vec::new(),
-                    Some(json) => ConnectionTls::parse_list_json(&json).ok_or(
-                        ProvisioningError::Store(StoreError::data("inventory connections_json")),
-                    )?,
+                    Some(json) => ConnectionTls::parse_list_json(&json)?,
                 };
+                Some((r, algorithms, connections))
+            })
+            .map(|(r, algorithms, connections)| {
                 Ok(ProviderUse {
                     connections,
                     service_name: text(r, 0)?,

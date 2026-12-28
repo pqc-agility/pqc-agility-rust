@@ -20,8 +20,8 @@ use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, CryptoError, KeyStatus, Reason};
 use pqc_agility_core::engine::{
     Clock, Counterparty, CounterpartyRepository, EncryptionKeyRecord, Engine,
-    KeyMetadataRepository, SecretKeyStore, SignatureKeyRecord, StoreResult, WireChannelPolicy,
-    WireDirection, WirePorts, WireReceiveContext, WireSendRequest,
+    KeyMetadataRepository, ReplayGuardStore, SecretKeyStore, SignatureKeyRecord, StoreResult,
+    WireChannelPolicy, WireDirection, WirePorts, WireReceiveContext, WireSendRequest,
 };
 use pqc_agility_core::memory::{KeySetSpec, MemoryStore};
 use pqc_agility_core::wire::Channel;
@@ -128,7 +128,66 @@ impl CounterpartyRepository for Counted {
 }
 
 fn party(chain: &Arc<ProviderChain>) -> Party {
+    party_with(chain, None)
+}
+
+/// Delegates to the store and keeps the expiry of the last recorded message id.
+struct ExpiryLog {
+    store: Arc<MemoryStore>,
+    last_expiry: AtomicU64,
+}
+
+impl ReplayGuardStore for ExpiryLog {
+    fn seen(&self, sender_org_id: &str, channel: Channel, message_id: &str) -> StoreResult<bool> {
+        self.store.seen(sender_org_id, channel, message_id)
+    }
+    fn record(
+        &self,
+        sender_org_id: &str,
+        channel: Channel,
+        message_id: &str,
+        expires_at_ms: u64,
+    ) -> StoreResult<bool> {
+        self.last_expiry.store(expires_at_ms, Ordering::SeqCst);
+        self.store
+            .record(sender_org_id, channel, message_id, expires_at_ms)
+    }
+    fn last_sequence(
+        &self,
+        sender_org_id: &str,
+        channel: Channel,
+        session_id: &str,
+        stream_id: u64,
+    ) -> StoreResult<Option<u64>> {
+        self.store
+            .last_sequence(sender_org_id, channel, session_id, stream_id)
+    }
+    fn advance_sequence(
+        &self,
+        sender_org_id: &str,
+        channel: Channel,
+        session_id: &str,
+        stream_id: u64,
+        sequence: u64,
+    ) -> StoreResult<bool> {
+        self.store
+            .advance_sequence(sender_org_id, channel, session_id, stream_id, sequence)
+    }
+}
+
+fn party_with(chain: &Arc<ProviderChain>, log: Option<&mut Option<Arc<ExpiryLog>>>) -> Party {
     let store = Arc::new(MemoryStore::new());
+    let replay: Arc<dyn ReplayGuardStore> = match log {
+        Some(slot) => {
+            let l = Arc::new(ExpiryLog {
+                store: store.clone(),
+                last_expiry: AtomicU64::new(0),
+            });
+            *slot = Some(l.clone());
+            l
+        }
+        None => store.clone(),
+    };
     let clock = Arc::new(ManualClock(AtomicU64::new(T0)));
     let counts = Arc::new(Counted {
         store: store.clone(),
@@ -147,7 +206,7 @@ fn party(chain: &Arc<ProviderChain>) -> Party {
     .with_wire(WirePorts {
         counterparties: counts.clone(),
         policies: store.clone(),
-        replay: store.clone(),
+        replay,
     });
     Party {
         engine,
@@ -177,6 +236,10 @@ fn policy(direction: WireDirection, signer: &str, recipient: &str) -> WireChanne
 
 /// Acme and Bank with their own keys, each other's public keys, and policies for b2b and ws.
 fn partners() -> (Party, Party) {
+    partners_with(None)
+}
+
+fn partners_with(bank_log: Option<&mut Option<Arc<ExpiryLog>>>) -> (Party, Party) {
     let chain = Arc::new(ProviderChain::new(
         vec![
             Arc::new(AwsLcProvider::new().unwrap()),
@@ -184,7 +247,7 @@ fn partners() -> (Party, Party) {
         ],
         false,
     ));
-    let (acme, bank) = (party(&chain), party(&chain));
+    let (acme, bank) = (party(&chain), party_with(&chain, bank_log));
     let spec = |ds: &str, kem: Option<&str>| KeySetSpec {
         cipher: "AES-256-CTR".into(),
         kem: kem.map(Into::into),
@@ -435,6 +498,33 @@ fn stale_messages_are_rejected_and_not_recorded() {
     // Not recorded by the failed attempt, so it still opens once.
     assert!(bank.engine.open_wire(&json, &at).is_ok());
     let _ = acme.clock.0.load(Ordering::SeqCst);
+}
+
+/// A sender whose clock runs ahead: its message stays fresh until its own timestamp plus the
+/// window, so the receiver keeps the message id at least that long (and a margin for the clock of
+/// the host that purges), or the message could be accepted again after a purge.
+#[test]
+fn a_message_from_the_future_is_guarded_while_it_is_fresh() {
+    let mut log = None;
+    let (acme, bank) = partners_with(Some(&mut log));
+    let log = log.unwrap();
+    let ahead = 200_000; // the sender's clock, within the 300-second window
+    acme.clock.0.store(T0 + ahead, Ordering::SeqCst);
+    let json = acme.engine.seal_wire(&b2b(M2), b"x").unwrap();
+    let at = rx(Channel::B2b, Some("POST /v1/payments"));
+    assert!(bank.engine.open_wire(&json, &at).is_ok());
+    let fresh_until = T0 + ahead + 300_000;
+    assert!(
+        log.last_expiry.load(Ordering::SeqCst) > fresh_until,
+        "the replay guard expires at {} but the message is fresh until {fresh_until}",
+        log.last_expiry.load(Ordering::SeqCst)
+    );
+    // Still a replay at the end of its freshness.
+    bank.clock.0.store(fresh_until, Ordering::SeqCst);
+    assert_eq!(
+        reason(bank.engine.open_wire(&json, &at)),
+        Reason::ReplayDetected
+    );
 }
 
 #[test]

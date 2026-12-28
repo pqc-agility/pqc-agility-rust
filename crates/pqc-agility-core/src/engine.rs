@@ -694,6 +694,10 @@ pub trait WireChannelPolicyRepository: Send + Sync {
     ) -> StoreResult<Option<WireChannelPolicy>>;
 }
 
+/// How much longer than its freshness a message id is kept, for clock differences between the
+/// engines and the host that purges expired ids.
+const REPLAY_PURGE_MARGIN_MS: u64 = 60_000;
+
 /// `IReplayGuardStore`.
 pub trait ReplayGuardStore: Send + Sync {
     /// Whether a `message_id` from a sender on a channel was already accepted.
@@ -815,6 +819,8 @@ struct CacheEntry {
     keys: Arc<ResolvedFieldKeys>,
     /// Holds the decapsulation key, or needs none (Mode A).
     can_open: bool,
+    /// Holds the signing or MAC secret.
+    can_sign: bool,
 }
 
 /// `IKeyResolver`: loads metadata and key material, imports keys into the providers the chain
@@ -956,30 +962,57 @@ impl KeyResolver {
         Ok(k)
     }
 
-    fn cached(&self, binding: &Binding, now: u64, to_open: bool) -> Option<Arc<ResolvedFieldKeys>> {
+    fn cached(
+        &self,
+        binding: &Binding,
+        now: u64,
+        to_open: bool,
+        to_sign: bool,
+    ) -> Option<Arc<ResolvedFieldKeys>> {
         self.cache()
             .get(binding)
-            .filter(|e| now < e.expires_at_ms && (e.can_open || !to_open))
+            .filter(|e| {
+                now < e.expires_at_ms && (e.can_open || !to_open) && (e.can_sign || !to_sign)
+            })
             .map(|e| e.keys.clone())
+    }
+
+    /// What an unexpired cache entry already holds: `(can_open, can_sign)`.
+    fn cached_abilities(&self, binding: &Binding, now: u64) -> (bool, bool) {
+        self.cache()
+            .get(binding)
+            .filter(|e| now < e.expires_at_ms)
+            .map_or((false, false), |e| (e.can_open, e.can_sign))
     }
 
     /// Resolves the keys of one binding for protecting values: a Mode B decapsulation key is not
     /// loaded, so a writer that the secrets store refuses it can still protect (the writer cannot
     /// read, Blueprint Section 9.2).
     pub async fn resolve(&self, binding: &Binding) -> CoreResult<Arc<ResolvedFieldKeys>> {
-        self.resolve_with(binding, false).await
+        self.resolve_with(binding, false, true).await
     }
 
     /// Resolves the keys of one binding for opening values, including a Mode B decapsulation key.
+    /// A signing key is not loaded, since verifying needs only the public key, so a reader that
+    /// the secrets store refuses it can still open (readers cannot forge); a MAC secret is,
+    /// since verifying a MAC needs it.
     pub async fn resolve_for_open(&self, binding: &Binding) -> CoreResult<Arc<ResolvedFieldKeys>> {
-        self.resolve_with(binding, true).await
+        self.resolve_with(binding, true, false).await
+    }
+
+    /// Resolves every key of one binding: for opening and for protecting.
+    pub(crate) async fn resolve_all(
+        &self,
+        binding: &Binding,
+    ) -> CoreResult<Arc<ResolvedFieldKeys>> {
+        self.resolve_with(binding, true, true).await
     }
 
     /// The stored-text encodings of one key version, from its metadata only: no key material
     /// is read.
     pub async fn encodings(&self, binding: &Binding) -> CoreResult<ValueEncodings> {
         let now = self.clock.now_epoch_ms();
-        if let Some(keys) = self.cached(binding, now, false) {
+        if let Some(keys) = self.cached(binding, now, false, false) {
             return Ok(keys.encodings);
         }
         if let Some(e) = self.encodings_map().get(binding) {
@@ -1017,7 +1050,7 @@ impl KeyResolver {
     /// keys are not loaded.
     pub async fn resolve_blind_index(&self, binding: &Binding) -> CoreResult<BlindIndexKeys> {
         let now = self.clock.now_epoch_ms();
-        if let Some(keys) = self.cached(binding, now, false) {
+        if let Some(keys) = self.cached(binding, now, false, false) {
             return Ok(BlindIndexKeys::Resolved(keys));
         }
         if let Some(found) = self.blind_index_only.get(binding, now) {
@@ -1057,25 +1090,37 @@ impl KeyResolver {
         &self,
         binding: &Binding,
         to_open: bool,
+        to_sign: bool,
     ) -> CoreResult<Arc<ResolvedFieldKeys>> {
         let now = self.clock.now_epoch_ms();
-        if let Some(keys) = self.cached(binding, now, to_open) {
+        if let Some(keys) = self.cached(binding, now, to_open, to_sign) {
             return Ok(keys);
         }
-        let keys = Arc::new(self.load(binding, to_open).await?);
+        // Keep what the cached entry already holds, so a part that both reads and writes loads
+        // each key once.
+        let (had_open, had_sign) = self.cached_abilities(binding, now);
+        let (to_open, to_sign) = (to_open || had_open, to_sign || had_sign);
+        let keys = Arc::new(self.load(binding, to_open, to_sign).await?);
         let can_open = to_open || matches!(keys.encryption.mode, EncryptionMode::Symmetric(_));
+        let can_sign = to_sign || keys.authentication.secret.is_some();
         self.cache().insert(
             binding.clone(),
             CacheEntry {
                 expires_at_ms: now.saturating_add(self.ttl_ms),
                 keys: keys.clone(),
                 can_open,
+                can_sign,
             },
         );
         Ok(keys)
     }
 
-    async fn load(&self, binding: &Binding, to_open: bool) -> CoreResult<ResolvedFieldKeys> {
+    async fn load(
+        &self,
+        binding: &Binding,
+        to_open: bool,
+        to_sign: bool,
+    ) -> CoreResult<ResolvedFieldKeys> {
         let (blind_index, bi_encoding) = self.load_blind_index(binding).await?;
         let mut encodings = ValueEncodings {
             blind_index: bi_encoding,
@@ -1099,7 +1144,7 @@ impl KeyResolver {
         self.keep_encodings(binding, encodings);
         Ok(ResolvedFieldKeys {
             encryption: self.encryption_with(enc, to_open).await?,
-            authentication: self.authentication_from(sig).await?,
+            authentication: self.authentication_with(sig, to_sign).await?,
             blind_index,
             encodings,
         })
@@ -1170,12 +1215,23 @@ impl KeyResolver {
         &self,
         rec: SignatureKeyRecord,
     ) -> CoreResult<AuthenticationKey> {
+        self.authentication_with(rec, true).await
+    }
+
+    /// Builds a signature or MAC key; a signing private key only when `to_sign` (a MAC secret
+    /// always, since verifying a MAC needs it).
+    async fn authentication_with(
+        &self,
+        rec: SignatureKeyRecord,
+        to_sign: bool,
+    ) -> CoreResult<AuthenticationKey> {
+        let load = to_sign || crate::crypto_core::is_mac(&rec.algorithm);
         let secret = match rec.signing_key_ref.as_deref() {
-            Some(r) => Some(
+            Some(r) if load => Some(
                 self.import(&rec.algorithm, r, rec.public_key.as_deref())
                     .await?,
             ),
-            None => None,
+            _ => None,
         };
         Ok(AuthenticationKey {
             binding: rec.binding,
@@ -1351,6 +1407,10 @@ pub struct AsyncSubjectPorts {
 
 /// (`org_id`, `data_subject_id`, `key_label`).
 type SubjectCacheKey = (Option<String>, String, String);
+
+/// Most data subjects whose unwrapped keys one engine keeps; past it, the oldest are dropped
+/// first.
+const MAX_SUBJECT_KEYS: usize = 10_000;
 
 /// An unwrapped subject key and its identifier.
 #[derive(Clone)]
@@ -1763,7 +1823,9 @@ impl AsyncEngine {
                 self.core
                     .open_wire(&ResolvedWireKeys { signer, recipient }, &env, &ctx)?;
             // Step 7: record only after success; a concurrent receiver that accepted the same message
-            // first wins.
+            // first wins. The id is kept while the message is fresh: until its timestamp plus the
+            // window when the sender's clock runs ahead, and a margin for the clock of the host
+            // that purges expired ids.
             if let Some(id) = &h.message_id
                 && !ports
                     .replay
@@ -1771,7 +1833,9 @@ impl AsyncEngine {
                         &h.sender_org_id,
                         h.channel,
                         id,
-                        now.saturating_add(window_ms),
+                        now.max(h.timestamp_epoch_ms)
+                            .saturating_add(window_ms)
+                            .saturating_add(REPLAY_PURGE_MARGIN_MS),
                     )
                     .await
                     .map_err(|e| store(e.on_table(AppTable::WireReplayGuard)))?
@@ -2664,18 +2728,40 @@ impl AsyncEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// A cached subject key; an expired one is removed, so its key material is dropped.
     fn cached_subject_key(&self, k: &SubjectCacheKey) -> Option<SubjectKey> {
         let now = self.clock.now_epoch_ms();
-        self.subject_cache()
-            .get(k)
-            .filter(|e| now < e.expires_at_ms)
-            .map(|e| e.key.clone())
+        let mut cache = self.subject_cache();
+        match cache.get(k) {
+            Some(e) if now < e.expires_at_ms => Some(e.key.clone()),
+            Some(_) => {
+                cache.remove(k);
+                None
+            }
+            None => None,
+        }
     }
 
+    /// Caches a subject key. Expired keys are removed first, and at [`MAX_SUBJECT_KEYS`] the
+    /// oldest, so the cache neither grows without bound nor keeps keys past their lifetime.
     fn cache_subject_key(&self, k: SubjectCacheKey, key: SubjectKey) {
-        let expires_at_ms = self.clock.now_epoch_ms().saturating_add(self.cache_ttl_ms);
-        self.subject_cache()
-            .insert(k, SubjectCacheEntry { key, expires_at_ms });
+        let now = self.clock.now_epoch_ms();
+        let expires_at_ms = now.saturating_add(self.cache_ttl_ms);
+        let mut cache = self.subject_cache();
+        cache.retain(|_, e| now < e.expires_at_ms);
+        while cache.len() >= MAX_SUBJECT_KEYS && !cache.contains_key(&k) {
+            let oldest = cache
+                .iter()
+                .min_by_key(|(_, e)| e.expires_at_ms)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(o) => {
+                    cache.remove(&o);
+                }
+                None => break,
+            }
+        }
+        cache.insert(k, SubjectCacheEntry { key, expires_at_ms });
     }
 
     /// The KEK reference of a purpose key version, if the version may be used for `write` or read.
@@ -3176,9 +3262,9 @@ impl Engine {
         &self.inner.resolver
     }
 
-    /// Resolves the keys of one binding (blocking form of [`KeyResolver::resolve`]).
+    /// Resolves every key of one binding, for opening and for protecting (blocking).
     pub fn resolve_keys(&self, binding: &Binding) -> CoreResult<Arc<ResolvedFieldKeys>> {
-        block_on(self.inner.resolver.resolve_for_open(binding))
+        block_on(self.inner.resolver.resolve_all(binding))
     }
 
     /// Seals an outbound message (Section 9.5) and returns the envelope JSON.
@@ -3732,5 +3818,69 @@ mod store_error_kinds {
             assert_eq!(store(e.clone()).reason().as_str(), code, "{e:?}");
             assert_eq!(e.to_string(), "x");
         }
+    }
+}
+
+#[cfg(test)]
+mod subject_cache {
+    #![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
+    use super::*;
+    use crate::memory::MemoryStore;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestClock(AtomicU64);
+    impl Clock for TestClock {
+        fn now_epoch_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    fn key(i: usize) -> (SubjectCacheKey, SubjectKey) {
+        (
+            (None, format!("subject-{i}"), "kyc".into()),
+            SubjectKey {
+                id: format!("key-{i}"),
+                key: Arc::new(KeyHandle::new("AES-256-KW", "test", ())),
+            },
+        )
+    }
+
+    #[test]
+    fn the_subject_key_cache_is_bounded_and_drops_expired_keys() {
+        let store = Arc::new(MemoryStore::new());
+        let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+        let engine = Engine::new(
+            "svc",
+            Arc::new(ProviderChain::new(Vec::new(), false)),
+            store.clone(),
+            store.clone(),
+            store,
+            clock.clone(),
+            300,
+        );
+        let e = &engine.inner;
+        // Many distinct subjects: the cache stays within its bound.
+        for i in 0..MAX_SUBJECT_KEYS + 50 {
+            let (k, v) = key(i);
+            e.cache_subject_key(k, v);
+        }
+        assert!(e.subject_cache().len() <= MAX_SUBJECT_KEYS);
+        // The newest are kept.
+        assert!(
+            e.cached_subject_key(&key(MAX_SUBJECT_KEYS + 49).0)
+                .is_some()
+        );
+        // An expired key is removed when it is looked up, not only skipped.
+        clock.0.store(1_000 + 300_000, Ordering::SeqCst);
+        let before = e.subject_cache().len();
+        assert!(
+            e.cached_subject_key(&key(MAX_SUBJECT_KEYS + 49).0)
+                .is_none()
+        );
+        assert_eq!(e.subject_cache().len(), before - 1);
+        // Adding a key removes every expired one.
+        let (k, v) = key(0);
+        e.cache_subject_key(k, v);
+        assert_eq!(e.subject_cache().len(), 1);
     }
 }

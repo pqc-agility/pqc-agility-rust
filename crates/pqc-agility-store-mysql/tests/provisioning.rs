@@ -1235,6 +1235,25 @@ fn live_cbom_shows_the_current_keys_and_modules() {
     assert_eq!(rows(), first);
     record("Rust 1.94");
     assert_eq!(rows(), first * 2);
+
+    // A row the library did not write (here connections that are not a list), inserted with the
+    // runtime role's grant, is left out: the export and the evaluation still work.
+    let forged = format!("{service}-forged");
+    config(&e.host, e.port, "pqca_rt", "rt-test-only")
+        .pool()
+        .unwrap()
+        .get_conn()
+        .unwrap()
+        .exec_drop(
+            "INSERT INTO security_keys.crypto_provider_inventory (observation_id, node_id, service_name, \
+             library_version, language_runtime, backend, provider_name, provider_version, algorithms_json, \
+             connections_json, observed_datetime, observed_datetime_epoch) VALUES (UUID(), 'n', ?, \
+             '0', 'x', 'core', 'aws-lc-rs', '1', '[]', '{}', NOW(6), 1)",
+            (forged.as_str(),),
+        )
+        .unwrap();
+    let after = e.policy_admin().export_cbom(all).unwrap();
+    assert!(!after.contains(&forged));
 }
 
 /// The attacker's rebuild: changes `new_value` of the last event, recomputes its `row_hash`, and

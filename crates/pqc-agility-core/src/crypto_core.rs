@@ -659,7 +659,7 @@ pub(crate) fn kem_ciphertext_len(kem: &str) -> CoreResult<usize> {
     }
 }
 
-fn is_mac(algorithm: &str) -> bool {
+pub(crate) fn is_mac(algorithm: &str) -> bool {
     algorithm.starts_with("HMAC-") || algorithm == "KMAC256"
 }
 

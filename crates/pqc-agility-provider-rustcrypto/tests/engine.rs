@@ -227,7 +227,11 @@ fn secret_reads_without_the_key_cache() {
         *engine.open_field(&ctx("email"), &back).unwrap(),
         b"alice@example.com"
     );
-    assert_eq!(reads(), 3, "open");
+    assert_eq!(
+        reads(),
+        2,
+        "open: encryption and blind-index keys; the signature is checked with the public key"
+    );
     let q = engine
         .blind_index_query_values("customers", "email", "alice@example.com", Some(ORG))
         .unwrap();
@@ -484,6 +488,67 @@ fn mode_b_writer_refused_the_private_key_protects_but_cannot_open() {
     assert_eq!(
         *s.engine.open_field(&ctx("email"), &w).unwrap(),
         b"frank@example.com"
+    );
+}
+
+/// A reader that the secrets store refuses the writer's signing key: it opens values signed with
+/// a signature algorithm, because verifying needs only the public key, and it cannot protect.
+/// With a MAC, opening needs the secret, as for any reader.
+#[test]
+fn a_reader_refused_the_signing_key_opens_but_cannot_protect() {
+    use pqc_agility_core::engine::KeyMetadataRepository;
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    let b = binding("customer-pii", 1);
+    s.store
+        .provision(&s.chain, &b, &spec("ML-DSA-65", None, true))
+        .unwrap();
+    let signing_ref = s
+        .store
+        .signature_key(&b)
+        .unwrap()
+        .unwrap()
+        .signing_key_ref
+        .unwrap();
+    let v = s
+        .engine
+        .protect_field(&ctx("email"), b"grace@example.com", Some(ORG))
+        .unwrap();
+    let reader = Engine::new(
+        SERVICE,
+        s.chain.clone(),
+        s.store.clone(),
+        Arc::new(Refusing {
+            inner: s.store.clone(),
+            refused: signing_ref,
+        }),
+        s.store.clone(),
+        s.clock.clone(),
+        300,
+    );
+    assert_eq!(
+        *reader.open_field(&ctx("email"), &v).unwrap(),
+        b"grace@example.com"
+    );
+    // Protecting needs the signing key: the cached keys of the read do not hold it.
+    assert!(
+        reader
+            .protect_field(&ctx("email"), b"heidi@example.com", Some(ORG))
+            .is_err()
+    );
+    // A writer that also reads keeps one set of keys for both.
+    let w = s
+        .engine
+        .protect_field(&ctx("email"), b"ivan@example.com", Some(ORG))
+        .unwrap();
+    assert_eq!(
+        *s.engine.open_field(&ctx("email"), &w).unwrap(),
+        b"ivan@example.com"
+    );
+    assert_eq!(
+        *s.engine.open_field(&ctx("email"), &v).unwrap(),
+        b"grace@example.com"
     );
 }
 

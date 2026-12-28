@@ -1625,8 +1625,11 @@ impl MySqlProvisioning {
                 (as_of, self.config.inventory_window_days, as_of),
             )
             .map_err(dbe)?;
+        // The runtime roles can insert rows: one the library did not write (algorithms or
+        // connections that do not parse) is left out, so it cannot stop the export or the
+        // evaluation for every service.
         rows.into_iter()
-            .map(
+            .filter_map(
                 |(
                     service_name,
                     node_id,
@@ -1638,18 +1641,12 @@ impl MySqlProvisioning {
                     json,
                     connections,
                 )| {
-                    let algorithms = ProviderObservation::parse_algorithms_json(&json).ok_or(
-                        ProvisioningError::Store(StoreError::data("inventory algorithms_json")),
-                    )?;
+                    let algorithms = ProviderObservation::parse_algorithms_json(&json)?;
                     let connections = match connections {
                         None => Vec::new(),
-                        Some(json) => ConnectionTls::parse_list_json(&json).ok_or(
-                            ProvisioningError::Store(StoreError::data(
-                                "inventory connections_json",
-                            )),
-                        )?,
+                        Some(json) => ConnectionTls::parse_list_json(&json)?,
                     };
-                    Ok(ProviderUse {
+                    Some(Ok(ProviderUse {
                         connections,
                         service_name,
                         node_id,
@@ -1665,7 +1662,7 @@ impl MySqlProvisioning {
                             cmvp_certificate: cmvp,
                             algorithms,
                         },
-                    })
+                    }))
                 },
             )
             .collect()
