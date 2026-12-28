@@ -7,6 +7,13 @@ says what to check when you update.
 
 ## [Unreleased]
 
+### Changed
+- `key_version` and `row_version` in requests and stored forms are also accepted as a string of
+  ASCII digits (`"7"`), because database drivers such as Node.js `pg` return `bigint` columns as
+  strings; until now the value had to be converted by hand. Anything else in a string (a sign,
+  spaces, a decimal point, an exponent, an empty string, a value above 4294967295) is refused with
+  `invalid_request`, as before. Answers still give both as numbers.
+
 ## [0.1.0-beta.8] - 2026-12-27
 
 ### Changed

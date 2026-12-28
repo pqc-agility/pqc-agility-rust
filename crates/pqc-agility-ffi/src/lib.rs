@@ -793,6 +793,29 @@ fn opt_u32(v: &Value, key: &str) -> FfiResult<Option<u32>> {
     }
 }
 
+/// Reads `key_version` or `row_version`: a JSON number, or a string of ASCII digits only, because
+/// database drivers (Node.js `pg`, among others) return `bigint` columns as strings. Signs, spaces,
+/// decimals, exponents and empty strings are refused, as is a value above `u32::MAX`.
+pub(crate) fn opt_version(v: &Value, key: &str) -> FfiResult<Option<u32>> {
+    match v.get(key) {
+        Some(Value::String(s)) => {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(FfiError::request(format!(
+                    "{key} must be an unsigned integer"
+                )));
+            }
+            s.parse::<u32>()
+                .map(Some)
+                .map_err(|_| FfiError::request(format!("{key} must be an unsigned integer")))
+        }
+        _ => opt_u32(v, key),
+    }
+}
+
+pub(crate) fn version_field(v: &Value, key: &str) -> FfiResult<u32> {
+    opt_version(v, key)?.ok_or_else(|| FfiError::request(format!("{key} is required")))
+}
+
 fn u32_field(v: &Value, key: &str) -> FfiResult<u32> {
     opt_u32(v, key)?.ok_or_else(|| FfiError::request(format!("{key} is required")))
 }
@@ -829,7 +852,7 @@ fn field_context(v: &Value) -> FfiResult<FieldContext> {
         table: str_field(v, "table")?.to_owned(),
         column: str_field(v, "column")?.to_owned(),
         record_pk,
-        row_version: opt_u32(v, "row_version")?,
+        row_version: opt_version(v, "row_version")?,
     })
 }
 
@@ -876,12 +899,12 @@ fn stored_from_json(v: &Value) -> FfiResult<StoredValue> {
         binding: Binding {
             org_id: opt_str(v, "org_id")?.map(str::to_owned),
             key_label: str_field(v, "key_label")?.to_owned(),
-            key_version: u32_field(v, "key_version")?,
+            key_version: version_field(v, "key_version")?,
         },
         ciphertext: str_field(v, "ciphertext")?.to_owned(),
         signature: str_field(v, "signature")?.to_owned(),
         blind_index: opt_str(v, "blind_index")?.map(str::to_owned),
-        row_version: opt_u32(v, "row_version")?,
+        row_version: opt_version(v, "row_version")?,
     })
 }
 
@@ -1052,7 +1075,7 @@ impl EngineHandle {
                 let b = Binding {
                     org_id: opt_str(req, "org_id")?.map(str::to_owned),
                     key_label: str_field(req, "key_label")?.to_owned(),
-                    key_version: u32_field(req, "key_version")?,
+                    key_version: version_field(req, "key_version")?,
                 };
                 let keys = self.engine.public_keys(&b)?;
                 let encryption = keys.encryption.map_or(Value::Null, |e| {
@@ -1190,7 +1213,7 @@ impl ProvisioningHandle {
                 let b = Binding {
                     org_id: opt_str(&req, "org_id")?.map(str::to_owned),
                     key_label: str_field(&req, "key_label")?.to_owned(),
-                    key_version: u32_field(&req, "key_version")?,
+                    key_version: version_field(&req, "key_version")?,
                 };
                 let status = key_status(str_field(&req, "status")?)?;
                 let reason = str_field(&req, "reason")?;
@@ -1241,7 +1264,7 @@ impl ProvisioningHandle {
                 let r = pqc_agility_core::provisioning::CounterpartyKeyImport {
                     counterparty_id: str_field(&req, "counterparty_id")?.to_owned(),
                     key_label: str_field(&req, "key_label")?.to_owned(),
-                    key_version: u32_field(&req, "key_version")?,
+                    key_version: version_field(&req, "key_version")?,
                     encryption,
                     signature,
                 };
@@ -1675,5 +1698,48 @@ mod tests {
             "value_malformed"
         );
         assert!(opt_u32(&json!({"x": -1}), "x").is_err());
+
+        // Drivers return bigint columns as strings: the same stored form, with string versions.
+        let mut text = stored_to_json(&s);
+        text["key_version"] = json!(s.binding.key_version.to_string());
+        if let Some(r) = s.row_version {
+            text["row_version"] = json!(r.to_string());
+        }
+        assert_eq!(stored_from_json(&text).unwrap(), s);
+    }
+
+    #[test]
+    fn versions_accept_digit_strings_only() {
+        let read = |x: Value| opt_version(&json!({ "key_version": x }), "key_version");
+        assert_eq!(read(json!(7)).unwrap(), Some(7));
+        assert_eq!(read(json!("7")).unwrap(), Some(7));
+        assert_eq!(read(json!("007")).unwrap(), Some(7));
+        assert_eq!(read(json!("4294967295")).unwrap(), Some(u32::MAX));
+        assert_eq!(read(Value::Null).unwrap(), None);
+        for bad in [
+            json!(""),
+            json!("+7"),
+            json!("-7"),
+            json!(" 7"),
+            json!("7 "),
+            json!("7.0"),
+            json!("1e3"),
+            json!("0x7"),
+            json!("٧"),
+            json!("4294967296"),
+            json!(-1),
+            json!(7.5),
+            json!(true),
+            json!([7]),
+        ] {
+            let e = read(bad.clone()).unwrap_err();
+            assert_eq!(e.reason, "invalid_request", "{bad}");
+            assert!(
+                e.message
+                    .contains("key_version must be an unsigned integer"),
+                "{bad}"
+            );
+        }
+        assert!(version_field(&json!({}), "key_version").is_err());
     }
 }

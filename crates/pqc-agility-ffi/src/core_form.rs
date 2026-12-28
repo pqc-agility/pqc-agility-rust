@@ -64,7 +64,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     CryptoSettings, FfiError, FfiResult, binding_json, bool_field, cfg, field_context, key_status,
-    only_keys, opt_str, opt_u32, parse, str_field, u32_field, wipe_json,
+    only_keys, opt_str, parse, str_field, u32_field, wipe_json,
 };
 
 /// The provider serving an algorithm, or the two serving a post-quantum hybrid or composite.
@@ -181,7 +181,7 @@ fn binding(v: &Value) -> FfiResult<Binding> {
     Ok(Binding {
         org_id: opt_str(b, "org_id")?.map(str::to_owned),
         key_label: str_field(b, "key_label")?.to_owned(),
-        key_version: u32_field(b, "key_version")?,
+        key_version: crate::version_field(b, "key_version")?,
     })
 }
 
@@ -222,7 +222,7 @@ fn value_from_json(req: &Value) -> FfiResult<ProtectedValue> {
         stored_ciphertext: b64_field(v, "ciphertext_b64")?.to_vec(),
         signature: b64_field(v, "signature_b64")?.to_vec(),
         blind_index,
-        row_version: opt_u32(v, "row_version")?,
+        row_version: crate::opt_version(v, "row_version")?,
     })
 }
 
