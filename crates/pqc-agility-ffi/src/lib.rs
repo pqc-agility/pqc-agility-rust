@@ -114,6 +114,7 @@ impl From<ProvisioningError> for FfiError {
             ProvisioningError::Algorithm(_) => "algorithm_not_allowed",
             ProvisioningError::Policy(_) => "policy_refused",
             ProvisioningError::Store(s) => s.kind().reason().as_str(),
+            ProvisioningError::NotConfigured(_) => "invalid_config",
         };
         Self::new(reason, e.to_string())
     }

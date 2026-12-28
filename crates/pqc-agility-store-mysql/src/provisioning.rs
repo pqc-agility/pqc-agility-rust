@@ -370,6 +370,7 @@ impl MySqlProvisioning {
         req: &KeyVersionRequest,
         actor: &ActorContext,
     ) -> ProvisioningResult<Binding> {
+        pqc_agility_core::provisioning::require_secrets(self.secrets.as_ref())?;
         Self::check_actor(actor)?;
         req.check()?;
         let provider = self.secrets.provider_id().to_owned();
@@ -746,6 +747,9 @@ impl MySqlProvisioning {
             return Err(ProvisioningError::Invalid("reason"));
         }
         let to = status_str(new_status);
+        if to == "destroyed" {
+            pqc_agility_core::provisioning::require_secrets(self.secrets.as_ref())?;
+        }
         let mut conn = self.pool.get_conn().map_err(dbe)?;
         let mut t = self.open(&mut conn)?;
         let from = self.lock_status(&mut t, b)?;
@@ -899,6 +903,7 @@ impl MySqlProvisioning {
         req: &CounterpartyKeyImport,
         actor: &ActorContext,
     ) -> ProvisioningResult<()> {
+        pqc_agility_core::provisioning::require_secrets(self.secrets.as_ref())?;
         Self::check_actor(actor)?;
         validate_key_label(&req.key_label).map_err(|_| ProvisioningError::Invalid("key_label"))?;
         if req.key_version == 0 || (req.encryption.is_none() && req.signature.is_none()) {

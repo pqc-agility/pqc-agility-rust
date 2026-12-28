@@ -7,6 +7,19 @@ says what to check when you update.
 
 ## [Unreleased]
 
+### Changed
+- **The provisioning and erasure parts may run without a `secrets` section.** A part used only for
+  policy administration (assigning profiles, importing a policy pack, evaluating policy, exporting
+  the CBOM) no longer needs a working Vault, OpenBao or AWS configuration. Without one it refuses,
+  before anything changes, every operation that writes or destroys key material
+  (`add_key_version`, `import_counterparty_keys`, and moving a key version to `destroyed`) with
+  `invalid_config`: "this part has no secrets store configured (secrets)". The erasure part never
+  used the section. The engine still requires it: `invalid_config`, "secrets is required to open
+  an engine". Configurations with a `secrets` section behave as before.
+  In Rust, `ProvisioningError` has a new variant `NotConfigured` (an exhaustive `match` needs an
+  arm for it), `SecretKeyWriter` has a new method `configured` with a default, and
+  `engine::NoSecretWriter` is the writer of such a part.
+
 ## [0.1.0-beta.9] - 2026-12-28
 
 ### Changed

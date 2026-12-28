@@ -341,6 +341,70 @@ fn key_versions_history_audit_and_runtime_use() {
 }
 
 #[test]
+fn a_part_without_a_secrets_store_administers_policy_only() {
+    let _g = serial();
+    let e = require_env!();
+    let (org, who) = (uuid(), actor());
+    let without = |pool, config| {
+        PgProvisioning::new(
+            pool,
+            "security_keys",
+            e.chain.clone(),
+            Arc::new(pqc_agility_core::engine::NoSecretWriter),
+            config,
+        )
+        .unwrap()
+    };
+    // Policy work needs no key material.
+    without(e.pol_pool.clone(), ProvisioningConfig::default())
+        .assign_profile(
+            &AssignmentSubject::Tenant(org.clone()),
+            "NIST_FIPS",
+            "2026-01-01",
+            &who,
+        )
+        .unwrap();
+    let not_configured = |r: Result<(), ProvisioningError>| {
+        assert_eq!(
+            r,
+            Err(ProvisioningError::NotConfigured(
+                pqc_agility_core::engine::NO_SECRETS_STORE
+            ))
+        )
+    };
+    // Writing or destroying key material is refused before anything changes.
+    let p = without(
+        e.prov_pool.clone(),
+        ProvisioningConfig {
+            allow_key_destruction: true,
+            production: false,
+            ..ProvisioningConfig::default()
+        },
+    );
+    not_configured(
+        p.add_key_version(&request(&org, "no-store"), &who)
+            .map(|_| ()),
+    );
+    let dev = e.dev();
+    dev.add_key_version(&request(&org, "no-store"), &who)
+        .unwrap();
+    let v1 = b(&org, "no-store", 1);
+    dev.change_key_status(&v1, KeyStatus::VerifyDecryptOnly, "retire", &who)
+        .unwrap();
+    dev.change_key_status(&v1, KeyStatus::Disabled, "retire", &who)
+        .unwrap();
+    not_configured(p.change_key_status(&v1, KeyStatus::Destroyed, "erase", &who));
+    assert_eq!(
+        e.rt.encryption_key(&v1).unwrap().unwrap().status,
+        KeyStatus::Disabled,
+        "the status is unchanged"
+    );
+    // Status changes that keep the material are still allowed.
+    p.change_key_status(&v1, KeyStatus::CompromisedRevoked, "leaked", &who)
+        .unwrap();
+}
+
+#[test]
 fn status_transitions_and_destruction() {
     let _g = serial();
     let e = require_env!();

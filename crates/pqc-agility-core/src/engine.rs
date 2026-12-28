@@ -526,7 +526,36 @@ pub trait SecretKeyWriter: Send + Sync {
     fn store(&self, kind: &str, algorithm: &str, material: &[u8]) -> StoreResult<String>;
     /// Destroys the material behind a reference (key destruction); succeeds if already absent.
     fn destroy(&self, reference: &str) -> StoreResult<()>;
+    /// `false` only for [`NoSecretWriter`]: the part was configured without a secrets store, and
+    /// provisioning refuses every operation that writes or destroys key material before it starts.
+    fn configured(&self) -> bool {
+        true
+    }
 }
+
+/// The writer of a provisioning part configured without a secrets store (policy administration
+/// only). Provisioning checks [`SecretKeyWriter::configured`] before any operation that writes or
+/// destroys key material, so these methods are never reached; they refuse all the same.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoSecretWriter;
+
+impl SecretKeyWriter for NoSecretWriter {
+    fn provider_id(&self) -> &str {
+        "none"
+    }
+    fn store(&self, _kind: &str, _algorithm: &str, _material: &[u8]) -> StoreResult<String> {
+        Err(StoreError::new(StoreErrorKind::Refused, NO_SECRETS_STORE))
+    }
+    fn destroy(&self, _reference: &str) -> StoreResult<()> {
+        Err(StoreError::new(StoreErrorKind::Refused, NO_SECRETS_STORE))
+    }
+    fn configured(&self) -> bool {
+        false
+    }
+}
+
+/// Message of the refusal when a part without a secrets store is asked to write key material.
+pub const NO_SECRETS_STORE: &str = "this part has no secrets store configured (secrets)";
 
 /// `field_crypto_policies` row.
 #[derive(Debug, Clone, PartialEq, Eq)]

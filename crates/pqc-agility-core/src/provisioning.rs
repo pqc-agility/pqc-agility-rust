@@ -26,6 +26,9 @@ pub enum ProvisioningError {
     Policy(String),
     /// Database or secret-store failure.
     Store(StoreError),
+    /// The part is not configured for this operation (reason `invalid_config`), for example a
+    /// part without a secrets store asked to write key material.
+    NotConfigured(&'static str),
 }
 
 impl std::fmt::Display for ProvisioningError {
@@ -38,6 +41,7 @@ impl std::fmt::Display for ProvisioningError {
             Self::Algorithm(a) => write!(f, "algorithm not allowed: {a}"),
             Self::Policy(m) => write!(f, "policy: {m}"),
             Self::Store(m) => write!(f, "store failure: {m}"),
+            Self::NotConfigured(m) => f.write_str(m),
         }
     }
 }
@@ -52,6 +56,17 @@ impl From<StoreError> for ProvisioningError {
 
 /// Result type of provisioning operations.
 pub type ProvisioningResult<T> = Result<T, ProvisioningError>;
+
+/// Refuses an operation that writes or destroys key material when the part has no secrets store.
+pub fn require_secrets(writer: &dyn crate::engine::SecretKeyWriter) -> ProvisioningResult<()> {
+    if writer.configured() {
+        Ok(())
+    } else {
+        Err(ProvisioningError::NotConfigured(
+            crate::engine::NO_SECRETS_STORE,
+        ))
+    }
+}
 
 /// Who is acting, for audit and approvals.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -107,6 +107,7 @@ impl From<ProvisioningError> for Error {
             ProvisioningError::Algorithm(_) => "algorithm_not_allowed",
             ProvisioningError::Policy(_) => "policy_refused",
             ProvisioningError::Store(s) => s.kind().reason().as_str(),
+            ProvisioningError::NotConfigured(_) => "invalid_config",
         };
         Self::new(reason, e.to_string())
     }
@@ -233,6 +234,9 @@ enum Secrets {
         env_prefix: String,
         name_prefix: String,
     },
+    /// No `secrets` section: allowed for the provisioning part (policy administration; it then
+    /// refuses to write or destroy key material) and the erasure part; the engine refuses it.
+    NotConfigured,
 }
 
 /// Both secrets-store ports of an external store (reading for the engine, writing for
@@ -531,51 +535,53 @@ impl Deployment {
         };
         let database_prefix = env_prefix(db, "database")?;
 
-        let secrets = c
-            .get("secrets")
-            .ok_or_else(|| Error::config("secrets is required"))?;
-        let secrets = match cfg(str_field(secrets, "kind"))? {
-            "dev_database" => {
-                only_keys(secrets, "secrets", &["kind", "schema"])?;
-                if !development {
-                    return Err(Error::config(
-                        "the development secret store requires \"profile\": \"development\"",
-                    ));
+        let secrets = match c.get("secrets") {
+            // Only the provisioning and erasure parts may run without one; the engine refuses.
+            None => Secrets::NotConfigured,
+            Some(secrets) => match cfg(str_field(secrets, "kind"))? {
+                "dev_database" => {
+                    only_keys(secrets, "secrets", &["kind", "schema"])?;
+                    if !development {
+                        return Err(Error::config(
+                            "the development secret store requires \"profile\": \"development\"",
+                        ));
+                    }
+                    let schema = cfg(opt_str(secrets, "schema"))?.unwrap_or("security_keys_dev");
+                    ident_check(schema)?;
+                    Secrets::DevDatabase(schema.to_owned())
                 }
-                let schema = cfg(opt_str(secrets, "schema"))?.unwrap_or("security_keys_dev");
-                ident_check(schema)?;
-                Secrets::DevDatabase(schema.to_owned())
-            }
-            "vault_kv" => {
-                only_keys(
-                    secrets,
-                    "secrets",
-                    &["kind", "env_prefix", "mount", "path_prefix"],
-                )?;
-                Secrets::VaultKv {
-                    env_prefix: env_prefix(secrets, "secrets")?,
-                    mount: kv_path(secrets, "mount")?,
-                    path_prefix: kv_path(secrets, "path_prefix")?,
+                "vault_kv" => {
+                    only_keys(
+                        secrets,
+                        "secrets",
+                        &["kind", "env_prefix", "mount", "path_prefix"],
+                    )?;
+                    Secrets::VaultKv {
+                        env_prefix: env_prefix(secrets, "secrets")?,
+                        mount: kv_path(secrets, "mount")?,
+                        path_prefix: kv_path(secrets, "path_prefix")?,
+                    }
                 }
-            }
-            "aws_secrets_manager" => {
-                only_keys(secrets, "secrets", &["kind", "env_prefix", "name_prefix"])?;
-                let name_prefix = cfg(opt_str(secrets, "name_prefix"))?.unwrap_or("pqc-agility/");
-                let ok = !name_prefix.is_empty()
-                    && name_prefix.len() <= 128
-                    && name_prefix.bytes().all(|b| {
-                        b.is_ascii_alphanumeric()
-                            || matches!(b, b'/' | b'_' | b'+' | b'=' | b'.' | b'@' | b'-')
-                    });
-                if !ok {
-                    return Err(Error::config("secrets.name_prefix is invalid"));
+                "aws_secrets_manager" => {
+                    only_keys(secrets, "secrets", &["kind", "env_prefix", "name_prefix"])?;
+                    let name_prefix =
+                        cfg(opt_str(secrets, "name_prefix"))?.unwrap_or("pqc-agility/");
+                    let ok = !name_prefix.is_empty()
+                        && name_prefix.len() <= 128
+                        && name_prefix.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'/' | b'_' | b'+' | b'=' | b'.' | b'@' | b'-')
+                        });
+                    if !ok {
+                        return Err(Error::config("secrets.name_prefix is invalid"));
+                    }
+                    Secrets::AwsSecretsManager {
+                        env_prefix: env_prefix(secrets, "secrets")?,
+                        name_prefix: name_prefix.to_owned(),
+                    }
                 }
-                Secrets::AwsSecretsManager {
-                    env_prefix: env_prefix(secrets, "secrets")?,
-                    name_prefix: name_prefix.to_owned(),
-                }
-            }
-            other => return Err(Error::config(format!("secrets.kind {other}"))),
+                other => return Err(Error::config(format!("secrets.kind {other}"))),
+            },
         };
 
         let kw = c.get("key_wrapping").cloned().unwrap_or(Value::Null);
@@ -770,7 +776,7 @@ impl Deployment {
     /// The external secrets store (Vault / OpenBao KV or AWS Secrets Manager), when configured.
     fn external_store(&self, chain: &Arc<ProviderChain>) -> Result<Option<ExternalStore>> {
         match &self.secrets {
-            Secrets::DevDatabase(_) => Ok(None),
+            Secrets::DevDatabase(_) | Secrets::NotConfigured => Ok(None),
             Secrets::VaultKv {
                 env_prefix,
                 mount,
@@ -865,6 +871,9 @@ impl FromConfig for Engine {
             .service_name
             .clone()
             .ok_or_else(|| Error::config("service_name is required to open an engine"))?;
+        if matches!(d.secrets, Secrets::NotConfigured) {
+            return Err(Error::config("secrets is required to open an engine"));
+        }
         let ttl = d.key_ttl_seconds;
         let chain = d.chain()?;
         let external = d.external_store(&chain)?;
@@ -994,6 +1003,9 @@ impl Provisioning {
                     let store = Arc::new(pg::dev::DevSecretStore::new(pool.clone(), schema)?);
                     Arc::new(pg::dev::DevSecretWriter::new(store, chain.clone(), schema)?)
                 }
+                (None, Secrets::NotConfigured) => {
+                    Arc::new(pqc_agility_core::engine::NoSecretWriter)
+                }
                 (None, _) => return Err(Error::config("secrets")),
             };
             Self::Postgres(pg::provisioning::PgProvisioning::new(
@@ -1012,6 +1024,9 @@ impl Provisioning {
                 (None, Secrets::DevDatabase(schema)) => {
                     let store = Arc::new(my::dev::DevSecretStore::new(pool.clone(), schema)?);
                     Arc::new(my::dev::DevSecretWriter::new(store, chain.clone(), schema)?)
+                }
+                (None, Secrets::NotConfigured) => {
+                    Arc::new(pqc_agility_core::engine::NoSecretWriter)
                 }
                 (None, _) => return Err(Error::config("secrets")),
             };
@@ -1453,5 +1468,37 @@ mod tls_tests {
             deployment(profile, "PQCA_T3").production_tls13(&mut tls13_only);
             assert_eq!(tls13_only, expected, "{profile} {setting:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod secrets_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    const WITHOUT_SECRETS: &str = r#"{"config_version": 1, "profile": "production", "service_name": "t",
+        "database": {"kind": "postgresql", "env_prefix": "PQCA_NS"}}"#;
+
+    #[test]
+    fn the_secrets_section_is_optional_except_for_the_engine() {
+        let d = Deployment::parse(WITHOUT_SECRETS).unwrap();
+        assert!(matches!(d.secrets, Secrets::NotConfigured));
+        assert!(d.external_store(&d.chain().unwrap()).unwrap().is_none());
+        let Err(e) = <Engine as FromConfig>::from_config(WITHOUT_SECRETS) else {
+            panic!("the engine opened without secrets");
+        };
+        assert_eq!(
+            (e.reason.as_str(), e.message.as_str()),
+            ("invalid_config", "secrets is required to open an engine")
+        );
+    }
+
+    #[test]
+    fn not_configured_maps_to_invalid_config() {
+        let e = Error::from(ProvisioningError::NotConfigured(
+            pqc_agility_core::engine::NO_SECRETS_STORE,
+        ));
+        assert_eq!(e.reason, "invalid_config");
+        assert_eq!(e.message, pqc_agility_core::engine::NO_SECRETS_STORE);
     }
 }

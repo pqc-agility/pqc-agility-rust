@@ -97,6 +97,7 @@ impl Fault {
 fn reason(e: &ProvisioningError) -> String {
     match e {
         ProvisioningError::Store(s) => s.kind().reason().as_str().to_owned(),
+        ProvisioningError::NotConfigured(m) => (*m).to_owned(),
         ProvisioningError::Transition(m) => format!("transition not allowed ({m})"),
         other => other.to_string(),
     }

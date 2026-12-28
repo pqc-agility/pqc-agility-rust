@@ -393,6 +393,7 @@ impl PgProvisioning {
         req: &KeyVersionRequest,
         actor: &ActorContext,
     ) -> ProvisioningResult<Binding> {
+        pqc_agility_core::provisioning::require_secrets(self.secrets.as_ref())?;
         Self::check_actor(actor)?;
         req.check()?;
         let provider = self.secrets.provider_id().to_owned();
@@ -777,6 +778,9 @@ impl PgProvisioning {
             return Err(ProvisioningError::Invalid("reason"));
         }
         let to = status_str(new_status);
+        if to == "destroyed" {
+            pqc_agility_core::provisioning::require_secrets(self.secrets.as_ref())?;
+        }
         let mut conn = self.pool.get()?;
         let mut t = self.open(conn.client()?)?;
         let from = self.lock_status(&mut t, b)?;
@@ -945,6 +949,7 @@ impl PgProvisioning {
         req: &CounterpartyKeyImport,
         actor: &ActorContext,
     ) -> ProvisioningResult<()> {
+        pqc_agility_core::provisioning::require_secrets(self.secrets.as_ref())?;
         Self::check_actor(actor)?;
         validate_key_label(&req.key_label).map_err(|_| ProvisioningError::Invalid("key_label"))?;
         opt_uuid(Some(&req.counterparty_id), "counterparty_id")?;
