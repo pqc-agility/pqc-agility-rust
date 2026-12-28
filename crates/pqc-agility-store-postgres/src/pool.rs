@@ -335,7 +335,7 @@ impl PoolInner {
             Some(tls) => config.connect(tls.clone()),
             None => config.connect(NoTls),
         }
-        .map_err(db)?;
+        .map_err(connect_error)?;
         // Not in the startup options, which PgBouncer refuses by default. 0 would mean no limit.
         let ms = self.wait.as_millis().clamp(1, 2_147_483_647).to_string();
         client
@@ -580,5 +580,34 @@ impl Drop for PgConn {
         }
         drop(st);
         self.pool.freed.notify_one();
+    }
+}
+
+/// Maps a failed connection: a server that does not accept TLS, or a TLS handshake that fails, is
+/// named in the message (the kind stays `Unavailable`); anything else maps as any driver error.
+/// Only fixed text is used, never the driver's.
+fn connect_error(e: postgres::Error) -> StoreError {
+    if e.code().is_some() {
+        return db(e);
+    }
+    let mut text = e.to_string();
+    let mut source = std::error::Error::source(&e);
+    while let Some(s) = source {
+        text.push_str(": ");
+        text.push_str(&s.to_string());
+        source = s.source();
+    }
+    if text.contains("server does not support TLS") {
+        StoreError::unavailable(
+            "postgres unavailable: the server does not accept TLS connections; turn TLS on at \
+             the server (in development only, <prefix>_REQUIRE_TLS=false connects without it)",
+        )
+    } else if text.contains("TLS handshake") {
+        StoreError::unavailable(
+            "postgres unavailable: the TLS handshake failed; check that <prefix>_CA_FILE names \
+             the authority that signed the server's certificate, and that the host name matches it",
+        )
+    } else {
+        db(e)
     }
 }

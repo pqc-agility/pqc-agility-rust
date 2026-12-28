@@ -7,6 +7,14 @@ says what to check when you update.
 
 ## [Unreleased]
 
+### Changed
+
+- Clearer messages, with the same reason codes:
+  - PostgreSQL: a server that does not accept TLS, or a TLS handshake that fails, is named in the
+    `store_unavailable` message (it said only "postgres unavailable").
+  - A stored value with a property the library does not write (such as a whole database row)
+    names the property, when it is a plain name, and lists the accepted ones (`value_malformed`).
+
 ## [0.1.0-beta.11] - 2026-12-28
 
 Before updating, run the schema upgrades `2026-12-inventory-connections.sql`, then

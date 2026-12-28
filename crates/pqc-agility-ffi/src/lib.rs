@@ -898,14 +898,27 @@ fn stored_to_json(s: &StoredValue) -> Value {
 }
 
 /// Refuses a stored value (or its binding) with a key the library does not write: the stored form
-/// is exactly what protect returned, so anything else is a changed value. The key is not echoed.
+/// is exactly what protect returned, so anything else is a changed value, or a whole database row.
+/// The message names the key only when it is a plain name (letters, digits, `_`; up to 64), and
+/// lists the keys that are accepted.
 fn only_value_keys(v: &Value, allowed: &[&str]) -> FfiResult<()> {
     if let Value::Object(m) = v
-        && m.keys().any(|k| !allowed.contains(&k.as_str()))
+        && let Some(k) = m.keys().find(|k| !allowed.contains(&k.as_str()))
     {
+        let plain = !k.is_empty()
+            && k.len() <= 64
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        let which = if plain {
+            format!("has the key {k}")
+        } else {
+            "has a key".to_owned()
+        };
         return Err(FfiError::new(
             "value_malformed",
-            "the stored value has a key the library does not write",
+            format!(
+                "the stored value {which}, which the library does not write; it takes only {}",
+                allowed.join(", ")
+            ),
         ));
     }
     Ok(())

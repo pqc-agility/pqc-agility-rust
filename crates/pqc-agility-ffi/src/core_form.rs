@@ -1371,7 +1371,19 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(e.reason, "value_malformed");
+            assert!(e.message.contains("has the key note"), "{}", e.message);
         }
+        // A key that is not a plain name is not repeated in the message.
+        let mut odd = v.clone();
+        odd["a\nb"] = json!("x");
+        let e = call(
+            &core,
+            "open_field",
+            &with(field(&id), json!({"value": odd})),
+        )
+        .unwrap_err();
+        assert_eq!(e.reason, "value_malformed");
+        assert!(!e.message.contains('\n'), "{}", e.message);
         let mut other_row = field(&id);
         other_row["record_pk"] = json!(["0190f1a2-0000-7000-8000-000000000002"]);
         assert!(
