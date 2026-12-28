@@ -27,6 +27,7 @@ use crate::async_ports::{
 use crate::async_ports::{AsyncRotationSource, AsyncStorageBinding};
 use crate::cache::TtlCache;
 use crate::chain::{ProviderChain, Resolution};
+pub use crate::crypto_core::{AppTable, SqlState, StoreDetail};
 use crate::crypto_core::{
     AuthenticationKey, Binding, BlindIndexKey, CoreResult, CryptoCore, CryptoError, EncryptionKey,
     EncryptionMode, FieldContext, KeyStatus, LogContext, ProtectedValue, Reason, ResolvedFieldKeys,
@@ -347,6 +348,7 @@ impl StoreErrorKind {
 pub struct StoreError {
     kind: StoreErrorKind,
     message: String,
+    detail: Option<StoreDetail>,
 }
 
 impl StoreError {
@@ -355,7 +357,39 @@ impl StoreError {
         Self {
             kind,
             message: message.into(),
+            detail: None,
         }
+    }
+
+    /// The same error with where it came from, passed on to the caller of a cryptographic
+    /// operation (see [`StoreDetail`]).
+    #[must_use]
+    pub fn with_detail(mut self, detail: StoreDetail) -> Self {
+        self.detail = Some(detail);
+        self
+    }
+
+    /// The same error, marked as failing on one of the application's own tables; keeps the
+    /// database code already recorded.
+    #[must_use]
+    pub fn on_table(mut self, table: AppTable) -> Self {
+        self.detail = Some(match self.detail {
+            Some(StoreDetail::Database { code, .. }) => StoreDetail::Database {
+                table: Some(table),
+                code,
+            },
+            Some(d @ StoreDetail::AppSchemaNotSet) => d,
+            None => StoreDetail::Database {
+                table: Some(table),
+                code: None,
+            },
+        });
+        self
+    }
+
+    /// Where it came from, if recorded.
+    pub fn detail(&self) -> Option<StoreDetail> {
+        self.detail
     }
 
     /// [`StoreErrorKind::InvalidInput`].
@@ -722,7 +756,7 @@ fn batch_input_ok(batch: &RotationBatch) -> bool {
 }
 
 fn store(e: StoreError) -> CryptoError {
-    CryptoError::new(e.kind().reason())
+    CryptoError::new(e.kind().reason()).with_store_detail(e.detail())
 }
 
 // ----------------------------------------------------------------------------- normalization
@@ -1649,7 +1683,7 @@ impl AsyncEngine {
                     .replay
                     .seen(&h.sender_org_id, h.channel, id)
                     .await
-                    .map_err(store)?,
+                    .map_err(|e| store(e.on_table(AppTable::WireReplayGuard)))?,
                 None => false,
             };
             let stream = h.stream_id.unwrap_or(0);
@@ -1658,7 +1692,7 @@ impl AsyncEngine {
                     .replay
                     .last_sequence(&h.sender_org_id, h.channel, session, stream)
                     .await
-                    .map_err(store)?,
+                    .map_err(|e| store(e.on_table(AppTable::WireSequenceState)))?,
                 None => None,
             };
             let now = self.clock.now_epoch_ms();
@@ -1688,7 +1722,7 @@ impl AsyncEngine {
                         now.saturating_add(window_ms),
                     )
                     .await
-                    .map_err(store)?
+                    .map_err(|e| store(e.on_table(AppTable::WireReplayGuard)))?
             {
                 return fail(Reason::ReplayDetected);
             }
@@ -1697,7 +1731,7 @@ impl AsyncEngine {
                     .replay
                     .advance_sequence(&h.sender_org_id, h.channel, session, stream, seq)
                     .await
-                    .map_err(store)?
+                    .map_err(|e| store(e.on_table(AppTable::WireSequenceState)))?
             {
                 return fail(Reason::SequenceNotIncreasing);
             }

@@ -24,8 +24,8 @@ use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
     BlindIndexKeyRecord, BlindIndexMode, Counterparty, CounterpartyRepository, EncryptionKeyRecord,
     FieldPolicy, FieldPolicyRepository, KeyMetadataRepository, ReplayGuardStore, SecretKeyStore,
-    SignatureKeyRecord, StoreError, StoreErrorKind, StoreResult, WireChannelPolicy,
-    WireChannelPolicyRepository, WireDirection,
+    SignatureKeyRecord, SqlState, StoreDetail, StoreError, StoreErrorKind, StoreResult,
+    WireChannelPolicy, WireChannelPolicyRepository, WireDirection,
 };
 use pqc_agility_core::provider::Backend;
 use pqc_agility_core::storage::TextEncoding;
@@ -62,10 +62,16 @@ fn ident(name: &str) -> StoreResult<&str> {
 /// SQLSTATE (interface contracts, "Store error kinds").
 fn db(e: postgres::Error) -> StoreError {
     match e.code() {
-        Some(code) => StoreError::new(
-            StoreErrorKind::from_sqlstate(code.code()).unwrap_or(StoreErrorKind::Unavailable),
-            format!("postgres error {}", code.code()),
-        ),
+        Some(code) => {
+            let e = StoreError::new(
+                StoreErrorKind::from_sqlstate(code.code()).unwrap_or(StoreErrorKind::Unavailable),
+                format!("postgres error {}", code.code()),
+            );
+            e.with_detail(StoreDetail::Database {
+                table: None,
+                code: SqlState::new(code.code()),
+            })
+        }
         None => StoreError::unavailable("postgres unavailable"),
     }
 }
@@ -411,7 +417,8 @@ impl PgStore {
         } else {
             Err(StoreError::invalid_input(
                 "the application schema for wire replay state is not configured",
-            ))
+            )
+            .with_detail(StoreDetail::AppSchemaNotSet))
         }
     }
 

@@ -33,8 +33,8 @@ use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
     BlindIndexKeyRecord, BlindIndexMode, Counterparty, CounterpartyRepository, EncryptionKeyRecord,
     FieldPolicy, FieldPolicyRepository, KeyMetadataRepository, ReplayGuardStore, SecretKeyStore,
-    SignatureKeyRecord, StoreError, StoreErrorKind, StoreResult, WireChannelPolicy,
-    WireChannelPolicyRepository, WireDirection,
+    SignatureKeyRecord, SqlState, StoreDetail, StoreError, StoreErrorKind, StoreResult,
+    WireChannelPolicy, WireChannelPolicyRepository, WireDirection,
 };
 use pqc_agility_core::provider::Backend;
 use pqc_agility_core::subject::{DataSubjectKeyRepository, WrappedSubjectKey};
@@ -282,7 +282,12 @@ fn db(e: mysql::Error) -> StoreError {
             let kind = mysql_kind(e.code)
                 .or_else(|| StoreErrorKind::from_sqlstate(&e.state))
                 .unwrap_or(StoreErrorKind::Unavailable);
-            StoreError::new(kind, format!("mysql error {}", e.code))
+            StoreError::new(kind, format!("mysql error {}", e.code)).with_detail(
+                StoreDetail::Database {
+                    table: None,
+                    code: SqlState::new(&e.state),
+                },
+            )
         }
         _ => StoreError::unavailable("mysql unavailable"),
     }
@@ -659,7 +664,8 @@ impl MySqlStore {
         } else {
             Err(StoreError::invalid_input(
                 "the application schema for wire replay state is not configured",
-            ))
+            )
+            .with_detail(StoreDetail::AppSchemaNotSet))
         }
     }
 

@@ -87,7 +87,12 @@ impl From<CryptoError> for FfiError {
     fn from(e: CryptoError) -> Self {
         Self {
             reason: e.reason().as_str().to_owned(),
-            message: format!("operation failed: {}", e.reason().as_str()),
+            // A store failure says where it came from (fixed names and a code, never a value);
+            // a cryptographic failure says only its reason.
+            message: match e.store_detail() {
+                Some(d) => d.to_string(),
+                None => format!("operation failed: {}", e.reason().as_str()),
+            },
             correlation_id: e.correlation_id(),
         }
     }

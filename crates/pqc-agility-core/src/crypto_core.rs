@@ -145,6 +145,94 @@ impl Reason {
     }
 }
 
+/// One of the application's own tables that the library uses inside a cryptographic operation,
+/// created by the application from the templates (`07_application_templates.sql`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppTable {
+    /// `wire_replay_guard`: message IDs a receiver has accepted.
+    WireReplayGuard,
+    /// `wire_sequence_state`: the last sequence number of each session.
+    WireSequenceState,
+}
+
+impl AppTable {
+    /// The table's name in the templates.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WireReplayGuard => "wire_replay_guard",
+            Self::WireSequenceState => "wire_sequence_state",
+        }
+    }
+}
+
+/// A database error code: a five-character SQLSTATE (PostgreSQL, MySQL, MariaDB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqlState([u8; 5]);
+
+impl SqlState {
+    /// The code, if `state` is five ASCII letters or digits.
+    pub fn new(state: &str) -> Option<Self> {
+        let b: [u8; 5] = state.as_bytes().try_into().ok()?;
+        b.iter().all(u8::is_ascii_alphanumeric).then_some(Self(b))
+    }
+
+    /// The code as text.
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("?????")
+    }
+
+    /// The standard name of the codes a setup mistake gives, if this is one of them.
+    pub fn name(&self) -> Option<&'static str> {
+        Some(match self.as_str() {
+            "42P01" | "42S02" => "undefined table",
+            "42703" | "42S22" => "undefined column",
+            "42501" => "insufficient privilege",
+            "3F000" => "schema does not exist",
+            "3D000" => "database does not exist",
+            "28000" | "28P01" => "authentication failed",
+            _ => return None,
+        })
+    }
+}
+
+/// Where a store failure inside a cryptographic operation came from. It is built only from fixed
+/// names and an error code, so it can never carry a value, a key or plaintext.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreDetail {
+    /// The application schema (`<prefix>_APP_SCHEMA`) is not set.
+    AppSchemaNotSet,
+    /// A database error, with its code when the database gave one, on one of the application's
+    /// own tables or elsewhere.
+    Database {
+        /// The application's table, if the failure was on one.
+        table: Option<AppTable>,
+        /// The SQLSTATE.
+        code: Option<SqlState>,
+    },
+}
+
+impl fmt::Display for StoreDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AppSchemaNotSet => {
+                f.write_str("the application schema is not set (<prefix>_APP_SCHEMA)")
+            }
+            Self::Database { table, code } => {
+                if let Some(t) = table {
+                    write!(f, "table {} in the application schema: ", t.as_str())?;
+                }
+                match code {
+                    Some(c) => match c.name() {
+                        Some(n) => write!(f, "{n} (SQLSTATE {})", c.as_str()),
+                        None => write!(f, "database error (SQLSTATE {})", c.as_str()),
+                    },
+                    None => f.write_str("database error"),
+                }
+            }
+        }
+    }
+}
+
 /// The uniform error of every core operation. Its `Display` form is always the public code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CryptoError {
@@ -152,6 +240,9 @@ pub struct CryptoError {
     /// Correlation identifier (a UUID as a 128-bit number), assigned by the engine when the
     /// failure is recorded.
     correlation: Option<u128>,
+    /// Where a store failure came from; set only for store reasons, never for a cryptographic
+    /// failure, so it cannot help an attacker tell one cryptographic failure from another.
+    store: Option<StoreDetail>,
 }
 
 impl CryptoError {
@@ -163,7 +254,32 @@ impl CryptoError {
         Self {
             reason,
             correlation: None,
+            store: None,
         }
+    }
+
+    /// The same error with where its store failure came from. Ignored unless the reason is a
+    /// store reason (`invalid_input` or `store_*`).
+    #[must_use]
+    pub fn with_store_detail(self, detail: Option<StoreDetail>) -> Self {
+        let store_reason = matches!(
+            self.reason,
+            Reason::InvalidInput
+                | Reason::StoreUnavailable
+                | Reason::StoreConflict
+                | Reason::StoreBusy
+                | Reason::StoreRefused
+                | Reason::StoreDataInvalid
+        );
+        Self {
+            store: if store_reason { detail } else { None },
+            ..self
+        }
+    }
+
+    /// Where a store failure came from, if known.
+    pub fn store_detail(&self) -> Option<StoreDetail> {
+        self.store
     }
 
     /// The internal reason, for logs.
@@ -1362,4 +1478,78 @@ fn split(key: &EncryptionKey, stored: &[u8]) -> CoreResult<Parts> {
         iv: iv.to_vec(),
         ciphertext: ciphertext.to_vec(),
     })
+}
+
+#[cfg(test)]
+mod store_detail_tests {
+    use super::*;
+
+    #[test]
+    fn only_store_reasons_keep_a_detail() {
+        let d = StoreDetail::Database {
+            table: Some(AppTable::WireReplayGuard),
+            code: SqlState::new("42P01"),
+        };
+        for r in [
+            Reason::InvalidInput,
+            Reason::StoreRefused,
+            Reason::StoreUnavailable,
+        ] {
+            assert_eq!(
+                CryptoError::new(r)
+                    .with_store_detail(Some(d))
+                    .store_detail(),
+                Some(d)
+            );
+        }
+        for r in [
+            Reason::MacInvalid,
+            Reason::SignatureInvalid,
+            Reason::DecryptionFailed,
+            Reason::ReplayDetected,
+            Reason::KeyNotFound,
+        ] {
+            assert_eq!(
+                CryptoError::new(r)
+                    .with_store_detail(Some(d))
+                    .store_detail(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn details_read_as_fixed_names_and_codes() {
+        let table = |code| StoreDetail::Database {
+            table: Some(AppTable::WireReplayGuard),
+            code: SqlState::new(code),
+        };
+        assert_eq!(
+            table("42P01").to_string(),
+            "table wire_replay_guard in the application schema: undefined table (SQLSTATE 42P01)"
+        );
+        assert_eq!(
+            table("08006").to_string(),
+            "table wire_replay_guard in the application schema: database error (SQLSTATE 08006)"
+        );
+        assert_eq!(
+            StoreDetail::AppSchemaNotSet.to_string(),
+            "the application schema is not set (<prefix>_APP_SCHEMA)"
+        );
+        assert_eq!(
+            StoreDetail::Database {
+                table: None,
+                code: SqlState::new("42501")
+            }
+            .to_string(),
+            "insufficient privilege (SQLSTATE 42501)"
+        );
+        for bad in ["", "4201", "42P011", "42 01", "42P0\u{e9}"] {
+            assert_eq!(SqlState::new(bad), None, "{bad}");
+        }
+        assert_eq!(
+            table("bad").to_string(),
+            "table wire_replay_guard in the application schema: database error"
+        );
+    }
 }
