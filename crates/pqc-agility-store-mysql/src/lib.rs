@@ -369,6 +369,7 @@ struct Sql {
     tomb_insert: String,
     tomb_reinstate: String,
     inventory_insert: String,
+    inventory_refresh: String,
 }
 
 impl Sql {
@@ -498,16 +499,19 @@ impl Sql {
                  last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? \
                  WHERE org_id <=> ? AND data_subject_id = ?"
             ),
-            // One row per distinct observation (content_sha256); an unchanged one gets its time
-            // refreshed at most hourly, so the newest observation stays current for the CBOM. The
-            // epoch is assigned last: both conditions read the stored value.
+            // One row per distinct observation (content_sha256): a second insert of the same one hits
+            // the unique key, and then only its time is refreshed, at most hourly, so the newest
+            // observation stays current for the CBOM. Two statements, not ON DUPLICATE KEY UPDATE:
+            // MariaDB requires UPDATE on every inserted column for that, and the runtime role may
+            // update only the two time columns.
             inventory_insert: format!(
                 "INSERT INTO {k}.crypto_provider_inventory (observation_id, node_id, service_name, library_version, language_runtime, \
                  backend, provider_name, provider_version, validated_module, cmvp_certificate, algorithms_json, observed_datetime, \
-                 observed_datetime_epoch, connections_json, content_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON DUPLICATE KEY UPDATE \
-                 observed_datetime = IF(observed_datetime_epoch < VALUES(observed_datetime_epoch) - 3600000, VALUES(observed_datetime), observed_datetime), \
-                 observed_datetime_epoch = IF(observed_datetime_epoch < VALUES(observed_datetime_epoch) - 3600000, VALUES(observed_datetime_epoch), observed_datetime_epoch)"
+                 observed_datetime_epoch, connections_json, content_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
+            inventory_refresh: format!(
+                "UPDATE {k}.crypto_provider_inventory SET observed_datetime = ?, observed_datetime_epoch = ? \
+                 WHERE content_sha256 = ? AND observed_datetime_epoch < ?"
             ),
             tomb_check: format!(
                 "SELECT 1 FROM {k}.data_subject_tombstones WHERE org_id <=> ? AND data_subject_id = ? AND key_label = ? \
@@ -644,10 +648,25 @@ impl MySqlStore {
                 time::datetime(ms).into(),
                 i64::try_from(ms).unwrap_or(i64::MAX).into(),
                 connections.as_str().into(),
-                content.into(),
+                content.as_str().into(),
             ];
-            c.exec_drop(&self.sql.inventory_insert, params)
-                .map_err(db)?;
+            match c.exec_drop(&self.sql.inventory_insert, params) {
+                Ok(()) => {}
+                Err(e) if is_duplicate(&e) => {
+                    let epoch = i64::try_from(ms).unwrap_or(i64::MAX);
+                    c.exec_drop(
+                        &self.sql.inventory_refresh,
+                        (
+                            time::datetime(ms),
+                            epoch,
+                            content.as_str(),
+                            epoch.saturating_sub(3_600_000),
+                        ),
+                    )
+                    .map_err(db)?;
+                }
+                Err(e) => return Err(db(e)),
+            }
             written = written.saturating_add(1);
         }
         Ok(written)
