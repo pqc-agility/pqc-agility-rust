@@ -1212,6 +1212,29 @@ pub struct SignaturePublicKey {
     pub public_key: Vec<u8>,
 }
 
+/// A public key's fingerprint: the SHA-256 of its bytes, in lowercase hex (64 characters), as
+/// stored in `public_key_fingerprint`. Partners compare it out of band before importing a key.
+pub fn public_key_fingerprint(public_key: &[u8]) -> String {
+    Sha256::digest(public_key)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl EncryptionPublicKey {
+    /// See [`public_key_fingerprint`].
+    pub fn fingerprint(&self) -> String {
+        public_key_fingerprint(&self.public_key)
+    }
+}
+
+impl SignaturePublicKey {
+    /// See [`public_key_fingerprint`].
+    pub fn fingerprint(&self) -> String {
+        public_key_fingerprint(&self.public_key)
+    }
+}
+
 /// `ICryptoAgilityEngine`, asynchronous form: the engine logic, over asynchronous ports. Runs
 /// on any executor; its futures are `Send`. Cryptographic operations run inline (most complete
 /// in well under a millisecond; hosts may move SLH-DSA signing or very large values to a

@@ -817,6 +817,29 @@ pub(crate) fn opt_version(v: &Value, key: &str) -> FfiResult<Option<u32>> {
     }
 }
 
+/// A partner's public key, checked against the `fingerprint` given with it, if any: the SHA-256
+/// of the key in lowercase hex, as `public_keys` returns it and as compared out of band.
+fn checked_public_key(v: &Value, what: &str, key: Vec<u8>) -> FfiResult<Vec<u8>> {
+    if let Some(expected) = opt_str(v, "fingerprint")? {
+        if expected.len() != 64
+            || !expected
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(FfiError::request(format!(
+                "{what}.fingerprint must be 64 lowercase hex characters"
+            )));
+        }
+        if pqc_agility_core::engine::public_key_fingerprint(&key) != expected {
+            return Err(FfiError::new(
+                "fingerprint_mismatch",
+                format!("the {what} public key does not match its fingerprint"),
+            ));
+        }
+    }
+    Ok(key)
+}
+
 pub(crate) fn version_field(v: &Value, key: &str) -> FfiResult<u32> {
     opt_version(v, key)?.ok_or_else(|| FfiError::request(format!("{key} is required")))
 }
@@ -1087,12 +1110,14 @@ impl EngineHandle {
                     json!({
                         "cipher": e.cipher,
                         "kem_algorithm": e.kem_algorithm,
+                        "fingerprint": e.fingerprint(),
                         "public_key_b64": B64.encode(e.public_key),
                     })
                 });
                 let signature = keys.signature.map(|s| {
                     json!({
                         "algorithm": s.algorithm,
+                        "fingerprint": s.fingerprint(),
                         "public_key_b64": B64.encode(s.public_key),
                     })
                 });
@@ -1255,14 +1280,14 @@ impl ProvisioningHandle {
                     Some(e) => Some((
                         str_field(e, "cipher")?.to_owned(),
                         str_field(e, "kem_algorithm")?.to_owned(),
-                        b64(e, "public_key_b64")?,
+                        checked_public_key(e, "encryption", b64(e, "public_key_b64")?)?,
                     )),
                     None => None,
                 };
                 let signature = match req.get("signature").filter(|v| !v.is_null()) {
                     Some(sg) => Some((
                         str_field(sg, "algorithm")?.to_owned(),
-                        b64(sg, "public_key_b64")?,
+                        checked_public_key(sg, "signature", b64(sg, "public_key_b64")?)?,
                     )),
                     None => None,
                 };
@@ -1711,6 +1736,38 @@ mod tests {
             text["row_version"] = json!(r.to_string());
         }
         assert_eq!(stored_from_json(&text).unwrap(), s);
+    }
+
+    #[test]
+    fn public_keys_are_checked_against_their_fingerprint() {
+        let key = b"partner public key".to_vec();
+        let fp = pqc_agility_core::engine::public_key_fingerprint(&key);
+        assert_eq!(fp.len(), 64);
+        // No fingerprint given: accepted as before.
+        assert_eq!(
+            checked_public_key(&json!({}), "signature", key.clone()).unwrap(),
+            key
+        );
+        assert_eq!(
+            checked_public_key(&json!({ "fingerprint": fp }), "signature", key.clone()).unwrap(),
+            key
+        );
+        let mut other = fp.clone().into_bytes();
+        other[0] = if other[0] == b'0' { b'1' } else { b'0' };
+        let other = String::from_utf8(other).unwrap();
+        let e = checked_public_key(&json!({ "fingerprint": other }), "signature", key.clone())
+            .unwrap_err();
+        assert_eq!(e.reason, "fingerprint_mismatch");
+        for bad in [
+            json!(""),
+            json!(fp.to_uppercase()),
+            json!(fp.chars().skip(1).collect::<String>()),
+            json!(7),
+        ] {
+            let e = checked_public_key(&json!({ "fingerprint": bad }), "encryption", key.clone())
+                .unwrap_err();
+            assert_eq!(e.reason, "invalid_request", "{bad}");
+        }
     }
 
     #[test]

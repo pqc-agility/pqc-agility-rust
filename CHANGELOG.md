@@ -15,6 +15,15 @@ says what to check when you update.
   that `<prefix>_APP_SCHEMA` is not set. The detail is built only from fixed table names and the
   SQLSTATE, so it cannot carry a value, and it is given only for store reasons (`invalid_input`,
   `store_*`): a cryptographic failure still gives only its reason. Reasons are unchanged.
+
+### Added
+- **Public key fingerprints.** `public_keys` gives each key's `fingerprint`: the SHA-256 of the
+  key in lowercase hex, the value stored in `public_key_fingerprint`
+  (`EncryptionPublicKey::fingerprint`, `SignaturePublicKey::fingerprint`,
+  `engine::public_key_fingerprint` in Rust). `import_counterparty_keys` accepts an optional
+  `fingerprint` beside each key and refuses a key that does not match it with
+  `fingerprint_mismatch`, so a partner's key can be checked against the fingerprint confirmed over
+  a second channel. Requests without it behave as before.
 - `key_version` and `row_version` in requests and stored forms are also accepted as a string of
   ASCII digits (`"7"`), because database drivers such as Node.js `pg` return `bigint` columns as
   strings; until now the value had to be converted by hand. Anything else in a string (a sign,
