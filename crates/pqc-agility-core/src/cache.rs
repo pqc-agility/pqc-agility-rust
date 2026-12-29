@@ -36,16 +36,34 @@ impl<K: Eq + Hash, V: Clone> TtlCache<K, V> {
             .map(|(v, _)| v.clone())
     }
 
-    pub(crate) fn insert(&self, key: K, value: V, now_ms: u64) {
-        self.insert_for(key, value, now_ms, self.ttl_ms);
+    /// Inserts only if `still_valid` holds, checked while the map is locked: an invalidation that
+    /// marks itself before taking the lock either makes it false or removes the entry after.
+    pub(crate) fn insert_if(
+        &self,
+        key: K,
+        value: V,
+        now_ms: u64,
+        still_valid: impl FnOnce() -> bool,
+    ) {
+        self.insert_for_if(key, value, now_ms, self.ttl_ms, still_valid);
     }
 
-    /// Inserts with its own lifetime (a per-label key time limit); 0 caches nothing.
-    pub(crate) fn insert_for(&self, key: K, value: V, now_ms: u64, ttl_ms: u64) {
+    /// [`Self::insert_for`] and [`Self::insert_if`] together.
+    pub(crate) fn insert_for_if(
+        &self,
+        key: K,
+        value: V,
+        now_ms: u64,
+        ttl_ms: u64,
+        still_valid: impl FnOnce() -> bool,
+    ) {
         if ttl_ms == 0 {
             return;
         }
         let mut map = self.lock();
+        if !still_valid() {
+            return;
+        }
         if map.len() >= SWEEP_AT {
             map.retain(|_, (_, expires)| now_ms < *expires);
         }

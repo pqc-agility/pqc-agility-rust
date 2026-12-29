@@ -259,14 +259,15 @@ impl Sql {
                 "SELECT (SELECT last_row_hash::text FROM {k}.audit_chain_head WHERE chain_name = 'key_lifecycle_audit_log'), \
                  (SELECT erasure_count FROM {k}.data_subject_erasure_head WHERE head_name = 'data_subject_keys')"
             ),
-            // The chain after a row, followed through prev_row_hash (unique), oldest first.
+            // The chain after a row, followed through prev_row_hash (unique), oldest first; the
+            // hashes stay char(64) so each step uses the unique index.
             changes_after: format!(
                 "WITH RECURSIVE c (n, row_hash, org_id, key_label, target_table, target_id) AS ( \
-                 SELECT 1, row_hash::text, org_id::text, key_label::text, target_table::text, target_id::text \
-                 FROM {k}.key_lifecycle_audit_log WHERE prev_row_hash = $1::text \
-                 UNION ALL SELECT c.n + 1, l.row_hash::text, l.org_id::text, l.key_label::text, l.target_table::text, l.target_id::text \
+                 SELECT 1, row_hash, org_id, key_label, target_table, target_id \
+                 FROM {k}.key_lifecycle_audit_log WHERE prev_row_hash = $1::bpchar \
+                 UNION ALL SELECT c.n + 1, l.row_hash, l.org_id, l.key_label, l.target_table, l.target_id \
                  FROM {k}.key_lifecycle_audit_log l JOIN c ON l.prev_row_hash = c.row_hash WHERE c.n < $2::bigint) \
-                 SELECT row_hash, org_id, key_label, target_table, target_id FROM c ORDER BY n"
+                 SELECT row_hash::text, org_id::text, key_label::text, target_table::text, target_id::text FROM c ORDER BY n"
             ),
             current_version: format!(
                 "SELECT MAX(key_version) FROM {k}.message_encryption_keys \

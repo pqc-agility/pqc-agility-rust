@@ -12,9 +12,11 @@ says what to check when you update.
 What to check when updating:
 
 - Run the schema upgrade `upgrades/2026-12-erasure-head.sql` (MySQL, MariaDB or PostgreSQL)
-  before updating: the key change check, now on by default, reads its new table, and an engine
-  refuses to open without it (the message names the script). Or set `cache.key_change_check` to
-  `"off"`.
+  before updating, whatever the settings: subject-key deletions now move its erasure counter in
+  the same transaction, and the key change check, now on by default, reads it (an engine refuses
+  to open without it and names the script). Update the services that run erasures before the
+  others, so every erasure moves the counter. A role of your own that deletes subject keys needs
+  `UPDATE` on `data_subject_erasure_head`.
 - A `<prefix>_APP_SCHEMA` that is set but empty is now refused (see Changed); unset it if the part
   needs no application schema.
 - Rust: `PgConfig` and `MySqlConfig` have a new public field, `client_cert`; code that builds them

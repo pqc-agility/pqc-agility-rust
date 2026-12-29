@@ -423,11 +423,18 @@ fn without_the_check_a_change_waits_for_the_key_time_limit_of_its_label() {
 }
 
 #[test]
-fn a_chain_that_no_longer_leads_to_the_head_drops_every_cached_key() {
+fn a_chain_that_no_longer_leads_to_the_head_or_cannot_be_read_drops_every_cached_key() {
+    for walk_fails in [false, true] {
+        chain_case(walk_fails);
+    }
+}
+
+fn chain_case(walk_fails: bool) {
     // A store whose chain lost the entry the engine last saw (as after a restore).
     struct Restored {
         store: Arc<MemoryStore>,
         restored: std::sync::atomic::AtomicBool,
+        walk_fails: bool,
     }
     impl pqc_agility_core::engine::KeyMetadataRepository for Restored {
         fn current_version(
@@ -468,7 +475,7 @@ fn a_chain_that_no_longer_leads_to_the_head_drops_every_cached_key() {
             &self,
         ) -> pqc_agility_core::engine::StoreResult<pqc_agility_core::engine::ChangeMarks> {
             let mut m = self.store.change_marks()?;
-            if self.restored.load(Ordering::SeqCst) {
+            if self.restored.load(Ordering::SeqCst) && !self.walk_fails {
                 m.chain_head = "f".repeat(64);
             }
             Ok(m)
@@ -479,6 +486,11 @@ fn a_chain_that_no_longer_leads_to_the_head_drops_every_cached_key() {
             limit: u32,
         ) -> pqc_agility_core::engine::StoreResult<Vec<pqc_agility_core::engine::KeyChange>>
         {
+            if self.walk_fails && self.restored.load(Ordering::SeqCst) {
+                return Err(pqc_agility_core::engine::StoreError::unavailable(
+                    "statement timeout",
+                ));
+            }
             self.store.changes_after(after_hash, limit)
         }
     }
@@ -486,6 +498,7 @@ fn a_chain_that_no_longer_leads_to_the_head_drops_every_cached_key() {
     let restored = Arc::new(Restored {
         store: s.store.clone(),
         restored: std::sync::atomic::AtomicBool::new(false),
+        walk_fails,
     });
     let engine = Engine::new(
         SERVICE,
@@ -509,13 +522,22 @@ fn a_chain_that_no_longer_leads_to_the_head_drops_every_cached_key() {
     let v = engine
         .protect_field(&ctx("email"), b"bob@example.com", Some(ORG))
         .unwrap();
-    // Changed with no record the engine can follow: only dropping everything finds it.
+    // Changed with no record the engine can follow, or one it cannot read: only dropping
+    // everything finds it.
     restored.restored.store(true, Ordering::SeqCst);
     s.store
         .set_status(&binding("customer-pii", 1), KeyStatus::CompromisedRevoked);
     assert_eq!(
         reason(engine.open_field(&ctx("email"), &v)),
         Reason::KeyStatusNotUsable
+    );
+    assert_eq!(
+        engine
+            .security_counts()
+            .by_operation
+            .get("key_change_check")
+            .copied(),
+        walk_fails.then_some(1)
     );
 }
 
@@ -1527,5 +1549,31 @@ fn classical_signatures_still_verify() {
     assert_eq!(
         reason(s.engine.open_field(&field, &v)),
         Reason::SignatureInvalid
+    );
+}
+
+#[test]
+fn a_label_time_limit_of_zero_keeps_no_key() {
+    let mut s = setup();
+    s.engine = s.engine.with_key_ttl_for_label("customer-pii", 0);
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("HMAC-SHA512", None, true),
+        )
+        .unwrap();
+    let v = s
+        .engine
+        .protect_field(&ctx("email"), b"bob@example.com", Some(ORG))
+        .unwrap();
+    s.store
+        .set_status(&binding("customer-pii", 1), KeyStatus::CompromisedRevoked);
+    assert_eq!(
+        reason(s.engine.open_field(&ctx("email"), &v)),
+        Reason::KeyStatusNotUsable,
+        "nothing was cached: the next use reloads the key"
     );
 }

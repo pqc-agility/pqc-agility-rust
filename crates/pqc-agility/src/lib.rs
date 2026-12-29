@@ -1380,8 +1380,8 @@ impl FromConfig for Engine {
             // Refuse to open rather than count a failure on every operation.
             if let Err(e) = metadata.change_marks() {
                 return Err(Error::config(format!(
-                    "the key change check cannot read its marks ({}): apply the schema upgrade \
-                     upgrades/2026-12-erasure-head.sql, or set cache.key_change_check to \"off\"",
+                    "the key change check cannot read its marks ({}); if the database is \
+                     reachable, apply the schema upgrade upgrades/2026-12-erasure-head.sql",
                     e.message()
                 )));
             }

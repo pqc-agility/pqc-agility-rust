@@ -1054,14 +1054,13 @@ impl KeyResolver {
             return Ok(k);
         }
         let k = Arc::new(self.own_authentication(binding).await?);
-        if self.unchanged_since(generation) {
-            self.own_authentication.insert_for(
-                binding.clone(),
-                k.clone(),
-                now,
-                self.ttl_for(&binding.key_label),
-            );
-        }
+        self.own_authentication.insert_for_if(
+            binding.clone(),
+            k.clone(),
+            now,
+            self.ttl_for(&binding.key_label),
+            || self.unchanged_since(generation),
+        );
         Ok(k)
     }
 
@@ -1088,14 +1087,13 @@ impl KeyResolver {
             .map_err(store)?
             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
         let k = Arc::new(self.authentication_with(rec, false).await?);
-        if self.unchanged_since(generation) {
-            self.own_verification.insert_for(
-                binding.clone(),
-                k.clone(),
-                now,
-                self.ttl_for(&binding.key_label),
-            );
-        }
+        self.own_verification.insert_for_if(
+            binding.clone(),
+            k.clone(),
+            now,
+            self.ttl_for(&binding.key_label),
+            || self.unchanged_since(generation),
+        );
         Ok(k)
     }
 
@@ -1119,14 +1117,13 @@ impl KeyResolver {
             .map_err(store)?
             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
         let k = Arc::new(self.encryption_with(rec, false).await?);
-        if self.unchanged_since(generation) {
-            self.own_encapsulation.insert_for(
-                binding.clone(),
-                k.clone(),
-                now,
-                self.ttl_for(&binding.key_label),
-            );
-        }
+        self.own_encapsulation.insert_for_if(
+            binding.clone(),
+            k.clone(),
+            now,
+            self.ttl_for(&binding.key_label),
+            || self.unchanged_since(generation),
+        );
         Ok(k)
     }
 
@@ -1138,14 +1135,13 @@ impl KeyResolver {
             return Ok(k);
         }
         let k = Arc::new(self.own_encryption(binding).await?);
-        if self.unchanged_since(generation) {
-            self.own_encryption.insert_for(
-                binding.clone(),
-                k.clone(),
-                now,
-                self.ttl_for(&binding.key_label),
-            );
-        }
+        self.own_encryption.insert_for_if(
+            binding.clone(),
+            k.clone(),
+            now,
+            self.ttl_for(&binding.key_label),
+            || self.unchanged_since(generation),
+        );
         Ok(k)
     }
 
@@ -1246,14 +1242,13 @@ impl KeyResolver {
         }
         let (keys, encoding) = self.load_blind_index(binding).await?;
         let found = BlindIndexKeys::Only(Arc::new(keys), encoding);
-        if self.unchanged_since(generation) {
-            self.blind_index_only.insert_for(
-                binding.clone(),
-                found.clone(),
-                now,
-                self.ttl_for(&binding.key_label),
-            );
-        }
+        self.blind_index_only.insert_for_if(
+            binding.clone(),
+            found.clone(),
+            now,
+            self.ttl_for(&binding.key_label),
+            || self.unchanged_since(generation),
+        );
         Ok(found)
     }
 
@@ -1297,15 +1292,18 @@ impl KeyResolver {
         let to_sign = to_sign || (to_open && had_sign);
         let generation = self.generation();
         let keys = Arc::new(self.load(binding, to_open, to_sign).await?);
-        if !self.unchanged_since(generation) {
-            return Ok(keys);
-        }
+        let ttl = self.ttl_for(&binding.key_label);
         let can_open = to_open || matches!(keys.encryption.mode, EncryptionMode::Symmetric(_));
         let can_sign = to_sign || keys.authentication.secret.is_some();
-        self.cache().insert(
+        let mut cache = self.cache();
+        // Checked under the lock: an invalidation marks itself before it takes the lock.
+        if ttl == 0 || !self.unchanged_since(generation) {
+            return Ok(keys);
+        }
+        cache.insert(
             binding.clone(),
             CacheEntry {
-                expires_at_ms: now.saturating_add(self.ttl_for(&binding.key_label)),
+                expires_at_ms: now.saturating_add(ttl),
                 keys: keys.clone(),
                 can_open,
                 can_sign,
@@ -1830,15 +1828,17 @@ impl AsyncEngine {
         let Some(c) = &self.change_check else {
             return;
         };
-        let marks = match self.metadata.change_marks().await {
-            Ok(m) => m,
-            Err(e) => return self.count_check_failure(e),
-        };
+        // Read before the marks: a concurrent call that records newer marks meanwhile then only
+        // makes this one walk entries it already covers, never skip any.
         let seen = c
             .seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let marks = match self.metadata.change_marks().await {
+            Ok(m) => m,
+            Err(e) => return self.count_check_failure(e),
+        };
         match seen {
             Some(seen) if seen == marks => return,
             // First success: keys cached while the marks could not be read are not trusted.
@@ -1860,7 +1860,12 @@ impl AsyncEngine {
                         }
                         // Too many changes, or a chain that no longer leads here (a restore).
                         Ok(_) => self.invalidate_keys(None, None),
-                        Err(e) => return self.count_check_failure(e),
+                        // The head moved but what changed cannot be read: nothing cached is
+                        // trusted.
+                        Err(e) => {
+                            self.count_check_failure(e);
+                            self.invalidate_keys(None, None);
+                        }
                     }
                 }
                 if seen.erasures != marks.erasures {
@@ -1972,9 +1977,9 @@ impl AsyncEngine {
                     .await
                     .map_err(store)?
                     .ok_or(CryptoError::new(Reason::PolicyNotFound))?;
-                if self.resolver.unchanged_since(generation) {
-                    self.wire_cache.policies.insert(key, p.clone(), now);
-                }
+                self.wire_cache.policies.insert_if(key, p.clone(), now, || {
+                    self.resolver.unchanged_since(generation)
+                });
                 p
             }
         };
@@ -2008,14 +2013,13 @@ impl AsyncEngine {
                     .await
                     .map_err(store)?
                     .ok_or_else(not_found)?;
-                if self.resolver.unchanged_since(generation) {
-                    self.wire_cache.current_encryption.insert_for(
-                        vkey,
-                        v,
-                        now,
-                        self.resolver.ttl_for(label),
-                    );
-                }
+                self.wire_cache.current_encryption.insert_for_if(
+                    vkey,
+                    v,
+                    now,
+                    self.resolver.ttl_for(label),
+                    || self.resolver.unchanged_since(generation),
+                );
                 v
             }
         };
@@ -2030,14 +2034,13 @@ impl AsyncEngine {
             .map_err(store)?
             .ok_or_else(not_found)?;
         let k = Arc::new(self.resolver.encryption_from(rec).await?);
-        if self.resolver.unchanged_since(generation) {
-            self.wire_cache.encryption.insert_for(
-                kkey,
-                k.clone(),
-                now,
-                self.resolver.ttl_for(label),
-            );
-        }
+        self.wire_cache.encryption.insert_for_if(
+            kkey,
+            k.clone(),
+            now,
+            self.resolver.ttl_for(label),
+            || self.resolver.unchanged_since(generation),
+        );
         Ok(k)
     }
 
@@ -2054,11 +2057,11 @@ impl AsyncEngine {
             .await
             .map_err(store)?
             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
-        if self.resolver.unchanged_since(generation) {
-            self.wire_cache
-                .by_id
-                .insert(cp_id.to_owned(), cp.clone(), now);
-        }
+        self.wire_cache
+            .by_id
+            .insert_if(cp_id.to_owned(), cp.clone(), now, || {
+                self.resolver.unchanged_since(generation)
+            });
         Ok(cp)
     }
 
@@ -2152,9 +2155,11 @@ impl AsyncEngine {
                             .await
                             .map_err(store)?
                             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
-                        if self.resolver.unchanged_since(generation) {
-                            self.wire_cache.by_partner_org.insert(key, cp.clone(), now);
-                        }
+                        self.wire_cache
+                            .by_partner_org
+                            .insert_if(key, cp.clone(), now, || {
+                                self.resolver.unchanged_since(generation)
+                            });
                         cp
                     }
                 };
@@ -2189,14 +2194,13 @@ impl AsyncEngine {
                                 .map_err(store)?
                                 .ok_or(CryptoError::new(Reason::KeyNotFound))?;
                             let k = Arc::new(self.resolver.authentication_from(rec).await?);
-                            if self.resolver.unchanged_since(generation) {
-                                self.wire_cache.signature.insert_for(
-                                    key,
-                                    k.clone(),
-                                    now,
-                                    self.resolver.ttl_for(&h.signer_key_label),
-                                );
-                            }
+                            self.wire_cache.signature.insert_for_if(
+                                key,
+                                k.clone(),
+                                now,
+                                self.resolver.ttl_for(&h.signer_key_label),
+                                || self.resolver.unchanged_since(generation),
+                            );
                             k
                         }
                     }
@@ -3192,10 +3196,28 @@ impl AsyncEngine {
     /// Caches a subject key. Expired keys are swept out (at most once a second, and whenever
     /// the cache is full), and at [`MAX_SUBJECT_KEYS`] the oldest is dropped, so the cache neither
     /// grows without bound nor keeps keys much past their lifetime.
+    #[cfg(test)]
     fn cache_subject_key(&self, k: SubjectCacheKey, key: SubjectKey) {
+        self.cache_subject_key_if(k, key, || true);
+    }
+
+    /// Caches a subject key if `still_valid` holds, checked under the cache's lock.
+    fn cache_subject_key_if(
+        &self,
+        k: SubjectCacheKey,
+        key: SubjectKey,
+        still_valid: impl FnOnce() -> bool,
+    ) {
         let now = self.clock.now_epoch_ms();
-        let expires_at_ms = now.saturating_add(self.resolver.ttl_for(&k.2));
+        let ttl = self.resolver.ttl_for(&k.2);
+        if ttl == 0 {
+            return;
+        }
+        let expires_at_ms = now.saturating_add(ttl);
         let mut cache = self.subject_cache();
+        if !still_valid() {
+            return;
+        }
         let swept = self.subject_swept_ms.load(Ordering::Relaxed);
         if cache.len() >= MAX_SUBJECT_KEYS || now.abs_diff(swept) >= 1000 {
             cache.retain(|_, e| now < e.expires_at_ms);
@@ -3298,9 +3320,9 @@ impl AsyncEngine {
             key: Arc::new(self.unwrap_subject_key(rec, cipher).await?),
         };
         // Not cached when keys were dropped meanwhile (an erasure or a key change).
-        if self.resolver.unchanged_since(generation) {
-            self.cache_subject_key(k.clone(), key.clone());
-        }
+        self.cache_subject_key_if(k.clone(), key.clone(), || {
+            self.resolver.unchanged_since(generation)
+        });
         Ok(key)
     }
 
@@ -3383,9 +3405,7 @@ impl AsyncEngine {
             id: subject_key_id,
             key: Arc::new(generated.handle),
         };
-        if self.resolver.unchanged_since(generation) {
-            self.cache_subject_key(k, key.clone());
-        }
+        self.cache_subject_key_if(k, key.clone(), || self.resolver.unchanged_since(generation));
         Ok(key)
     }
 
@@ -3750,7 +3770,10 @@ impl Engine {
 
     /// Resolves every key of one binding, for opening and for protecting (blocking).
     pub fn resolve_keys(&self, binding: &Binding) -> CoreResult<Arc<ResolvedFieldKeys>> {
-        block_on(self.inner.resolver.resolve_all(binding))
+        block_on(async {
+            self.inner.check_key_changes().await;
+            self.inner.resolver.resolve_all(binding).await
+        })
     }
 
     /// Seals an outbound message (Section 9.5) and returns the envelope JSON.
