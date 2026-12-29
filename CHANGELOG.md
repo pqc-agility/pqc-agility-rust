@@ -7,7 +7,7 @@ says what to check when you update.
 
 ## [Unreleased]
 
-## [0.1.0-beta.13] - 2026-12-29
+## [0.1.0-beta.13] - 2026-12-30
 
 What to check when updating:
 
