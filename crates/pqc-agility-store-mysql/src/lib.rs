@@ -32,9 +32,9 @@ use pqc_agility_core::credentials::DatabaseCredentials;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
     BlindIndexKeyRecord, BlindIndexMode, Counterparty, CounterpartyRepository, EncryptionKeyRecord,
-    FieldPolicy, FieldPolicyRepository, KeyMetadataRepository, ReplayGuardStore, SecretKeyStore,
-    SignatureKeyRecord, SqlState, StoreDetail, StoreError, StoreErrorKind, StoreResult,
-    WireChannelPolicy, WireChannelPolicyRepository, WireDirection,
+    FieldPolicy, FieldPolicyRepository, KeyChanges, KeyMetadataRepository, ReplayGuardStore,
+    SecretKeyStore, SignatureKeyRecord, SqlState, StoreDetail, StoreError, StoreErrorKind,
+    StoreResult, WireChannelPolicy, WireChannelPolicyRepository, WireDirection,
 };
 use pqc_agility_core::provider::Backend;
 use pqc_agility_core::subject::{DataSubjectKeyRepository, WrappedSubjectKey};
@@ -75,6 +75,10 @@ pub struct MySqlConfig {
     pub require_tls: bool,
     /// PEM file with the CA certificates to trust.
     pub ca_file: Option<PathBuf>,
+    /// A TLS client certificate for the server to authenticate this service
+    /// (`{prefix}_CLIENT_CERT_FILE`, the PEM certificate chain, and `{prefix}_CLIENT_KEY_FILE`,
+    /// its PEM private key; both or neither). The server decides whether it requires one.
+    pub client_cert: Option<(PathBuf, PathBuf)>,
     /// Lowest TLS version (`{prefix}_TLS_MIN_VERSION`, `1.2` or `1.3`). `None` (not set): TLS 1.2
     /// or 1.3; the production profile of `pqc-agility` then requires TLS 1.3, the only version
     /// with the post-quantum hybrid key exchange. `Some(true)`: TLS 1.3 only. `Some(false)`: TLS 1.2
@@ -122,6 +126,7 @@ impl MySqlConfig {
             require_tls: true,
             tls13_only: None,
             ca_file: None,
+            client_cert: None,
             pool_max: 10,
             timeout: Duration::from_secs(5),
             credentials: None,
@@ -131,7 +136,8 @@ impl MySqlConfig {
     /// Reads `{prefix}_HOST`, `{prefix}_PORT`, `{prefix}_USER`, `{prefix}_PASSWORD_FILE`
     /// (preferred) or `{prefix}_PASSWORD`, `{prefix}_ACTOR_ID`, `{prefix}_APP_SCHEMA`,
     /// `{prefix}_KEYS_SCHEMA`, `{prefix}_SUBJECT_SCHEMA`, `{prefix}_REQUIRE_TLS` (`false` to
-    /// disable), `{prefix}_CA_FILE`, `{prefix}_POOL_MAX`, `{prefix}_TIMEOUT_MS`.
+    /// disable), `{prefix}_CA_FILE`, `{prefix}_CLIENT_CERT_FILE` and `{prefix}_CLIENT_KEY_FILE`,
+    /// `{prefix}_POOL_MAX`, `{prefix}_TIMEOUT_MS`.
     pub fn from_env(prefix: &str) -> StoreResult<Self> {
         Self::from_lookup(prefix, |name| std::env::var(name).ok())
     }
@@ -172,6 +178,15 @@ impl MySqlConfig {
         }
         c.require_tls = var("REQUIRE_TLS").is_none_or(|v| v != "false");
         c.ca_file = var("CA_FILE").map(PathBuf::from);
+        c.client_cert = match (var("CLIENT_CERT_FILE"), var("CLIENT_KEY_FILE")) {
+            (None, None) => None,
+            (Some(cert), Some(key)) => Some((PathBuf::from(cert), PathBuf::from(key))),
+            _ => {
+                return Err(StoreError::invalid_input(
+                    "CLIENT_CERT_FILE and CLIENT_KEY_FILE are set together",
+                ));
+            }
+        };
         c.tls13_only = match var("TLS_MIN_VERSION").as_deref() {
             None => None,
             Some("1.3") => Some(true),
@@ -223,6 +238,15 @@ impl MySqlConfig {
             if let Some(ca) = &self.ca_file {
                 ssl = ssl.with_root_cert_path(Some(ca.clone()));
             }
+            if let Some((cert, key)) = &self.client_cert {
+                // The driver reads the files on each connection; checked here so that a wrong
+                // path fails when the pool opens, with the setting's name.
+                check_client_identity(cert, key)?;
+                ssl = ssl.with_client_identity(Some(mysql::ClientIdentity::new(
+                    cert.clone(),
+                    key.clone(),
+                )));
+            }
             if self.tls13_only == Some(true) {
                 // The driver has no version setting; with only TLS 1.3 cipher suites a TLS 1.2
                 // handshake cannot succeed.
@@ -255,6 +279,25 @@ impl MySqlConfig {
         }
         MySqlPool::open(opts, self.credentials.clone(), self.pool_max, self.timeout).map_err(db)
     }
+}
+
+/// Checks that a client certificate chain and its private key are readable PEM.
+fn check_client_identity(cert: &std::path::Path, key: &std::path::Path) -> StoreResult<()> {
+    use rustls::pki_types::pem::PemObject as _;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let chain = CertificateDer::pem_file_iter(cert)
+        .map_err(|_| StoreError::invalid_input("CLIENT_CERT_FILE unreadable"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StoreError::invalid_input("CLIENT_CERT_FILE is not PEM"))?;
+    if chain.is_empty() {
+        return Err(StoreError::invalid_input(
+            "CLIENT_CERT_FILE holds no certificate",
+        ));
+    }
+    PrivateKeyDer::from_pem_file(key).map_err(|_| {
+        StoreError::invalid_input("CLIENT_KEY_FILE unreadable or not a PEM private key")
+    })?;
+    Ok(())
 }
 
 /// The largest packet the client accepts: 64 MiB, the default of MySQL 8, and well above the largest
@@ -350,6 +393,8 @@ struct Sql {
     bi_self: String,
     current_version: String,
     usable_versions: String,
+    key_changes: String,
+    cp_changes: String,
     field_policy: String,
     cp_by_partner: String,
     cp_by_id: String,
@@ -425,6 +470,14 @@ impl Sql {
                 "SELECT b.is_active_status, ba.algorithm_name, b.bi_key_ref, b.bi_output_encoding FROM {k}.message_blind_index_keys b \
                  JOIN {k}.crypto_algorithm_registry ba ON ba.algorithm_id = b.blind_index_algorithm_id \
                  WHERE b.org_id <=> ? AND b.key_label = ? AND b.key_version = ?"
+            ),
+            // Rows whose status or other metadata changed (the key change check); key tables are
+            // small, so no index on the update time is needed.
+            key_changes: format!(
+                "SELECT DISTINCT org_id, key_label FROM (SELECT org_id, key_label FROM {k}.message_encryption_keys WHERE last_updated_datetime_epoch >= ? UNION SELECT org_id, key_label FROM {k}.message_digital_signature_keys WHERE last_updated_datetime_epoch >= ? UNION SELECT org_id, key_label FROM {k}.message_blind_index_keys WHERE last_updated_datetime_epoch >= ?) c"
+            ),
+            cp_changes: format!(
+                "SELECT counterparty_id FROM {k}.counterparties WHERE last_updated_datetime_epoch >= ?"
             ),
             current_version: format!(
                 "SELECT MAX(key_version) FROM {k}.message_encryption_keys \
@@ -904,6 +957,23 @@ impl KeyMetadataRepository for MySqlStore {
             })
         })
         .transpose()
+    }
+
+    fn key_changes_since(&self, since_epoch_ms: u64) -> StoreResult<KeyChanges> {
+        let mut c = self.conn()?;
+        let labels: Vec<(Option<String>, String)> = c
+            .exec(
+                &self.sql.key_changes,
+                (since_epoch_ms, since_epoch_ms, since_epoch_ms),
+            )
+            .map_err(db)?;
+        let counterparties: Vec<String> = c
+            .exec(&self.sql.cp_changes, (since_epoch_ms,))
+            .map_err(db)?;
+        Ok(KeyChanges {
+            labels,
+            counterparties,
+        })
     }
 }
 
@@ -1398,6 +1468,35 @@ fn schema_setting(prefix: &str, name: &str, raw: Option<String>) -> StoreResult<
 mod schema_setting_tests {
     #![allow(clippy::unwrap_used)]
     use super::{MySqlConfig, schema_setting};
+
+    #[test]
+    fn a_client_certificate_needs_both_files() {
+        let read = |cert: Option<&'static str>, key: Option<&'static str>| {
+            MySqlConfig::from_lookup("P", move |name| match name {
+                "P_HOST" => Some("db".to_owned()),
+                "P_ACTOR_ID" => Some("actor".to_owned()),
+                "P_CLIENT_CERT_FILE" => cert.map(str::to_owned),
+                "P_CLIENT_KEY_FILE" => key.map(str::to_owned),
+                _ => None,
+            })
+        };
+        for (cert, key) in [(Some("c.pem"), None), (None, Some("k.pem"))] {
+            let e = read(cert, key).err().unwrap();
+            assert_eq!(
+                e.message(),
+                "CLIENT_CERT_FILE and CLIENT_KEY_FILE are set together"
+            );
+        }
+        assert!(read(None, None).unwrap().client_cert.is_none());
+        let both = read(Some("c.pem"), Some("k.pem"))
+            .unwrap()
+            .client_cert
+            .unwrap();
+        assert_eq!(
+            (both.0.to_str(), both.1.to_str()),
+            (Some("c.pem"), Some("k.pem"))
+        );
+    }
 
     #[test]
     fn an_empty_app_schema_is_refused_when_the_settings_are_read() {

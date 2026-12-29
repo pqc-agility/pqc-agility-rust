@@ -10,6 +10,7 @@
 //! validation). A sink must not block for long and must not fail the operation; write errors are
 //! ignored.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::{Mutex, PoisonError};
 
@@ -136,6 +137,50 @@ impl EventSink for MemorySink {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(event.clone());
+    }
+}
+
+/// Failed operations counted since the engine opened, by reason code and by operation
+/// ([`crate::engine::AsyncEngine::security_counts`]). The counts only grow; an application reads
+/// them on its own schedule and exports them to its monitoring (ASVS 16.3.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecurityCounts {
+    /// When counting started (the engine opened), Unix milliseconds.
+    pub since_ms: u64,
+    /// All failures.
+    pub failures: u64,
+    /// Failures by reason code ([`Reason::as_str`]); reasons with no failure are absent.
+    pub by_reason: BTreeMap<&'static str, u64>,
+    /// Failures by operation (for example `open_field`); operations with no failure are absent.
+    pub by_operation: BTreeMap<&'static str, u64>,
+}
+
+impl SecurityCounts {
+    /// An empty count started at `since_ms`.
+    pub fn new(since_ms: u64) -> Self {
+        Self {
+            since_ms,
+            ..Self::default()
+        }
+    }
+
+    /// Counts one failure. Each map is bounded by the fixed sets of reasons and operations.
+    pub fn add(&mut self, operation: &'static str, reason: Reason) {
+        self.failures = self.failures.saturating_add(1);
+        let r = self.by_reason.entry(reason.as_str()).or_insert(0);
+        *r = r.saturating_add(1);
+        let o = self.by_operation.entry(operation).or_insert(0);
+        *o = o.saturating_add(1);
+    }
+
+    /// The counts as one JSON object.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "since_ms": self.since_ms,
+            "failures": self.failures,
+            "by_reason": self.by_reason,
+            "by_operation": self.by_operation,
+        })
     }
 }
 

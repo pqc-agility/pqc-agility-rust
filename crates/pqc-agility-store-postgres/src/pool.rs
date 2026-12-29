@@ -9,8 +9,8 @@ use postgres::{Client, NoTls};
 use pqc_agility_core::credentials::DatabaseCredentials;
 use pqc_agility_core::engine::{StoreError, StoreResult};
 use rustls::RootCertStore;
-use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use zeroize::Zeroizing;
 
@@ -43,6 +43,10 @@ pub struct PgConfig {
     pub require_tls: bool,
     /// PEM file with the CA certificates to trust (default: the Mozilla root set).
     pub ca_file: Option<PathBuf>,
+    /// A TLS client certificate for the server to authenticate this service
+    /// (`{prefix}_CLIENT_CERT_FILE`, the PEM certificate chain, and `{prefix}_CLIENT_KEY_FILE`,
+    /// its PEM private key; both or neither). The server decides whether it requires one.
+    pub client_cert: Option<(PathBuf, PathBuf)>,
     /// Lowest TLS version (`{prefix}_TLS_MIN_VERSION`, `1.2` or `1.3`). `None` (not set): TLS 1.2
     /// or 1.3; the production profile of `pqc-agility` then requires TLS 1.3, the only version
     /// with the post-quantum hybrid key exchange. `Some(true)`: TLS 1.3 only. `Some(false)`: TLS 1.2
@@ -94,6 +98,7 @@ impl PgConfig {
             require_tls: true,
             tls13_only: None,
             ca_file: None,
+            client_cert: None,
             pool_max: 10,
             timeout: Duration::from_secs(5),
             credentials: None,
@@ -103,8 +108,8 @@ impl PgConfig {
     /// Reads `{prefix}_HOST`, `{prefix}_PORT`, `{prefix}_DATABASE`, `{prefix}_USER`,
     /// `{prefix}_PASSWORD_FILE` (preferred) or `{prefix}_PASSWORD`, `{prefix}_ACTOR_ID`,
     /// `{prefix}_APP_SCHEMA`, `{prefix}_KEYS_SCHEMA`, `{prefix}_SUBJECT_SCHEMA`,
-    /// `{prefix}_REQUIRE_TLS` (`false` to disable), `{prefix}_CA_FILE`, `{prefix}_POOL_MAX`,
-    /// `{prefix}_TIMEOUT_MS`.
+    /// `{prefix}_REQUIRE_TLS` (`false` to disable), `{prefix}_CA_FILE`, `{prefix}_CLIENT_CERT_FILE`
+    /// and `{prefix}_CLIENT_KEY_FILE`, `{prefix}_POOL_MAX`, `{prefix}_TIMEOUT_MS`.
     pub fn from_env(prefix: &str) -> StoreResult<Self> {
         Self::from_lookup(prefix, |name| std::env::var(name).ok())
     }
@@ -148,6 +153,15 @@ impl PgConfig {
         }
         c.require_tls = var("REQUIRE_TLS").is_none_or(|v| v != "false");
         c.ca_file = var("CA_FILE").map(PathBuf::from);
+        c.client_cert = match (var("CLIENT_CERT_FILE"), var("CLIENT_KEY_FILE")) {
+            (None, None) => None,
+            (Some(cert), Some(key)) => Some((PathBuf::from(cert), PathBuf::from(key))),
+            _ => {
+                return Err(StoreError::invalid_input(
+                    "CLIENT_CERT_FILE and CLIENT_KEY_FILE are set together",
+                ));
+            }
+        };
         c.tls13_only = match var("TLS_MIN_VERSION").as_deref() {
             None => None,
             Some("1.3") => Some(true),
@@ -189,9 +203,13 @@ impl PgConfig {
                 "ACTOR_ID must be a lowercase UUID",
             ));
         }
-        if self.credentials.is_none() && (self.user.is_empty() || self.password.is_empty()) {
+        // With a client certificate, the server may authenticate by the certificate alone
+        // (`cert` in pg_hba.conf), so the password may be empty.
+        if self.credentials.is_none()
+            && (self.user.is_empty() || (self.password.is_empty() && self.client_cert.is_none()))
+        {
             return Err(StoreError::invalid_input(
-                "USER and PASSWORD (or dynamic credentials) are required",
+                "USER and PASSWORD (or a client certificate, or dynamic credentials) are required",
             ));
         }
         let mut config = postgres::Config::new();
@@ -264,10 +282,38 @@ impl PgConfig {
             builder.with_safe_default_protocol_versions()
         }
         .map_err(|_| StoreError::invalid_input("TLS configuration"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+        let config = match &self.client_cert {
+            None => config.with_no_client_auth(),
+            Some((cert, key)) => {
+                let (chain, key) = client_identity(cert, key)?;
+                config.with_client_auth_cert(chain, key).map_err(|_| {
+                    StoreError::invalid_input("CLIENT_KEY_FILE does not match CLIENT_CERT_FILE")
+                })?
+            }
+        };
         Ok(MakeRustlsConnect::new(config))
     }
+}
+
+/// Reads a client certificate chain and its private key (PEM).
+fn client_identity(
+    cert: &std::path::Path,
+    key: &std::path::Path,
+) -> StoreResult<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let chain = CertificateDer::pem_file_iter(cert)
+        .map_err(|_| StoreError::invalid_input("CLIENT_CERT_FILE unreadable"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StoreError::invalid_input("CLIENT_CERT_FILE is not PEM"))?;
+    if chain.is_empty() {
+        return Err(StoreError::invalid_input(
+            "CLIENT_CERT_FILE holds no certificate",
+        ));
+    }
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|_| {
+        StoreError::invalid_input("CLIENT_KEY_FILE unreadable or not a PEM private key")
+    })?;
+    Ok((chain, key))
 }
 
 /// A connection idle for longer than this is checked before it is used again: the server may have
@@ -635,6 +681,35 @@ fn schema_setting(prefix: &str, name: &str, raw: Option<String>) -> StoreResult<
 mod schema_setting_tests {
     #![allow(clippy::unwrap_used)]
     use super::{PgConfig, schema_setting};
+
+    #[test]
+    fn a_client_certificate_needs_both_files() {
+        let read = |cert: Option<&'static str>, key: Option<&'static str>| {
+            PgConfig::from_lookup("P", move |name| match name {
+                "P_HOST" => Some("db".to_owned()),
+                "P_ACTOR_ID" => Some("actor".to_owned()),
+                "P_CLIENT_CERT_FILE" => cert.map(str::to_owned),
+                "P_CLIENT_KEY_FILE" => key.map(str::to_owned),
+                _ => None,
+            })
+        };
+        for (cert, key) in [(Some("c.pem"), None), (None, Some("k.pem"))] {
+            let e = read(cert, key).err().unwrap();
+            assert_eq!(
+                e.message(),
+                "CLIENT_CERT_FILE and CLIENT_KEY_FILE are set together"
+            );
+        }
+        assert!(read(None, None).unwrap().client_cert.is_none());
+        let both = read(Some("c.pem"), Some("k.pem"))
+            .unwrap()
+            .client_cert
+            .unwrap();
+        assert_eq!(
+            (both.0.to_str(), both.1.to_str()),
+            (Some("c.pem"), Some("k.pem"))
+        );
+    }
 
     #[test]
     fn an_empty_app_schema_is_refused_when_the_settings_are_read() {

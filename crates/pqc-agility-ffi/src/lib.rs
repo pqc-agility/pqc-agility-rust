@@ -152,6 +152,8 @@ pub mod operations {
         "public_keys",
         "invalidate_counterparty",
         "clear_wire_cache",
+        "invalidate_keys",
+        "security_counts",
         "rotate_batch",
         "validate_batch",
         "count_subject_values",
@@ -298,6 +300,8 @@ pub mod operations {
         ("public_keys", &["org_id", "key_label", "key_version"]),
         ("invalidate_counterparty", &["counterparty_id"]),
         ("clear_wire_cache", &[]),
+        ("invalidate_keys", &["key_label", "org_id"]),
+        ("security_counts", &[]),
         (
             "rotate_batch",
             &[
@@ -1154,6 +1158,16 @@ impl EngineHandle {
                 self.engine.clear_wire_cache();
                 "{}".to_owned()
             }
+            "invalidate_keys" => {
+                let label = opt_str(req, "key_label")?;
+                let org_id = opt_str(req, "org_id")?;
+                if label.is_none() && org_id.is_some() {
+                    return Err(FfiError::request("org_id needs key_label"));
+                }
+                self.engine.invalidate_keys(label, org_id);
+                "{}".to_owned()
+            }
+            "security_counts" => self.engine.security_counts().to_json().to_string(),
             "blind_index_query" => {
                 let values = self.engine.blind_index_query_values(
                     str_field(req, "table")?,

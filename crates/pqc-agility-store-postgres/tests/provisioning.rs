@@ -412,6 +412,7 @@ fn status_transitions_and_destruction() {
     let p = e.dev();
     p.add_key_version(&request(&org, "docs"), &who).unwrap();
     let v1 = b(&org, "docs", 1);
+    let changes_from = now_ms();
     let refuse = |r: Result<(), ProvisioningError>| {
         assert!(matches!(r, Err(ProvisioningError::Transition(_))), "{r:?}")
     };
@@ -427,6 +428,23 @@ fn status_transitions_and_destruction() {
         .unwrap();
     // Destruction is off by default.
     refuse(p.change_key_status(&v1, KeyStatus::Destroyed, "erase", &who));
+
+    // The runtime credential sees the changes (the engine's key change check), and only from the
+    // time asked.
+    let docs = (Some(org.clone()), "docs".to_owned());
+    assert!(
+        e.rt.key_changes_since(changes_from)
+            .unwrap()
+            .labels
+            .contains(&docs)
+    );
+    assert!(
+        !e.rt
+            .key_changes_since(now_ms() + 600_000)
+            .unwrap()
+            .labels
+            .contains(&docs)
+    );
 
     // With allow_key_destruction, disabled -> destroyed removes the material from the secret store.
     let secret_ref =
@@ -666,6 +684,13 @@ fn counterparties_and_tampered_audit_chain() {
     );
     p.set_counterparty_status(&cp, "offboarded", "contract ended", &who)
         .unwrap();
+    assert!(
+        e.rt.key_changes_since(now_ms().saturating_sub(60_000))
+            .unwrap()
+            .counterparties
+            .contains(&cp),
+        "a suspended counterparty is reported to the key change check"
+    );
     assert!(matches!(
         p.set_counterparty_status(&cp, "active", "undo", &who),
         Err(ProvisioningError::Transition(_))

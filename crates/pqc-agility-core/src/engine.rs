@@ -34,7 +34,9 @@ use crate::crypto_core::{
     EncryptionMode, FieldContext, KeyStatus, LogContext, ProtectedValue, Reason, ResolvedFieldKeys,
     ResolvedWireKeys, SubjectKeyRef, WireOpenContext, WireOpened, fail,
 };
-use crate::logging::{AUDITED_OPERATIONS, EventSink, NoopSink, Outcome, SecurityEvent};
+use crate::logging::{
+    AUDITED_OPERATIONS, EventSink, NoopSink, Outcome, SecurityCounts, SecurityEvent,
+};
 use crate::provider::KeyHandle;
 use crate::storage::{
     MAX_ROTATION_BATCH, RecordPk, RotationRow, RotationSource, StorageBinding, StoredValue,
@@ -511,6 +513,25 @@ pub trait KeyMetadataRepository: Send + Sync {
     fn signature_key(&self, binding: &Binding) -> StoreResult<Option<SignatureKeyRecord>>;
     /// Blind-index key metadata (labels that protect searchable fields only).
     fn blind_index_key(&self, binding: &Binding) -> StoreResult<Option<BlindIndexKeyRecord>>;
+    /// Key labels and counterparties whose rows changed (`last_updated_datetime_epoch`) at or
+    /// after `since_epoch_ms`: status changes, revocation, destruction, suspension. Used by the
+    /// key change check ([`AsyncEngine::with_key_change_check`]); a store that cannot answer
+    /// keeps the default, and the check then counts a failure each time it runs.
+    fn key_changes_since(&self, since_epoch_ms: u64) -> StoreResult<KeyChanges> {
+        let _ = since_epoch_ms;
+        Err(StoreError::invalid_input(
+            "this metadata store does not report key changes: leave cache.revocation_check_seconds unset",
+        ))
+    }
+}
+
+/// What changed in the key metadata since a time ([`KeyMetadataRepository::key_changes_since`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyChanges {
+    /// (`org_id`, `key_label`) of key versions whose row changed.
+    pub labels: Vec<(Option<String>, String)>,
+    /// Counterparties whose row changed (for example, suspended).
+    pub counterparties: Vec<String>,
 }
 
 /// `ISecretKeyStore`: returns key material by reference; the resolver imports it into a provider.
@@ -934,6 +955,20 @@ impl KeyResolver {
         self.own_encapsulation.remove(binding);
         self.blind_index_only.remove(binding);
         self.encodings_map().remove(binding);
+    }
+
+    /// Drops every cached version of a key label: of one organization, or of all of them when
+    /// `org_id` is `None`.
+    pub fn invalidate_label(&self, org_id: Option<&str>, key_label: &str) {
+        let hit = |b: &Binding| {
+            b.key_label == key_label && org_id.is_none_or(|o| b.org_id.as_deref() == Some(o))
+        };
+        self.cache().retain(|b, _| !hit(b));
+        self.own_authentication.retain(|b, _| !hit(b));
+        self.own_encryption.retain(|b, _| !hit(b));
+        self.own_verification.retain(|b, _| !hit(b));
+        self.own_encapsulation.retain(|b, _| !hit(b));
+        self.blind_index_only.retain(|b, _| !hit(b));
     }
 
     /// Drops every cached key.
@@ -1418,6 +1453,10 @@ pub struct AsyncEngine {
     events: Arc<dyn EventSink>,
     accept_uncommitted_subject_values: bool,
     periodic: Option<Periodic>,
+    /// The key change check ([`AsyncEngine::with_key_change_check`]).
+    change_check: Option<ChangeCheck>,
+    /// Failures since the engine opened ([`AsyncEngine::security_counts`]).
+    counts: Mutex<SecurityCounts>,
 }
 
 /// `ICryptoAgilityEngine`, blocking form: the same engine driven over blocking ports (each port
@@ -1486,6 +1525,18 @@ struct SubjectKey {
 }
 
 /// A task an engine runs again on its first call after each interval.
+/// How far back each key change check looks before the previous one, for clocks of other
+/// hosts that run a little behind: 2 minutes.
+const CHANGE_CHECK_SKEW_MS: u64 = 120_000;
+
+/// State of the key change check.
+struct ChangeCheck {
+    every_ms: u64,
+    next_ms: AtomicU64,
+    /// When the last successful check started; the next one asks from here (less the skew).
+    from_ms: AtomicU64,
+}
+
 struct Periodic {
     every_ms: u64,
     next_ms: AtomicU64,
@@ -1531,6 +1582,7 @@ impl AsyncEngine {
         key_cache_ttl_seconds: u64,
     ) -> Self {
         let ttl_ms = key_cache_ttl_seconds.saturating_mul(1000);
+        let opened_ms = clock.now_epoch_ms();
         Self {
             service_name: service_name.to_owned(),
             core: CryptoCore::new(chain.clone()),
@@ -1553,6 +1605,8 @@ impl AsyncEngine {
             events: Arc::new(NoopSink),
             accept_uncommitted_subject_values: true,
             periodic: None,
+            change_check: None,
+            counts: Mutex::new(SecurityCounts::new(opened_ms)),
         }
     }
 
@@ -1626,6 +1680,12 @@ impl AsyncEngine {
                 None => e,
             },
         });
+        if let Some(e) = error {
+            self.counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .add(operation, e.reason());
+        }
         self.events.record(&SecurityEvent {
             time_ms: now,
             service: self.service_name.clone(),
@@ -1638,6 +1698,99 @@ impl AsyncEngine {
             Some(e) => Err(e),
             None => result,
         }
+    }
+
+    /// Checks the key metadata for changes every `every_seconds` (at least 1), within the first
+    /// public operation after each interval, before it uses a key: cached keys of every label
+    /// whose rows changed since the last check, and cached data of every changed counterparty,
+    /// are dropped, so a revocation reaches this engine within about one interval rather than the
+    /// key cache's lifetime. The check runs in the calling task, with no background thread; of
+    /// concurrent calls, only one runs it. A check that fails is counted
+    /// ([`AsyncEngine::security_counts`], operation `key_change_check`) and does not fail the
+    /// operation; the next check covers the time since the last successful one.
+    pub fn with_key_change_check(mut self, every_seconds: u64) -> Self {
+        let every_ms = every_seconds.max(1).saturating_mul(1000);
+        let now = self.clock.now_epoch_ms();
+        self.change_check = Some(ChangeCheck {
+            every_ms,
+            next_ms: AtomicU64::new(now.saturating_add(every_ms)),
+            from_ms: AtomicU64::new(now),
+        });
+        self
+    }
+
+    /// Runs the key change check when it is due.
+    async fn check_key_changes(&self) {
+        let Some(c) = &self.change_check else {
+            return;
+        };
+        let now = self.clock.now_epoch_ms();
+        let due = c.next_ms.load(Ordering::SeqCst);
+        // A wall clock set back must not postpone the check for longer than one interval.
+        if !(now >= due || due > now.saturating_add(c.every_ms))
+            || c.next_ms
+                .compare_exchange(
+                    due,
+                    now.saturating_add(c.every_ms),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+        {
+            return;
+        }
+        let since = c
+            .from_ms
+            .load(Ordering::SeqCst)
+            .saturating_sub(CHANGE_CHECK_SKEW_MS);
+        match self.metadata.key_changes_since(since).await {
+            Ok(changes) => {
+                for (org_id, label) in &changes.labels {
+                    self.invalidate_keys(Some(label), org_id.as_deref());
+                }
+                for cp in &changes.counterparties {
+                    self.invalidate_counterparty(cp);
+                }
+                c.from_ms.store(now, Ordering::SeqCst);
+            }
+            Err(e) => {
+                self.counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .add("key_change_check", store(e).reason());
+            }
+        }
+    }
+
+    /// Drops cached keys at once, so a key revoked, disabled, or destroyed elsewhere stops being
+    /// used without waiting for the key cache to expire: every cached key when `key_label` is
+    /// `None`, otherwise every version of that label (of one organization when `org_id` is given).
+    /// Partner keys of the label and unwrapped subject keys are dropped too. Use it when the
+    /// application learns of a change (a queue or notification); the next use reloads the key
+    /// and checks its status.
+    pub fn invalidate_keys(&self, key_label: Option<&str>, org_id: Option<&str>) {
+        let Some(label) = key_label else {
+            self.resolver.clear();
+            self.clear_wire_cache();
+            self.subject_cache().clear();
+            return;
+        };
+        self.resolver.invalidate_label(org_id, label);
+        let c = &self.wire_cache;
+        c.current_encryption.retain(|(_, l), _| l != label);
+        c.encryption.retain(|(_, l, _), _| l != label);
+        c.signature.retain(|(_, l, _), _| l != label);
+        self.subject_cache()
+            .retain(|(o, _, l), _| !(l == label && org_id.is_none_or(|x| o.as_deref() == Some(x))));
+    }
+
+    /// Failed operations since the engine opened, by reason code and by operation. Every failure
+    /// the caller receives is counted, whatever the event sink; the counts only grow.
+    pub fn security_counts(&self) -> SecurityCounts {
+        self.counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Enables Mode C fields and erasure.
@@ -1763,6 +1916,7 @@ impl AsyncEngine {
 
     /// Seals an outbound message (Section 9.5) and returns the envelope JSON.
     pub async fn seal_wire(&self, req: &WireSendRequest, payload: &[u8]) -> CoreResult<String> {
+        self.check_key_changes().await;
         let result = async {
             let policy = self
                 .wire_policy(
@@ -1824,6 +1978,7 @@ impl AsyncEngine {
     /// Opens an inbound envelope in the receiver order of Section 9.5. `message_id` and the new
     /// `sequence` are recorded in the replay store only after verification and decryption succeed.
     pub async fn open_wire(&self, json: &str, rx: &WireReceiveContext) -> CoreResult<WireOpened> {
+        self.check_key_changes().await;
         let result = async {
             let ports = self.wire_ports()?;
             // Step 1: parse.
@@ -1973,6 +2128,7 @@ impl AsyncEngine {
     /// This deployment's public keys for one key version, read from the key metadata only: no
     /// secret is loaded, so a service without access to any private key can publish them.
     pub async fn public_keys(&self, binding: &Binding) -> CoreResult<PublicKeys> {
+        self.check_key_changes().await;
         let result = async {
             let not_found = || CryptoError::new(Reason::KeyNotFound);
             let metadata = &self.resolver.metadata;
@@ -2129,6 +2285,7 @@ impl AsyncEngine {
         plaintext: &[u8],
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
+        self.check_key_changes().await;
         let result = async {
             let policy = self.policy(&ctx.table, &ctx.column).await?;
             if policy.blind_index == BlindIndexMode::Compound || policy.data_subject_scope {
@@ -2153,6 +2310,7 @@ impl AsyncEngine {
         others: &[(&str, &str)],
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
+        self.check_key_changes().await;
         let result = async {
             let policy = self.policy(&ctx.table, &ctx.column).await?;
             if policy.blind_index != BlindIndexMode::Compound {
@@ -2191,6 +2349,7 @@ impl AsyncEngine {
         values: &[(&str, &str)],
         org_id: Option<&str>,
     ) -> CoreResult<Vec<Vec<u8>>> {
+        self.check_key_changes().await;
         let result = async {
             let found = self
                 .compound_query_indexes(table, column, values, org_id)
@@ -2210,6 +2369,7 @@ impl AsyncEngine {
         values: &[(&str, &str)],
         org_id: Option<&str>,
     ) -> CoreResult<Vec<String>> {
+        self.check_key_changes().await;
         let result = async {
             let found = self
                 .compound_query_indexes(table, column, values, org_id)
@@ -2277,6 +2437,7 @@ impl AsyncEngine {
         ctx: &FieldContext,
         value: &ProtectedValue,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
+        self.check_key_changes().await;
         let result = async {
             let policy = self.policy(&ctx.table, &ctx.column).await?;
             if policy.data_subject_scope {
@@ -2300,6 +2461,7 @@ impl AsyncEngine {
         value: &str,
         org_id: Option<&str>,
     ) -> CoreResult<Vec<Vec<u8>>> {
+        self.check_key_changes().await;
         let result = async {
             let found = self.query_indexes(table, column, value, org_id).await?;
             Ok(found.into_iter().map(|(b, _)| b).collect())
@@ -2316,6 +2478,7 @@ impl AsyncEngine {
         value: &str,
         org_id: Option<&str>,
     ) -> CoreResult<Vec<String>> {
+        self.check_key_changes().await;
         let result = async {
             let found = self.query_indexes(table, column, value, org_id).await?;
             Ok(encoded(found))
@@ -2357,6 +2520,7 @@ impl AsyncEngine {
         target: &dyn AsyncStorageBinding,
         batch: &RotationBatch,
     ) -> CoreResult<RotationProgress> {
+        self.check_key_changes().await;
         let result = async {
             if !batch_input_ok(batch) {
                 return fail(Reason::InvalidInput);
@@ -2459,6 +2623,7 @@ impl AsyncEngine {
         target: &dyn AsyncStorageBinding,
         batch: &RotationBatch,
     ) -> CoreResult<ValidationReport> {
+        self.check_key_changes().await;
         let result = async {
             if !batch_input_ok(batch) {
                 return fail(Reason::InvalidInput);
@@ -2565,6 +2730,7 @@ impl AsyncEngine {
         column: &str,
         org_id: Option<&str>,
     ) -> CoreResult<u64> {
+        self.check_key_changes().await;
         let result = async {
             let policy = self.policy(table, column).await?;
             let mut after: Option<RecordPk> = None;
@@ -2609,6 +2775,7 @@ impl AsyncEngine {
         after: Option<&[String]>,
         limit: u32,
     ) -> CoreResult<SubjectValueCount> {
+        self.check_key_changes().await;
         let result = async {
             let input = RotationBatch {
                 table: table.to_owned(),
@@ -2692,6 +2859,7 @@ impl AsyncEngine {
 
     /// The stored text form of a protected value, in its key version's encodings (Section 10).
     pub async fn to_stored(&self, value: &ProtectedValue) -> CoreResult<StoredValue> {
+        self.check_key_changes().await;
         let result = async {
             let e = self.resolver.encodings(&value.binding).await?;
             Ok(StoredValue {
@@ -2712,6 +2880,7 @@ impl AsyncEngine {
     /// Decodes a stored value; text that is not valid in its key version's encodings fails
     /// closed.
     pub async fn from_stored(&self, value: &StoredValue) -> CoreResult<ProtectedValue> {
+        self.check_key_changes().await;
         let result = async {
             use crate::limits::{MAX_BLIND_INDEX, MAX_SIGNATURE, MAX_STORED_VALUE, check_encoded};
             check_encoded(&value.ciphertext, MAX_STORED_VALUE)?;
@@ -2745,6 +2914,7 @@ impl AsyncEngine {
         key_label: &str,
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
+        self.check_key_changes().await;
         let result = async {
             let binding = self.current(org_id, key_label).await?;
             let keys = self.resolver.resolve(&binding).await?;
@@ -2760,6 +2930,7 @@ impl AsyncEngine {
         ctx: &LogContext,
         value: &ProtectedValue,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
+        self.check_key_changes().await;
         let result = async {
             let keys = self.resolver.resolve_for_open(&value.binding).await?;
             self.core.open_log_field(&keys, ctx, value)
@@ -2775,6 +2946,7 @@ impl AsyncEngine {
         key_label: &str,
         org_id: Option<&str>,
     ) -> CoreResult<(Arc<ResolvedFieldKeys>, String)> {
+        self.check_key_changes().await;
         let result = async {
             let binding = self.current(org_id, key_label).await?;
             let keys = self.resolver.resolve(&binding).await?;
@@ -2791,6 +2963,7 @@ impl AsyncEngine {
         prefix: &[u8],
         key_label: &str,
     ) -> CoreResult<Arc<ResolvedFieldKeys>> {
+        self.check_key_changes().await;
         let result = async {
             let header = crate::files::parse_prefix(prefix)?;
             if header.binding.key_label != key_label {
@@ -3056,6 +3229,7 @@ impl AsyncEngine {
         data_subject_id: &str,
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
+        self.check_key_changes().await;
         let result = async {
             let policy = self.subject_policy(ctx, data_subject_id).await?;
             let binding = self.current(org_id, &policy.key_label).await?;
@@ -3089,6 +3263,7 @@ impl AsyncEngine {
         value: &ProtectedValue,
         data_subject_id: &str,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
+        self.check_key_changes().await;
         let result = async {
             let policy = self.subject_policy(ctx, data_subject_id).await?;
             // Verify first; only then obtain (unwrap) the subject key.
@@ -3157,6 +3332,7 @@ impl AsyncEngine {
         data_subject_id: &str,
         reason: &str,
     ) -> CoreResult<u64> {
+        self.check_key_changes().await;
         let result = async {
             if reason.trim().is_empty() || !crate::ids::is_canonical_uuid(data_subject_id) {
                 return fail(Reason::InvalidInput);
@@ -3178,6 +3354,7 @@ impl AsyncEngine {
         org_id: Option<&str>,
         data_subject_id: &str,
     ) -> CoreResult<u64> {
+        self.check_key_changes().await;
         let result = async {
             self.subject_ports()?
                 .keys
@@ -3199,6 +3376,7 @@ impl AsyncEngine {
         org_id: Option<&str>,
         data_subject_id: &str,
     ) -> CoreResult<ErasureOutcome> {
+        self.check_key_changes().await;
         let result = async {
             if !crate::ids::is_canonical_uuid(data_subject_id) {
                 return fail(Reason::InvalidInput);
@@ -3246,6 +3424,7 @@ impl AsyncEngine {
         data_subject_id: &str,
         key_label: &str,
     ) -> CoreResult<u64> {
+        self.check_key_changes().await;
         let result = async {
             self.subject_ports()?
                 .keys
@@ -3265,6 +3444,7 @@ impl AsyncEngine {
         key_label: &str,
         limit: u32,
     ) -> CoreResult<u64> {
+        self.check_key_changes().await;
         let result = async {
             let ports = self.subject_ports()?;
             let current = self.current(org_id, key_label).await?;
@@ -3359,6 +3539,12 @@ impl Engine {
     /// See [`AsyncEngine::with_periodic`].
     pub fn with_periodic(mut self, every_seconds: u64, task: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.inner = self.inner.with_periodic(every_seconds, task);
+        self
+    }
+
+    /// See [`AsyncEngine::with_key_change_check`].
+    pub fn with_key_change_check(mut self, every_seconds: u64) -> Self {
+        self.inner = self.inner.with_key_change_check(every_seconds);
         self
     }
 
@@ -3486,6 +3672,16 @@ impl Engine {
     /// See [`AsyncEngine::clear_wire_cache`].
     pub fn clear_wire_cache(&self) {
         self.inner.clear_wire_cache();
+    }
+
+    /// See [`AsyncEngine::security_counts`].
+    pub fn security_counts(&self) -> SecurityCounts {
+        self.inner.security_counts()
+    }
+
+    /// See [`AsyncEngine::invalidate_keys`].
+    pub fn invalidate_keys(&self, key_label: Option<&str>, org_id: Option<&str>) {
+        self.inner.invalidate_keys(key_label, org_id);
     }
 
     /// Protects a field with the current key version of its policy's label.

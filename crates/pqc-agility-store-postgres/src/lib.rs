@@ -23,9 +23,9 @@ use pqc_agility_core::chain::{CapabilityReport, ConnectionTls, ProviderChain};
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
     BlindIndexKeyRecord, BlindIndexMode, Counterparty, CounterpartyRepository, EncryptionKeyRecord,
-    FieldPolicy, FieldPolicyRepository, KeyMetadataRepository, ReplayGuardStore, SecretKeyStore,
-    SignatureKeyRecord, SqlState, StoreDetail, StoreError, StoreErrorKind, StoreResult,
-    WireChannelPolicy, WireChannelPolicyRepository, WireDirection,
+    FieldPolicy, FieldPolicyRepository, KeyChanges, KeyMetadataRepository, ReplayGuardStore,
+    SecretKeyStore, SignatureKeyRecord, SqlState, StoreDetail, StoreError, StoreErrorKind,
+    StoreResult, WireChannelPolicy, WireChannelPolicyRepository, WireDirection,
 };
 use pqc_agility_core::provider::Backend;
 use pqc_agility_core::storage::TextEncoding;
@@ -177,6 +177,8 @@ struct Sql {
     bi_self: String,
     current_version: String,
     usable_versions: String,
+    key_changes: String,
+    cp_changes: String,
     field_policy: String,
     cp_by_partner: String,
     cp_by_id: String,
@@ -250,6 +252,14 @@ impl Sql {
                 "SELECT b.is_active_status, ba.algorithm_name, b.bi_key_ref, b.bi_output_encoding FROM {k}.message_blind_index_keys b \
                  JOIN {k}.crypto_algorithm_registry ba ON ba.algorithm_id = b.blind_index_algorithm_id \
                  WHERE b.org_id IS NOT DISTINCT FROM $1 AND b.key_label = $2 AND b.key_version = $3"
+            ),
+            // Rows whose status or other metadata changed (the key change check); key tables are
+            // small, so no index on the update time is needed.
+            key_changes: format!(
+                "SELECT DISTINCT org_id::text, key_label FROM (SELECT org_id, key_label FROM {k}.message_encryption_keys WHERE last_updated_datetime_epoch >= $1 UNION SELECT org_id, key_label FROM {k}.message_digital_signature_keys WHERE last_updated_datetime_epoch >= $1 UNION SELECT org_id, key_label FROM {k}.message_blind_index_keys WHERE last_updated_datetime_epoch >= $1) c"
+            ),
+            cp_changes: format!(
+                "SELECT counterparty_id::text FROM {k}.counterparties WHERE last_updated_datetime_epoch >= $1"
             ),
             current_version: format!(
                 "SELECT MAX(key_version) FROM {k}.message_encryption_keys \
@@ -603,6 +613,24 @@ impl KeyMetadataRepository for PgStore {
                 })
             })
             .transpose()
+    }
+
+    fn key_changes_since(&self, since_epoch_ms: u64) -> StoreResult<KeyChanges> {
+        let since = i64::try_from(since_epoch_ms).unwrap_or(i64::MAX);
+        let labels = self
+            .query(&self.sql.key_changes, &[&since])?
+            .iter()
+            .map(|r| Ok((col::<Option<String>>(r, 0)?, col::<String>(r, 1)?)))
+            .collect::<StoreResult<Vec<_>>>()?;
+        let counterparties = self
+            .query(&self.sql.cp_changes, &[&since])?
+            .iter()
+            .map(|r| col::<String>(r, 0))
+            .collect::<StoreResult<Vec<_>>>()?;
+        Ok(KeyChanges {
+            labels,
+            counterparties,
+        })
     }
 }
 

@@ -40,6 +40,8 @@ struct Inner {
     sequences: HashMap<(String, &'static str, String, u64), u64>,
     subject_keys: HashMap<(Option<String>, String, String), WrappedSubjectKey>,
     tombstones: std::collections::HashSet<(Option<String>, String, String)>,
+    /// When each key version's status last changed ([`MemoryStore::set_status_at`]).
+    changed_ms: HashMap<Binding, u64>,
 }
 
 /// In-memory store implementing [`KeyMetadataRepository`], [`SecretKeyStore`], and [`FieldPolicyRepository`].
@@ -100,7 +102,14 @@ impl MemoryStore {
 
     /// Sets the status of every key of a binding (rotation, revocation).
     pub fn set_status(&self, binding: &Binding, status: KeyStatus) {
+        self.set_status_at(binding, status, 0);
+    }
+
+    /// Changes a key version's status and records when (reported by
+    /// [`KeyMetadataRepository::key_changes_since`]).
+    pub fn set_status_at(&self, binding: &Binding, status: KeyStatus, epoch_ms: u64) {
         let mut i = self.inner();
+        i.changed_ms.insert(binding.clone(), epoch_ms);
         if let Some(r) = i.encryption.get_mut(binding) {
             r.status = status;
         }
@@ -340,6 +349,22 @@ impl KeyMetadataRepository for MemoryStore {
 
     fn blind_index_key(&self, binding: &Binding) -> StoreResult<Option<BlindIndexKeyRecord>> {
         Ok(self.inner().blind_index.get(binding).cloned())
+    }
+
+    fn key_changes_since(&self, since_epoch_ms: u64) -> StoreResult<crate::engine::KeyChanges> {
+        let mut labels: Vec<(Option<String>, String)> = self
+            .inner()
+            .changed_ms
+            .iter()
+            .filter(|(_, at)| **at >= since_epoch_ms)
+            .map(|(b, _)| (b.org_id.clone(), b.key_label.clone()))
+            .collect();
+        labels.sort();
+        labels.dedup();
+        Ok(crate::engine::KeyChanges {
+            labels,
+            counterparties: Vec::new(),
+        })
     }
 }
 

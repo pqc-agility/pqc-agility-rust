@@ -22,8 +22,8 @@ use crate::crypto_core::{Binding, CoreResult};
 use crate::engine::BlindIndexKeyRecord;
 use crate::engine::{
     Counterparty, CounterpartyRepository, EncryptionKeyRecord, FieldPolicy, FieldPolicyRepository,
-    KeyMetadataRepository, ReplayGuardStore, SecretKeyStore, SignatureKeyRecord, StoreError,
-    StoreResult, WireChannelPolicy, WireChannelPolicyRepository,
+    KeyChanges, KeyMetadataRepository, ReplayGuardStore, SecretKeyStore, SignatureKeyRecord,
+    StoreError, StoreResult, WireChannelPolicy, WireChannelPolicyRepository,
 };
 use crate::provider::KeyHandle;
 use crate::storage::{RecordPk, RotationRow, RotationSource, StorageBinding, StoredValue};
@@ -64,6 +64,13 @@ pub trait AsyncKeyMetadataRepository: Send + Sync {
         &'a self,
         binding: &'a Binding,
     ) -> PortFuture<'a, Option<BlindIndexKeyRecord>>;
+    /// See [`KeyMetadataRepository::key_changes_since`].
+    fn key_changes_since<'a>(&'a self, since_epoch_ms: u64) -> PortFuture<'a, KeyChanges> {
+        let _ = since_epoch_ms;
+        Box::pin(std::future::ready(Err(StoreError::invalid_input(
+            "this metadata store does not report key changes: leave cache.revocation_check_seconds unset",
+        ))))
+    }
 }
 
 /// Asynchronous `ISecretKeyStore`.
@@ -304,6 +311,9 @@ impl<T: KeyMetadataRepository + ?Sized> AsyncKeyMetadataRepository for Inline<T>
         binding: &'a Binding,
     ) -> PortFuture<'a, Option<BlindIndexKeyRecord>> {
         ready(self.0.blind_index_key(binding))
+    }
+    fn key_changes_since<'a>(&'a self, since_epoch_ms: u64) -> PortFuture<'a, KeyChanges> {
+        ready(self.0.key_changes_since(since_epoch_ms))
     }
 }
 
@@ -649,6 +659,9 @@ impl<T: KeyMetadataRepository + ?Sized + 'static> AsyncKeyMetadataRepository for
     ) -> PortFuture<'a, Option<BlindIndexKeyRecord>> {
         let b = binding.clone();
         self.run(move |s| s.blind_index_key(&b))
+    }
+    fn key_changes_since<'a>(&'a self, since_epoch_ms: u64) -> PortFuture<'a, KeyChanges> {
+        self.run(move |s| s.key_changes_since(since_epoch_ms))
     }
 }
 

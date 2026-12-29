@@ -199,10 +199,38 @@ fn engine_and_provisioning_through_the_c_functions() {
     req["value"] = stored.clone();
     let opened = call_engine(engine, "open_field", &req).unwrap();
     assert_eq!(opened["plaintext_b64"], "YWxpY2VAZXhhbXBsZS5jb20=");
-    let mut wrong = open;
+    let mut wrong = open.clone();
     wrong["record_pk"] = json!([uuid(6)]);
-    wrong["value"] = stored;
+    wrong["value"] = stored.clone();
     let e = call_engine(engine, "open_field", &wrong).unwrap_err();
     assert!(e["reason"].as_str().unwrap() != "internal", "{e}");
+    // The failure is counted; the counts only name reasons and operations.
+    let counts = call_engine(engine, "security_counts", &json!({})).unwrap();
+    assert_eq!(counts["failures"], 1, "{counts}");
+    assert_eq!(counts["by_operation"]["open_field"], 1, "{counts}");
+    assert_eq!(
+        counts["by_reason"].as_object().unwrap().len(),
+        1,
+        "{counts}"
+    );
+    // Dropping cached keys: one label, every key, and org_id alone is refused.
+    for req in [
+        json!({"key_label": "abi-contact", "org_id": org}),
+        json!({}),
+    ] {
+        assert_eq!(
+            call_engine(engine, "invalidate_keys", &req).unwrap(),
+            json!({})
+        );
+    }
+    let e = call_engine(engine, "invalidate_keys", &json!({"org_id": org})).unwrap_err();
+    assert_eq!(e["reason"], "invalid_request", "{e}");
+    let mut req = open.clone();
+    req["value"] = stored.clone();
+    assert_eq!(
+        call_engine(engine, "open_field", &req).unwrap()["plaintext_b64"],
+        "YWxpY2VAZXhhbXBsZS5jb20=",
+        "keys reload after being dropped"
+    );
     pqca_engine_close(engine);
 }

@@ -611,6 +611,9 @@ struct Deployment {
     secrets: Secrets,
     key_wrapping: KeyWrapping,
     key_ttl_seconds: u64,
+    /// `cache.revocation_check_seconds`: how often the engine checks for key changes; `None`
+    /// leaves the check off.
+    revocation_check_seconds: Option<u64>,
     accept_v1_subject_values: bool,
     audit_checkpoints: Value,
     provisioning: Value,
@@ -897,7 +900,11 @@ impl Deployment {
         };
 
         let cache = c.get("cache").cloned().unwrap_or(Value::Null);
-        only_keys(&cache, "cache", &["key_ttl_seconds"])?;
+        only_keys(
+            &cache,
+            "cache",
+            &["key_ttl_seconds", "revocation_check_seconds"],
+        )?;
         let key_ttl_seconds = match cache.get("key_ttl_seconds") {
             None | Some(Value::Null) => 300,
             Some(n) => n
@@ -905,6 +912,13 @@ impl Deployment {
                 .filter(|n| *n <= 86_400)
                 .ok_or_else(|| Error::config("cache.key_ttl_seconds must be 0 to 86400"))?,
         };
+        let revocation_check_seconds =
+            match cache.get("revocation_check_seconds") {
+                None | Some(Value::Null) => None,
+                Some(n) => Some(n.as_u64().filter(|n| (1..=86_400).contains(n)).ok_or_else(
+                    || Error::config("cache.revocation_check_seconds must be 1 to 86400"),
+                )?),
+            };
 
         let subject_values = c.get("subject_values").cloned().unwrap_or(Value::Null);
         only_keys(&subject_values, "subject_values", &["accept_v1"])?;
@@ -940,6 +954,7 @@ impl Deployment {
             secrets,
             key_wrapping,
             key_ttl_seconds,
+            revocation_check_seconds,
             accept_v1_subject_values,
             audit_checkpoints,
             provisioning,
@@ -1341,6 +1356,10 @@ impl FromConfig for Engine {
         .with_data_subjects(subject)
         .with_uncommitted_subject_values(d.accept_v1_subject_values)
         .with_wire(wire);
+        let engine = match d.revocation_check_seconds {
+            Some(every) => engine.with_key_change_check(every),
+            None => engine,
+        };
         Ok(engine.with_periodic(INVENTORY_DAILY.as_secs(), refresh))
     }
 }
@@ -1880,6 +1899,35 @@ mod secrets_tests {
             (e.reason.as_str(), e.message.as_str()),
             ("invalid_config", "secrets is required to open an engine")
         );
+    }
+
+    #[test]
+    fn the_revocation_check_is_off_unless_set_and_its_interval_is_checked() {
+        let with = |cache: &str| {
+            WITHOUT_SECRETS.replace(
+                r#""service_name": "t","#,
+                &format!(r#""service_name": "t", "cache": {cache},"#),
+            )
+        };
+        assert_eq!(
+            Deployment::parse(WITHOUT_SECRETS)
+                .unwrap()
+                .revocation_check_seconds,
+            None
+        );
+        let d = Deployment::parse(&with(r#"{"revocation_check_seconds": 30}"#)).unwrap();
+        assert_eq!(d.revocation_check_seconds, Some(30));
+        for bad in ["0", "86401", "\"30\"", "-1"] {
+            let Err(e) =
+                Deployment::parse(&with(&format!(r#"{{"revocation_check_seconds": {bad}}}"#)))
+            else {
+                panic!("{bad} accepted");
+            };
+            assert_eq!(
+                e.message,
+                "cache.revocation_check_seconds must be 1 to 86400"
+            );
+        }
     }
 
     #[test]

@@ -244,6 +244,229 @@ fn secret_reads_without_the_key_cache() {
 }
 
 #[test]
+fn failures_are_counted_by_reason_and_operation() {
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("ML-DSA-65", None, true),
+        )
+        .unwrap();
+    let v = s
+        .engine
+        .protect_field(&ctx("email"), b"alice@example.com", Some(ORG))
+        .unwrap();
+    s.engine.open_field(&ctx("email"), &v).unwrap();
+    let none = s.engine.security_counts();
+    assert_eq!(none.since_ms, 1_000_000);
+    assert_eq!(none.failures, 0, "successes are not counted");
+    assert!(none.by_reason.is_empty() && none.by_operation.is_empty());
+
+    // The same value under another row: the signature binds the row, so it fails twice.
+    let mut other = ctx("email");
+    other.record_pk = vec!["0190f1a2-7c00-7a11-9b22-0123456789ac".into()];
+    for _ in 0..2 {
+        assert_eq!(
+            reason(s.engine.open_field(&other, &v)),
+            Reason::SignatureInvalid
+        );
+    }
+    s.store
+        .set_status(&binding("customer-pii", 1), KeyStatus::CompromisedRevoked);
+    s.engine.resolver().invalidate(&binding("customer-pii", 1));
+    assert_eq!(
+        reason(s.engine.protect_field(&ctx("email"), b"x", Some(ORG))),
+        Reason::KeyNotFound,
+        "no active version left"
+    );
+
+    let c = s.engine.security_counts();
+    assert_eq!(c.failures, 3);
+    assert_eq!(c.by_reason.get("signature_invalid"), Some(&2));
+    assert_eq!(c.by_reason.len(), 2);
+    assert_eq!(c.by_operation.get("open_field"), Some(&2));
+    assert_eq!(c.by_operation.get("protect_field"), Some(&1));
+    let json = c.to_json();
+    assert_eq!(json["failures"], 3);
+    assert_eq!(json["by_reason"]["signature_invalid"], 2);
+}
+
+#[test]
+fn a_status_change_takes_effect_when_the_application_drops_the_keys() {
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    let mut phone = email_policy();
+    phone.key_label = "customer-phone".into();
+    s.store.put_policy(SERVICE, "customers", "phone", phone);
+    for label in ["customer-pii", "customer-phone"] {
+        s.store
+            .provision(
+                &s.chain,
+                &binding(label, 1),
+                &spec("HMAC-SHA512", None, true),
+            )
+            .unwrap();
+    }
+    let email = s
+        .engine
+        .protect_field(&ctx("email"), b"bob@example.com", Some(ORG))
+        .unwrap();
+    let phone = s
+        .engine
+        .protect_field(&ctx("phone"), b"+15550100", Some(ORG))
+        .unwrap();
+    for label in ["customer-pii", "customer-phone"] {
+        s.store
+            .set_status(&binding(label, 1), KeyStatus::CompromisedRevoked);
+    }
+    assert!(
+        s.engine.open_field(&ctx("email"), &email).is_ok(),
+        "still cached"
+    );
+
+    // One label, of every organization: the other label stays cached.
+    s.engine.invalidate_keys(Some("customer-pii"), None);
+    assert_eq!(
+        reason(s.engine.open_field(&ctx("email"), &email)),
+        Reason::KeyStatusNotUsable
+    );
+    assert!(
+        s.engine.open_field(&ctx("phone"), &phone).is_ok(),
+        "other label kept"
+    );
+
+    // Another organization's label is not dropped.
+    s.engine.invalidate_keys(
+        Some("customer-phone"),
+        Some("0190f1a2-7b3c-7d4e-8f50-123456789abd"),
+    );
+    assert!(s.engine.open_field(&ctx("phone"), &phone).is_ok());
+
+    // Every key.
+    s.engine.invalidate_keys(None, None);
+    assert_eq!(
+        reason(s.engine.open_field(&ctx("phone"), &phone)),
+        Reason::KeyStatusNotUsable
+    );
+}
+
+#[test]
+fn a_status_change_reaches_the_engine_at_the_next_key_change_check() {
+    let mut s = setup();
+    s.engine = s.engine.with_key_change_check(30);
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("HMAC-SHA512", None, true),
+        )
+        .unwrap();
+    let v = s
+        .engine
+        .protect_field(&ctx("email"), b"bob@example.com", Some(ORG))
+        .unwrap();
+
+    // Revoked elsewhere, 10 seconds after the engine opened: still cached until the check.
+    s.store.set_status_at(
+        &binding("customer-pii", 1),
+        KeyStatus::CompromisedRevoked,
+        1_010_000,
+    );
+    s.clock.0.store(1_020_000, Ordering::SeqCst);
+    assert!(
+        s.engine.open_field(&ctx("email"), &v).is_ok(),
+        "check not yet due"
+    );
+    s.clock.0.store(1_030_000, Ordering::SeqCst);
+    assert_eq!(
+        reason(s.engine.open_field(&ctx("email"), &v)),
+        Reason::KeyStatusNotUsable,
+        "the check is due: the key is reloaded and refused, long before the 300-second cache"
+    );
+    assert_eq!(
+        s.engine
+            .security_counts()
+            .by_operation
+            .get("key_change_check"),
+        None
+    );
+}
+
+#[test]
+fn a_store_without_key_changes_is_counted_and_does_not_fail_the_operation() {
+    struct NoChanges(Arc<MemoryStore>);
+    impl pqc_agility_core::engine::KeyMetadataRepository for NoChanges {
+        fn current_version(
+            &self,
+            org_id: Option<&str>,
+            key_label: &str,
+        ) -> pqc_agility_core::engine::StoreResult<Option<u32>> {
+            self.0.current_version(org_id, key_label)
+        }
+        fn usable_versions(
+            &self,
+            org_id: Option<&str>,
+            key_label: &str,
+        ) -> pqc_agility_core::engine::StoreResult<Vec<u32>> {
+            self.0.usable_versions(org_id, key_label)
+        }
+        fn encryption_key(
+            &self,
+            b: &Binding,
+        ) -> pqc_agility_core::engine::StoreResult<Option<EncryptionKeyRecord>> {
+            self.0.encryption_key(b)
+        }
+        fn signature_key(
+            &self,
+            b: &Binding,
+        ) -> pqc_agility_core::engine::StoreResult<Option<SignatureKeyRecord>> {
+            self.0.signature_key(b)
+        }
+        fn blind_index_key(
+            &self,
+            b: &Binding,
+        ) -> pqc_agility_core::engine::StoreResult<
+            Option<pqc_agility_core::engine::BlindIndexKeyRecord>,
+        > {
+            self.0.blind_index_key(b)
+        }
+    }
+    let s = setup();
+    let engine = Engine::new(
+        SERVICE,
+        s.chain.clone(),
+        Arc::new(NoChanges(s.store.clone())),
+        s.store.clone(),
+        s.store.clone(),
+        s.clock.clone(),
+        300,
+    )
+    .with_key_change_check(30);
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("HMAC-SHA512", None, true),
+        )
+        .unwrap();
+    s.clock.0.store(1_030_000, Ordering::SeqCst);
+    engine
+        .protect_field(&ctx("email"), b"bob@example.com", Some(ORG))
+        .unwrap();
+    let c = engine.security_counts();
+    assert_eq!(c.by_operation.get("key_change_check"), Some(&1));
+    assert_eq!(c.by_reason.get("invalid_input"), Some(&1));
+}
+
+#[test]
 fn rotation_cache_and_status() {
     let s = setup();
     s.store

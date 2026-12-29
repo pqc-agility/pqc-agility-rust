@@ -9,8 +9,15 @@ says what to check when you update.
 
 ## [0.1.0-beta.13] - 2026-12-29
 
-What to check when updating: a `<prefix>_APP_SCHEMA` that is set but empty is now refused (see
-Changed); unset it if the part needs no application schema.
+What to check when updating:
+
+- A `<prefix>_APP_SCHEMA` that is set but empty is now refused (see Changed); unset it if the part
+  needs no application schema.
+- Rust: `PgConfig` and `MySqlConfig` have a new public field, `client_cert`; code that builds them
+  with a struct literal adds `client_cert: None`. Code that uses `new` or `from_env` is unaffected.
+- Rust: `KeyMetadataRepository` (and its asynchronous form) has a new method,
+  `key_changes_since`, with a default; a custom metadata store implements it to use the key change
+  check.
 
 ### Added
 
@@ -18,6 +25,24 @@ Changed); unset it if the part needs no application schema.
   rows out has the metadata property `pqc-agility:inventory_rows_skipped`, so the count reaches
   whoever reads the report, not only standard error. Rust: a new public field on
   `EvaluationReport` and on `CbomInput`.
+- Failure counts for monitoring: `security_counts` (Rust `Engine::security_counts`, C library
+  operation `security_counts`) returns the failures since the engine opened, by reason code and by
+  operation, for example `signature_invalid` and `open_field`. Every failure the caller receives
+  is counted. Read the counts on your own schedule and export them to your monitoring; a rise in
+  `signature_invalid`, `mac_invalid` or `replay_detected` can mean tampering or a replay.
+- Drop cached keys at once: `invalidate_keys` (Rust `Engine::invalidate_keys`) drops every cached
+  key, or every version of one key label (of one organization, optionally). Call it when your own
+  queue or notification says a key was revoked, disabled or destroyed; the next use reloads the
+  key and checks its status.
+- Key change check: the setting `cache.revocation_check_seconds` (off by default; 1 to 86400)
+  makes the engine ask the database, within the first call after each interval, which key labels
+  and counterparties changed, and drop their cached keys. A revocation then reaches running
+  engines within about one interval instead of the key cache's lifetime
+  (`cache.key_ttl_seconds`, default 300). There is no background thread. A check that fails is
+  counted (operation `key_change_check`) and does not fail the call.
+- TLS client certificates for the databases: `<prefix>_CLIENT_CERT_FILE` and
+  `<prefix>_CLIENT_KEY_FILE` (PEM, both or neither) for PostgreSQL and MySQL. With PostgreSQL's
+  `cert` authentication, the password may then be left empty.
 
 ### Fixed
 

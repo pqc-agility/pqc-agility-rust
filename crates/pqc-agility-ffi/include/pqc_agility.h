@@ -7,8 +7,8 @@
  * {"abi": "MAJOR.MINOR", "operations": [...]}, its list below; any other name is refused.
  *   - engine (the Rust adapters perform I/O): protect_field, open_field, blind_index_query,
  *     protect_subject_field, open_subject_field, seal_wire, open_wire, public_keys,
- *     invalidate_counterparty, clear_wire_cache; rotation batches: rotate_batch, validate_batch,
- *     count_subject_values
+ *     invalidate_counterparty, clear_wire_cache, invalidate_keys, security_counts; rotation
+ *     batches: rotate_batch, validate_batch, count_subject_values
  *   - provisioning: add_key_version, change_key_status, upsert_field_policy, assign_profile,
  *     evaluate_policy, list_actions, set_action_state, verify_audit_chain, export_cbom,
  *     register_counterparty, set_counterparty_status, import_counterparty_keys,
