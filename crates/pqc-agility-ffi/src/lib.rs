@@ -636,7 +636,7 @@ pub mod operations {
             "file_chunks_for_range",
             &["file_state_id", "offset", "length"],
         ),
-        ("verify_file_start", &["keys_id", "prefix_b64"]),
+        ("verify_file_start", &["keys_id", "prefix_b64", "file_id"]),
         (
             "verify_file_chunk",
             &["file_state_id", "ciphertext_b64", "is_final"],

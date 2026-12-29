@@ -945,6 +945,14 @@ impl CoreHandle {
                 let v = self
                     .core
                     .verify_file_stream(keys, &b64_field(req, "prefix_b64")?)?;
+                // An expected file_id (optional): the header's is signed, so verify_file_finish
+                // fails if the header was changed to match.
+                if crate::opt_str(req, "file_id")?.is_some_and(|e| e != v.file_id()) {
+                    return Err(crate::CryptoError::new(
+                        pqc_agility_core::crypto_core::Reason::ContextMismatch,
+                    )
+                    .into());
+                }
                 let chunk_size = v.chunk_size();
                 let id = self.hold_file(FileState::Verifier(v))?;
                 json!({ "file_state_id": id, "chunk_size": chunk_size }).to_string()
@@ -2158,6 +2166,28 @@ mod tests {
             )
             .unwrap();
             let vid = s(&v, "file_state_id");
+            // Another expected file_id is refused at the start.
+            let e = call(
+                &core,
+                "verify_file_start",
+                &json!({"keys_id": keys, "prefix_b64": b64(&prefix),
+                "file_id": "0190f1a2-0000-7000-8000-0000000000f2"}),
+            )
+            .unwrap_err();
+            assert_eq!(e.reason, "context_mismatch");
+            let right = call(
+                &core,
+                "verify_file_start",
+                &json!({"keys_id": keys, "prefix_b64": b64(&prefix),
+                "file_id": "0190f1a2-0000-7000-8000-0000000000f1"}),
+            )
+            .unwrap();
+            call(
+                &core,
+                "file_close",
+                &json!({"file_state_id": s(&right, "file_state_id")}),
+            )
+            .unwrap();
             let parts: Vec<&[u8]> = body.chunks(32).collect();
             for (i, c) in parts.iter().enumerate() {
                 call(

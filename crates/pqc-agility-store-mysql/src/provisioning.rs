@@ -1608,68 +1608,77 @@ impl MySqlProvisioning {
             String,
             Option<String>,
         );
+        // Every observation in the window, newest first for each node, service and provider.
         let rows: Vec<Row> = conn
             .exec(
                 format!(
                     "SELECT i.service_name, i.node_id, i.provider_name, i.provider_version, i.backend, i.validated_module, \
                      i.cmvp_certificate, CAST(i.algorithms_json AS CHAR), CAST(i.connections_json AS CHAR) \
                      FROM {k}.crypto_provider_inventory i \
-                     JOIN (SELECT node_id, service_name, provider_name, MAX(observed_datetime_epoch) AS latest \
-                           FROM {k}.crypto_provider_inventory \
-                           WHERE observed_datetime >= DATE_SUB(CAST(? AS DATE), INTERVAL ? DAY) \
-                           AND observed_datetime < DATE_ADD(CAST(? AS DATE), INTERVAL 1 DAY) \
-                           GROUP BY node_id, service_name, provider_name) l \
-                     ON l.node_id = i.node_id AND l.service_name = i.service_name AND l.provider_name = i.provider_name \
-                     AND l.latest = i.observed_datetime_epoch \
-                     ORDER BY i.service_name, i.node_id, i.provider_name"
+                     WHERE i.observed_datetime >= DATE_SUB(CAST(? AS DATE), INTERVAL ? DAY) \
+                     AND i.observed_datetime < DATE_ADD(CAST(? AS DATE), INTERVAL 1 DAY) \
+                     ORDER BY i.service_name, i.node_id, i.provider_name, i.observed_datetime_epoch DESC"
                 ),
                 (as_of, self.config.inventory_window_days, as_of),
             )
             .map_err(dbe)?;
         // The runtime roles can insert rows: one the library did not write (algorithms or
-        // connections that do not parse) is left out, so it cannot stop the export or the
-        // evaluation for every service; one warning line counts them.
-        let total = rows.len();
-        let uses = rows
-            .into_iter()
-            .filter_map(
-                |(
-                    service_name,
-                    node_id,
+        // connections that do not parse) is left out, and the newest row that parses is used, so
+        // such a row can neither stop the export or the evaluation nor hide an older observation.
+        // One warning line counts the rows left out.
+        let mut uses: Vec<ProviderUse> = Vec::new();
+        let mut skipped = 0usize;
+        for (
+            service_name,
+            node_id,
+            provider_name,
+            provider_version,
+            backend,
+            validated,
+            cmvp,
+            json,
+            connections,
+        ) in rows
+        {
+            let latest_kept = uses.last().is_some_and(|u| {
+                u.service_name == service_name
+                    && u.node_id == node_id
+                    && u.observation.provider_name == provider_name
+            });
+            if latest_kept {
+                continue;
+            }
+            let parsed = (|| {
+                let algorithms = ProviderObservation::parse_algorithms_json(&json)?;
+                let connections = match connections {
+                    None => Vec::new(),
+                    Some(json) => ConnectionTls::parse_list_json(&json)?,
+                };
+                Some((algorithms, connections))
+            })();
+            let Some((algorithms, connections)) = parsed else {
+                skipped = skipped.saturating_add(1);
+                continue;
+            };
+            uses.push(ProviderUse {
+                connections,
+                service_name,
+                node_id,
+                observation: ProviderObservation {
                     provider_name,
                     provider_version,
-                    backend,
-                    validated,
-                    cmvp,
-                    json,
-                    connections,
-                )| {
-                    let algorithms = ProviderObservation::parse_algorithms_json(&json)?;
-                    let connections = match connections {
-                        None => Vec::new(),
-                        Some(json) => ConnectionTls::parse_list_json(&json)?,
-                    };
-                    Some(Ok(ProviderUse {
-                        connections,
-                        service_name,
-                        node_id,
-                        observation: ProviderObservation {
-                            provider_name,
-                            provider_version,
-                            backend: if backend == "native" {
-                                Backend::Native
-                            } else {
-                                Backend::Core
-                            },
-                            validated_module: validated,
-                            cmvp_certificate: cmvp,
-                            algorithms,
-                        },
-                    }))
+                    backend: if backend == "native" {
+                        Backend::Native
+                    } else {
+                        Backend::Core
+                    },
+                    validated_module: validated,
+                    cmvp_certificate: cmvp,
+                    algorithms,
                 },
-            )
-            .collect::<ProvisioningResult<Vec<_>>>()?;
-        warn_skipped(part, total.saturating_sub(uses.len()));
+            });
+        }
+        warn_skipped(part, skipped);
         Ok(uses)
     }
 

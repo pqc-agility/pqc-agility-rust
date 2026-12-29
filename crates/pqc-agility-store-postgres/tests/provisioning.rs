@@ -1268,6 +1268,48 @@ fn live_cbom_shows_the_current_keys_and_modules() {
     }
     let after = e.policy_admin().export_cbom(all).unwrap();
     assert!(!after.contains(&forged));
+
+    // A newer row that does not parse, for each provider of a service, does not hide the older
+    // observations: the newest row that parses is used.
+    let shown = format!("service/{again}");
+    assert!(after.contains(&shown));
+    let providers: Vec<String> = {
+        let mut c = e.pol_pool.get().unwrap();
+        c.client()
+            .unwrap()
+            .query(
+                "SELECT DISTINCT provider_name FROM security_keys.crypto_provider_inventory WHERE service_name = $1",
+                &[&again],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    };
+    assert!(!providers.is_empty());
+    {
+        let rt_pool = config(&e.host, e.port, "pqca_rt", "rt-test-only")
+            .pool()
+            .unwrap();
+        let mut c = rt_pool.get().unwrap();
+        for provider in &providers {
+            c.client()
+                .unwrap()
+                .execute(
+                    "INSERT INTO security_keys.crypto_provider_inventory (observation_id, node_id, service_name, \
+                     library_version, language_runtime, backend, provider_name, provider_version, algorithms_json, \
+                     connections_json, observed_datetime, observed_datetime_epoch) VALUES (gen_random_uuid(), 'cbom-pod', $1, \
+                     '0', 'x', 'core', $2, '1', '[]', '{}', now(), 9000000000000000)",
+                    &[&again, provider],
+                )
+                .unwrap();
+        }
+    }
+    let hiding = e.policy_admin().export_cbom(all).unwrap();
+    assert!(
+        hiding.contains(&shown),
+        "a newer row that does not parse hid {shown}"
+    );
 }
 
 /// The attacker's rebuild: changes `new_value` of the last event, recomputes its `row_hash`, and

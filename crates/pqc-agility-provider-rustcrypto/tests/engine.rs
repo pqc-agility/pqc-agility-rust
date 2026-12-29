@@ -552,6 +552,125 @@ fn a_reader_refused_the_signing_key_opens_but_cannot_protect() {
     );
 }
 
+/// A secrets store whose access to one key can be withdrawn.
+struct Withdrawable {
+    inner: Arc<MemoryStore>,
+    reference: String,
+    withdrawn: std::sync::atomic::AtomicBool,
+}
+
+impl pqc_agility_core::engine::SecretKeyStore for Withdrawable {
+    fn load(
+        &self,
+        reference: &str,
+    ) -> pqc_agility_core::engine::StoreResult<zeroize::Zeroizing<Vec<u8>>> {
+        if reference == self.reference && self.withdrawn.load(Ordering::SeqCst) {
+            return Err(pqc_agility_core::engine::StoreError::refused(
+                "permission denied",
+            ));
+        }
+        pqc_agility_core::engine::SecretKeyStore::load(&*self.inner, reference)
+    }
+}
+
+/// Protecting never loads the decapsulation key, even right after the same engine opened a
+/// value: a part whose access to it is withdrawn still protects.
+#[test]
+fn protecting_after_opening_does_not_load_the_decapsulation_key() {
+    use pqc_agility_core::engine::KeyMetadataRepository;
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    let b = binding("customer-pii", 1);
+    s.store
+        .provision(
+            &s.chain,
+            &b,
+            &spec("ML-DSA-65", Some(hybrid::X25519_MLKEM768), true),
+        )
+        .unwrap();
+    let private_ref = s
+        .store
+        .encryption_key(&b)
+        .unwrap()
+        .unwrap()
+        .secret_key_ref
+        .unwrap();
+    let v = s
+        .engine
+        .protect_field(&ctx("email"), b"judy@example.com", Some(ORG))
+        .unwrap();
+    let secrets = Arc::new(Withdrawable {
+        inner: s.store.clone(),
+        reference: private_ref,
+        withdrawn: std::sync::atomic::AtomicBool::new(false),
+    });
+    let engine = Engine::new(
+        SERVICE,
+        s.chain.clone(),
+        s.store.clone(),
+        secrets.clone(),
+        s.store.clone(),
+        s.clock.clone(),
+        300,
+    );
+    assert_eq!(
+        *engine.open_field(&ctx("email"), &v).unwrap(),
+        b"judy@example.com"
+    );
+    secrets.withdrawn.store(true, Ordering::SeqCst);
+    engine
+        .protect_field(&ctx("email"), b"karl@example.com", Some(ORG))
+        .unwrap();
+}
+
+/// A wall clock that ran ahead and was set back does not postpone the periodic task.
+#[test]
+fn a_periodic_task_is_not_postponed_by_a_clock_set_back() {
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("ML-DSA-65", None, true),
+        )
+        .unwrap();
+    let runs = Arc::new(AtomicU64::new(0));
+    let counter = runs.clone();
+    let engine = Engine::new(
+        SERVICE,
+        s.chain.clone(),
+        s.store.clone(),
+        s.store.clone(),
+        s.store.clone(),
+        s.clock.clone(),
+        300,
+    )
+    .with_periodic(
+        86_400,
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let call = || {
+        engine
+            .protect_field(&ctx("email"), b"kim@example.com", Some(ORG))
+            .unwrap();
+    };
+    // A year ahead: the task runs, and is next due a year and a day from the start.
+    s.clock.0.fetch_add(365 * 86_400_000, Ordering::SeqCst);
+    call();
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    // Set back to the right time: the task runs again rather than waiting a year.
+    s.clock.0.fetch_sub(365 * 86_400_000, Ordering::SeqCst);
+    call();
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    call();
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "then once a day again");
+}
+
 /// A periodic task (the provider inventory of a long-running engine) runs on the first call after
 /// each interval, once, in the calling thread.
 #[test]

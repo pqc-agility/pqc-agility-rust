@@ -473,6 +473,11 @@ pub struct FileStreamVerifier<K: Borrow<ResolvedFieldKeys>> {
 }
 
 impl<K: Borrow<ResolvedFieldKeys>> FileStreamVerifier<K> {
+    /// File identifier from the header (authenticated once [`Self::finish`] succeeds).
+    pub fn file_id(&self) -> &str {
+        &self.header.file_id
+    }
+
     /// Plaintext bytes per chunk (the caller splits the body accordingly).
     pub fn chunk_size(&self) -> u32 {
         self.header.chunk_size

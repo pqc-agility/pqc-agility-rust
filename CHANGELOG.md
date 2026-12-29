@@ -16,7 +16,7 @@ empty is now refused (see Changed); unset it to use the default schema.
   `open_file_range_expecting` take the `file_id` you stored with the object's reference, and the C
   library's `open_file_start` takes an optional `file_id`. Another file, even a valid one under the
   same key, fails with `context_mismatch` before any plaintext is written. The existing functions
-  are unchanged.
+  are unchanged. `verify_file_start` takes the same optional `file_id`.
 
 ### Changed
 
@@ -35,8 +35,8 @@ empty is now refused (see Changed); unset it to use the default schema.
   so the policy evaluator's 7-day window keeps seeing it. A failed write only writes
   `inventory_not_recorded`.
 - An inventory row whose algorithms or connections do not parse (one the library did not write) is
-  left out of the CBOM export and the policy evaluation, which go on; one JSON line on standard
-  error counts them: `{"pqca_warning": "inventory_row_skipped", "part", "count", "message"}`.
+  left out of the CBOM export and the policy evaluation, which go on with the newest row that
+  parses for that node, service and provider; one JSON line on standard error counts them: `{"pqca_warning": "inventory_row_skipped", "part", "count", "message"}`.
 
 ## [0.1.0-beta.11] - 2026-12-28
 

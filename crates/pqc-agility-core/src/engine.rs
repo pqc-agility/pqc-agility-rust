@@ -1097,10 +1097,11 @@ impl KeyResolver {
         if let Some(keys) = self.cached(binding, now, to_open, to_sign) {
             return Ok(keys);
         }
-        // Keep what the cached entry already holds, so a part that both reads and writes loads
-        // each key once.
-        let (had_open, had_sign) = self.cached_abilities(binding, now);
-        let (to_open, to_sign) = (to_open || had_open, to_sign || had_sign);
+        // An open keeps the signing ability a cached entry already holds, so a part that both
+        // reads and writes settles on one entry. A protect does not carry the decapsulation key
+        // over: protecting never loads it.
+        let (_, had_sign) = self.cached_abilities(binding, now);
+        let to_sign = to_sign || (to_open && had_sign);
         let keys = Arc::new(self.load(binding, to_open, to_sign).await?);
         let can_open = to_open || matches!(keys.encryption.mode, EncryptionMode::Symmetric(_));
         let can_sign = to_sign || keys.authentication.secret.is_some();
@@ -1349,6 +1350,8 @@ pub struct AsyncEngine {
     wire: Option<AsyncWirePorts>,
     subjects: Option<AsyncSubjectPorts>,
     subject_cache: Mutex<HashMap<SubjectCacheKey, SubjectCacheEntry>>,
+    /// When expired subject keys were last swept from the cache.
+    subject_swept_ms: AtomicU64,
     cache_ttl_ms: u64,
     wire_cache: WireCache,
     events: Arc<dyn EventSink>,
@@ -1483,6 +1486,7 @@ impl AsyncEngine {
             wire: None,
             subjects: None,
             subject_cache: Mutex::new(HashMap::new()),
+            subject_swept_ms: AtomicU64::new(0),
             cache_ttl_ms: ttl_ms,
             wire_cache: WireCache::new(ttl_ms),
             events: Arc::new(NoopSink),
@@ -1501,7 +1505,8 @@ impl AsyncEngine {
     }
 
     /// Runs `task` on the engine's first call after each `every_seconds`, once, in the calling
-    /// thread (the first run is due `every_seconds` after this call). Used to refresh the provider
+    /// thread (the first run is due `every_seconds` after this call). The call that runs it waits
+    /// for it: keep it short, and do not block an async executor thread with it. Used to refresh the provider
     /// inventory of an engine that runs for days; the task must not fail the call, so it handles
     /// its own errors.
     pub fn with_periodic(mut self, every_seconds: u64, task: Arc<dyn Fn() + Send + Sync>) -> Self {
@@ -1519,7 +1524,9 @@ impl AsyncEngine {
         if let Some(p) = &self.periodic {
             let now = self.clock.now_epoch_ms();
             let due = p.next_ms.load(Ordering::SeqCst);
-            if now >= due
+            // A wall clock set back (after running ahead) must not postpone the task for longer
+            // than one interval.
+            if (now >= due || due > now.saturating_add(p.every_ms))
                 && p.next_ms
                     .compare_exchange(
                         due,
@@ -2787,13 +2794,18 @@ impl AsyncEngine {
         }
     }
 
-    /// Caches a subject key. Expired keys are removed first, and at [`MAX_SUBJECT_KEYS`] the
-    /// oldest, so the cache neither grows without bound nor keeps keys past their lifetime.
+    /// Caches a subject key. Expired keys are swept out (at most once a second, and whenever
+    /// the cache is full), and at [`MAX_SUBJECT_KEYS`] the oldest is dropped, so the cache neither
+    /// grows without bound nor keeps keys much past their lifetime.
     fn cache_subject_key(&self, k: SubjectCacheKey, key: SubjectKey) {
         let now = self.clock.now_epoch_ms();
         let expires_at_ms = now.saturating_add(self.cache_ttl_ms);
         let mut cache = self.subject_cache();
-        cache.retain(|_, e| now < e.expires_at_ms);
+        let swept = self.subject_swept_ms.load(Ordering::Relaxed);
+        if cache.len() >= MAX_SUBJECT_KEYS || now.abs_diff(swept) >= 1000 {
+            cache.retain(|_, e| now < e.expires_at_ms);
+            self.subject_swept_ms.store(now, Ordering::Relaxed);
+        }
         while cache.len() >= MAX_SUBJECT_KEYS && !cache.contains_key(&k) {
             let oldest = cache
                 .iter()

@@ -252,8 +252,6 @@ impl Engine {
         self.inner.note("protect_file", result)
     }
 
-    /// Reads the prefix and footer (bounded sizes) and resolves the keys the header names. The
-    /// header's key label must equal `key_label`.
     /// Refuses a verified object whose `file_id` is not the expected one (`context_mismatch`).
     fn check_file_id<K: std::borrow::Borrow<ResolvedFieldKeys>>(
         opener: &FileOpener<K>,
@@ -265,6 +263,8 @@ impl Engine {
         }
     }
 
+    /// Reads the prefix and footer (bounded sizes) and resolves the keys the header names. The
+    /// header's key label must equal `key_label`.
     fn locate<R: RangeReader + ?Sized>(&self, reader: &R, key_label: &str) -> CoreResult<Located> {
         let malformed = || CryptoError::new(Reason::ValueMalformed);
         let size = reader.size().map_err(io)?;
