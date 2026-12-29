@@ -552,6 +552,53 @@ fn a_reader_refused_the_signing_key_opens_but_cannot_protect() {
     );
 }
 
+/// A periodic task (the provider inventory of a long-running engine) runs on the first call after
+/// each interval, once, in the calling thread.
+#[test]
+fn a_periodic_task_runs_once_per_interval_on_the_next_call() {
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("ML-DSA-65", None, true),
+        )
+        .unwrap();
+    let runs = Arc::new(AtomicU64::new(0));
+    let counter = runs.clone();
+    let engine = Engine::new(
+        SERVICE,
+        s.chain.clone(),
+        s.store.clone(),
+        s.store.clone(),
+        s.store.clone(),
+        s.clock.clone(),
+        300,
+    )
+    .with_periodic(
+        86_400,
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let call = || {
+        engine
+            .protect_field(&ctx("email"), b"kim@example.com", Some(ORG))
+            .unwrap();
+    };
+    call();
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "not due before a day");
+    s.clock.0.fetch_add(86_400_000, Ordering::SeqCst);
+    call();
+    call();
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "once when due");
+    s.clock.0.fetch_add(86_400_000, Ordering::SeqCst);
+    call();
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "again a day later");
+}
+
 /// A secrets store that refuses everything.
 struct NoSecrets;
 

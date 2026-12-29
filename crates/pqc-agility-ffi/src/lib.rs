@@ -623,7 +623,10 @@ pub mod operations {
             &["file_state_id", "plaintext_b64", "is_final"],
         ),
         ("seal_file_finish", &["file_state_id"]),
-        ("open_file_start", &["keys_id", "prefix_b64", "footer_b64"]),
+        (
+            "open_file_start",
+            &["keys_id", "prefix_b64", "footer_b64", "file_id"],
+        ),
         (
             "open_file_chunk",
             &["file_state_id", "index", "ciphertext_b64"],

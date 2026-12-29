@@ -93,8 +93,9 @@ jobs:
             rustflags: -C target-feature=-crt-static
             lib: libpqc_agility.so
           # Both Mac libraries on the Apple Silicon runner: arm64 natively, x86_64 cross-compiled and
-          # checked under Rosetta 2. Intel runners are scarce on GitHub; this needs none.
-          - os: macos-15
+          # checked under Rosetta 2. Intel runners are scarce on GitHub; this needs none. macos-latest:
+          # macos-15 arm64 runners went hours without capacity (December 2026).
+          - os: macos-latest
             target: macos
             targets: aarch64-macos x86_64-macos
             lib: libpqc_agility.dylib

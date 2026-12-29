@@ -23,7 +23,8 @@
  *     import_wire_keys, release_keys, protect_field, open_field, blind_indexes,
  *     protect_log_field, open_log_field, protect_subject_field, verify_subject_field,
  *     decrypt_subject_field, parse_wire, seal_wire, open_wire; files: file_prefix_length,
- *     file_footer_length, seal_file_start, seal_file_chunk, seal_file_finish, open_file_start,
+ *     file_footer_length, seal_file_start, seal_file_chunk, seal_file_finish, open_file_start
+ *     (an optional expected file id: another file is refused before any chunk),
  *     open_file_chunk, file_chunk_location, file_chunks_for_range, verify_file_start,
  *     verify_file_chunk, verify_file_finish, file_close; and the provider form (single
  *     primitives for native backends running auto): random_bytes, generate_key, digest, mac,

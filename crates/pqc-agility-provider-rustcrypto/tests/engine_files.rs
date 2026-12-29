@@ -427,3 +427,62 @@ fn io_failures_and_invalid_options() {
         Reason::KeyNotFound
     );
 }
+
+/// An application that stores the file_id of each document opens only that file: another valid
+/// file under the same key (a swap, or an older version) fails before any byte is written.
+#[test]
+fn an_expected_file_id_refuses_another_valid_file_before_writing() {
+    let s = setup("HMAC-SHA512", None);
+    let protect = |input: &[u8]| {
+        let mut object = Vec::new();
+        let p = s
+            .engine
+            .protect_file(input, &mut object, DOCS, Some(ORG), Some(64))
+            .unwrap();
+        (p.file_id, object)
+    };
+    let (current_id, current) = protect(&data(200));
+    let (_, older) = protect(&data(150));
+
+    let mut out = Vec::new();
+    let opened = s
+        .engine
+        .open_file_expecting(
+            &current[..],
+            &mut out,
+            DOCS,
+            FileVerification::Progressive,
+            &current_id,
+        )
+        .unwrap();
+    assert_eq!(
+        (opened.file_id.as_str(), out),
+        (current_id.as_str(), data(200))
+    );
+    let mut out = Vec::new();
+    s.engine
+        .open_file_range_expecting(&current[..], 10, 20, &mut out, DOCS, &current_id)
+        .unwrap();
+    assert_eq!(out, data(200)[10..30]);
+
+    for mode in [FileVerification::Progressive, FileVerification::WholeFile] {
+        let mut out = Vec::new();
+        assert_eq!(
+            reason(
+                s.engine
+                    .open_file_expecting(&older[..], &mut out, DOCS, mode, &current_id)
+            ),
+            Reason::ContextMismatch
+        );
+        assert!(out.is_empty(), "nothing written");
+    }
+    let mut out = Vec::new();
+    assert_eq!(
+        reason(
+            s.engine
+                .open_file_range_expecting(&older[..], 0, 10, &mut out, DOCS, &current_id)
+        ),
+        Reason::ContextMismatch
+    );
+    assert!(out.is_empty());
+}

@@ -896,6 +896,13 @@ impl CoreHandle {
                     &b64_field(req, "prefix_b64")?,
                     &b64_field(req, "footer_b64")?,
                 )?;
+                // An expected file_id (optional): another valid file fails before any chunk.
+                if crate::opt_str(req, "file_id")?.is_some_and(|e| e != opener.file_id()) {
+                    return Err(crate::CryptoError::new(
+                        pqc_agility_core::crypto_core::Reason::ContextMismatch,
+                    )
+                    .into());
+                }
                 let info = json!({
                     "file_id": opener.file_id(),
                     "binding": binding_json(opener.binding()),
@@ -2053,6 +2060,33 @@ mod tests {
             .unwrap();
             assert_eq!(u(&open, "chunk_count"), 3);
             let id = s(&open, "file_state_id");
+            // The expected file_id: the right one opens, another fails before any chunk.
+            for (file_id, ok) in [
+                ("0190f1a2-0000-7000-8000-0000000000f1", true),
+                ("0190f1a2-0000-7000-8000-0000000000f2", false),
+            ] {
+                let r = call(
+                    &core,
+                    "open_file_start",
+                    &json!({"keys_id": keys, "file_id": file_id,
+                    "prefix_b64": b64(&prefix), "footer_b64": b64(&footer)}),
+                );
+                match r {
+                    Ok(v) => {
+                        assert!(ok, "{file_id}");
+                        call(
+                            &core,
+                            "file_close",
+                            &json!({"file_state_id": s(&v, "file_state_id")}),
+                        )
+                        .unwrap();
+                    }
+                    Err(e) => {
+                        assert!(!ok, "{file_id}");
+                        assert_eq!(e.reason, "context_mismatch");
+                    }
+                }
+            }
             let mut out = Vec::new();
             for (i, c) in body.chunks(32).enumerate() {
                 let p = call(

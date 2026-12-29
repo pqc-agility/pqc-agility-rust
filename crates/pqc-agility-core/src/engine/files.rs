@@ -254,6 +254,17 @@ impl Engine {
 
     /// Reads the prefix and footer (bounded sizes) and resolves the keys the header names. The
     /// header's key label must equal `key_label`.
+    /// Refuses a verified object whose `file_id` is not the expected one (`context_mismatch`).
+    fn check_file_id<K: std::borrow::Borrow<ResolvedFieldKeys>>(
+        opener: &FileOpener<K>,
+        expected: Option<&str>,
+    ) -> CoreResult<()> {
+        match expected {
+            Some(id) if id != opener.file_id() => fail(Reason::ContextMismatch),
+            _ => Ok(()),
+        }
+    }
+
     fn locate<R: RangeReader + ?Sized>(&self, reader: &R, key_label: &str) -> CoreResult<Located> {
         let malformed = || CryptoError::new(Reason::ValueMalformed);
         let size = reader.size().map_err(io)?;
@@ -327,9 +338,35 @@ impl Engine {
     pub fn open_file<R: RangeReader + ?Sized, W: Write>(
         &self,
         reader: &R,
+        output: W,
+        key_label: &str,
+        mode: FileVerification,
+    ) -> CoreResult<FileOpened> {
+        self.open_file_checked(reader, output, key_label, mode, None)
+    }
+
+    /// Like [`Engine::open_file`], but opens the object only if its `file_id` (signed in its
+    /// header) is `file_id`: keep each document's `file_id` with your reference to its object, and
+    /// another valid file under the same key (a swap, or an older version) fails with
+    /// `context_mismatch` before any byte is written.
+    pub fn open_file_expecting<R: RangeReader + ?Sized, W: Write>(
+        &self,
+        reader: &R,
+        output: W,
+        key_label: &str,
+        mode: FileVerification,
+        file_id: &str,
+    ) -> CoreResult<FileOpened> {
+        self.open_file_checked(reader, output, key_label, mode, Some(file_id))
+    }
+
+    fn open_file_checked<R: RangeReader + ?Sized, W: Write>(
+        &self,
+        reader: &R,
         mut output: W,
         key_label: &str,
         mode: FileVerification,
+        expected: Option<&str>,
     ) -> CoreResult<FileOpened> {
         let result = (|| {
             let loc = self.locate(reader, key_label)?;
@@ -338,6 +375,7 @@ impl Engine {
                 .core
                 .open_file(&*loc.keys, &loc.prefix, &loc.footer)?;
             Self::check_object_length(&opener, &loc)?;
+            Self::check_file_id(&opener, expected)?;
             let chunk = |i: u64| -> CoreResult<Vec<u8>> {
                 let (offset, len) = opener.chunk_location(i)?;
                 reader.read_at(offset, len).map_err(io)
@@ -372,8 +410,34 @@ impl Engine {
         reader: &R,
         offset: u64,
         length: u64,
+        output: W,
+        key_label: &str,
+    ) -> CoreResult<FileOpened> {
+        self.open_file_range_checked(reader, offset, length, output, key_label, None)
+    }
+
+    /// Like [`Engine::open_file_range`], but only if the object's `file_id` is `file_id` (see
+    /// [`Engine::open_file_expecting`]).
+    pub fn open_file_range_expecting<R: RangeReader + ?Sized, W: Write>(
+        &self,
+        reader: &R,
+        offset: u64,
+        length: u64,
+        output: W,
+        key_label: &str,
+        file_id: &str,
+    ) -> CoreResult<FileOpened> {
+        self.open_file_range_checked(reader, offset, length, output, key_label, Some(file_id))
+    }
+
+    fn open_file_range_checked<R: RangeReader + ?Sized, W: Write>(
+        &self,
+        reader: &R,
+        offset: u64,
+        length: u64,
         mut output: W,
         key_label: &str,
+        expected: Option<&str>,
     ) -> CoreResult<FileOpened> {
         let result = (|| {
             let loc = self.locate(reader, key_label)?;
@@ -382,6 +446,7 @@ impl Engine {
                 .core
                 .open_file(&*loc.keys, &loc.prefix, &loc.footer)?;
             Self::check_object_length(&opener, &loc)?;
+            Self::check_file_id(&opener, expected)?;
             let (first, last) = opener.chunks_for_range(offset, length)?;
             let size = u64::from(opener.chunk_size());
             let end = offset

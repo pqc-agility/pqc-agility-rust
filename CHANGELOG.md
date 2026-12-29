@@ -7,6 +7,14 @@ says what to check when you update.
 
 ## [Unreleased]
 
+### Added
+
+- Open a file only if it is the one you expect: `Engine::open_file_expecting` and
+  `open_file_range_expecting` take the `file_id` you stored with the object's reference, and the C
+  library's `open_file_start` takes an optional `file_id`. Another file, even a valid one under the
+  same key, fails with `context_mismatch` before any plaintext is written. The existing functions
+  are unchanged.
+
 ### Changed
 
 - Clearer messages, with the same reason codes:
@@ -16,6 +24,9 @@ says what to check when you update.
     names the property, when it is a plain name, and lists the accepted ones (`value_malformed`).
 - The checkpoint signer's connection (AWS KMS or Vault Transit) set to accept TLS 1.2 writes the
   `tls12_allowed` line in the production profile, like the other parts' connections.
+- An engine that runs for days records its provider inventory again once a day, on its next call,
+  so the policy evaluator's 7-day window keeps seeing it. A failed write only writes
+  `inventory_not_recorded`.
 
 ## [0.1.0-beta.11] - 2026-12-28
 

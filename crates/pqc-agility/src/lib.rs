@@ -128,6 +128,74 @@ fn record_inventory_once(
     }
 }
 
+/// How often a long-running engine records its inventory again (well within the evaluator's
+/// default window of 7 days).
+const INVENTORY_DAILY: Duration = Duration::from_secs(86_400);
+
+/// A store that records the provider inventory (PostgreSQL or MySQL).
+trait InventoryStore: Send + Sync {
+    fn record(
+        &self,
+        chain: &ProviderChain,
+        report: &pqc_agility_core::chain::CapabilityReport,
+        service: &str,
+        node_id: &str,
+        runtime: &str,
+        connections: &[ConnectionTls],
+    ) -> std::result::Result<u64, StoreError>;
+}
+
+impl InventoryStore for pqc_agility_store_postgres::PgStore {
+    fn record(
+        &self,
+        chain: &ProviderChain,
+        report: &pqc_agility_core::chain::CapabilityReport,
+        service: &str,
+        node_id: &str,
+        runtime: &str,
+        connections: &[ConnectionTls],
+    ) -> std::result::Result<u64, StoreError> {
+        self.record_inventory(chain, report, service, node_id, runtime, connections)
+    }
+}
+
+impl InventoryStore for pqc_agility_store_mysql::MySqlStore {
+    fn record(
+        &self,
+        chain: &ProviderChain,
+        report: &pqc_agility_core::chain::CapabilityReport,
+        service: &str,
+        node_id: &str,
+        runtime: &str,
+        connections: &[ConnectionTls],
+    ) -> std::result::Result<u64, StoreError> {
+        self.record_inventory(chain, report, service, node_id, runtime, connections)
+    }
+}
+
+/// The engine's daily inventory refresh: the same write as at startup; a failure only warns.
+fn inventory_refresh(
+    store: Arc<dyn InventoryStore>,
+    chain: &Arc<ProviderChain>,
+    report: &pqc_agility_core::chain::CapabilityReport,
+    service: &str,
+    node_id: &str,
+    d: &Deployment,
+) -> Arc<dyn Fn() + Send + Sync> {
+    let (chain, report, service, node_id) = (
+        chain.clone(),
+        report.clone(),
+        service.to_owned(),
+        node_id.to_owned(),
+    );
+    let (runtime, connections) = (d.language_runtime.clone(), d.connections());
+    Arc::new(move || {
+        if let Err(e) = store.record(&chain, &report, &service, &node_id, &runtime, &connections) {
+            warn_line(&inventory_warning("engine", &Error::from(e)));
+        }
+    })
+}
+
 /// The `inventory_not_recorded` line: the reason code and the store's message (no secrets).
 fn inventory_warning(part: &str, e: &Error) -> String {
     serde_json::json!({
@@ -139,8 +207,6 @@ fn inventory_warning(part: &str, e: &Error) -> String {
     .to_string()
 }
 
-/// Writes one line to standard error (the application's logs, Twelve-Factor). A closed or broken
-/// standard error is ignored: a warning must never stop a part from opening.
 /// The `tls12_allowed` warning line of one connection.
 pub(crate) fn tls12_warning_line(part: &str, connection: &str, env_prefix: &str) -> String {
     serde_json::json!({
@@ -155,6 +221,8 @@ pub(crate) fn tls12_warning_line(part: &str, connection: &str, env_prefix: &str)
     .to_string()
 }
 
+/// Writes one line to standard error (the application's logs, Twelve-Factor). A closed or broken
+/// standard error is ignored: a warning must never stop a part from opening.
 fn warn_line(line: &str) {
     use std::io::Write as _;
     if writeln!(std::io::stderr().lock(), "{line}").is_err() {
@@ -1154,6 +1222,9 @@ impl FromConfig for Engine {
         let inventory = chain.check(&registry);
         let external = d.external_store(&chain)?;
         let kind = d.database;
+        // A long-running engine records its inventory again each day, on its next call, so it stays
+        // within the policy evaluator's window; a failure only writes inventory_not_recorded.
+        let refresh: Arc<dyn Fn() + Send + Sync>;
         type Ports = (
             Arc<dyn KeyMetadataRepository>,
             Arc<dyn SecretKeyStore>,
@@ -1216,6 +1287,7 @@ impl FromConfig for Engine {
                     &d.connections(),
                 )
             });
+            refresh = inventory_refresh(store.clone(), &chain, &inventory, &service, &node_id, &d);
             let (subject, wire) = ports(store.clone(), &secrets)?;
             (store.clone(), secrets, store, subject, wire)
         } else {
@@ -1251,12 +1323,13 @@ impl FromConfig for Engine {
                     &d.connections(),
                 )
             });
+            refresh = inventory_refresh(store.clone(), &chain, &inventory, &service, &node_id, &d);
             let (subject, wire) = ports(store.clone(), &secrets)?;
             (store.clone(), secrets, store, subject, wire)
         };
         d.warn_tls12("engine");
         let chain_for_engine = chain.clone();
-        Ok(Engine::new(
+        let engine = Engine::new(
             &service,
             chain_for_engine,
             metadata,
@@ -1267,7 +1340,8 @@ impl FromConfig for Engine {
         )
         .with_data_subjects(subject)
         .with_uncommitted_subject_values(d.accept_v1_subject_values)
-        .with_wire(wire))
+        .with_wire(wire);
+        Ok(engine.with_periodic(INVENTORY_DAILY.as_secs(), refresh))
     }
 }
 
@@ -1929,6 +2003,55 @@ mod inventory_tests {
             assert_eq!(clean_name(bad, 200), None, "{bad:?}");
         }
         assert_eq!(clean_name(&"a".repeat(201), 200), None);
+    }
+
+    /// Counts writes; fails when `fail` is set.
+    struct CountingStore {
+        writes: std::sync::atomic::AtomicU64,
+        fail: bool,
+    }
+
+    #[allow(clippy::panic_in_result_fn)]
+    impl InventoryStore for CountingStore {
+        fn record(
+            &self,
+            _: &ProviderChain,
+            _: &pqc_agility_core::chain::CapabilityReport,
+            service: &str,
+            node_id: &str,
+            runtime: &str,
+            _: &[ConnectionTls],
+        ) -> std::result::Result<u64, StoreError> {
+            assert_eq!((service, node_id, runtime), ("svc", "node-1", "Rust"));
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                Err(StoreError::unavailable("postgres unavailable"))
+            } else {
+                Ok(1)
+            }
+        }
+    }
+
+    #[test]
+    fn the_daily_refresh_writes_the_same_inventory_and_a_failure_only_warns() {
+        let d = Deployment::parse(
+            r#"{"config_version": 1, "profile": "development", "service_name": "svc",
+                "database": {"kind": "postgresql", "env_prefix": "PQCA_T"}}"#,
+        )
+        .unwrap();
+        let chain = Arc::new(ProviderChain::new(Vec::new(), false));
+        let report = chain.check(&[]);
+        for fail in [false, true] {
+            let store = Arc::new(CountingStore {
+                writes: std::sync::atomic::AtomicU64::new(0),
+                fail,
+            });
+            let task = inventory_refresh(store.clone(), &chain, &report, "svc", "node-1", &d);
+            task();
+            task();
+            assert_eq!(store.writes.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
     }
 
     #[test]

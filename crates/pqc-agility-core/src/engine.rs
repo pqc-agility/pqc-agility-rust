@@ -14,6 +14,7 @@
 //! [`crate::async_ports::Offload`] and their own blocking pool.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use unicode_normalization::UnicodeNormalization;
@@ -1352,6 +1353,7 @@ pub struct AsyncEngine {
     wire_cache: WireCache,
     events: Arc<dyn EventSink>,
     accept_uncommitted_subject_values: bool,
+    periodic: Option<Periodic>,
 }
 
 /// `ICryptoAgilityEngine`, blocking form: the same engine driven over blocking ports (each port
@@ -1419,6 +1421,13 @@ struct SubjectKey {
     key: Arc<KeyHandle>,
 }
 
+/// A task an engine runs again on its first call after each interval.
+struct Periodic {
+    every_ms: u64,
+    next_ms: AtomicU64,
+    task: Arc<dyn Fn() + Send + Sync>,
+}
+
 struct SubjectCacheEntry {
     key: SubjectKey,
     expires_at_ms: u64,
@@ -1478,6 +1487,7 @@ impl AsyncEngine {
             wire_cache: WireCache::new(ttl_ms),
             events: Arc::new(NoopSink),
             accept_uncommitted_subject_values: true,
+            periodic: None,
         }
     }
 
@@ -1490,6 +1500,40 @@ impl AsyncEngine {
         self
     }
 
+    /// Runs `task` on the engine's first call after each `every_seconds`, once, in the calling
+    /// thread (the first run is due `every_seconds` after this call). Used to refresh the provider
+    /// inventory of an engine that runs for days; the task must not fail the call, so it handles
+    /// its own errors.
+    pub fn with_periodic(mut self, every_seconds: u64, task: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let every_ms = every_seconds.saturating_mul(1000);
+        self.periodic = Some(Periodic {
+            every_ms,
+            next_ms: AtomicU64::new(self.clock.now_epoch_ms().saturating_add(every_ms)),
+            task,
+        });
+        self
+    }
+
+    /// Runs the periodic task when it is due; of concurrent calls, only one runs it.
+    fn run_periodic(&self) {
+        if let Some(p) = &self.periodic {
+            let now = self.clock.now_epoch_ms();
+            let due = p.next_ms.load(Ordering::SeqCst);
+            if now >= due
+                && p.next_ms
+                    .compare_exchange(
+                        due,
+                        now.saturating_add(p.every_ms),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+            {
+                (p.task)();
+            }
+        }
+    }
+
     /// Records security events (failures, and changes of protection state) in `sink`
     /// (Section 9.6). Without a sink, events are discarded.
     pub fn with_events(mut self, sink: Arc<dyn EventSink>) -> Self {
@@ -1500,6 +1544,7 @@ impl AsyncEngine {
     /// Records the outcome of a public operation: every failure (assigning the correlation
     /// identifier the caller receives) and the success of an audited operation.
     pub(crate) fn note<T>(&self, operation: &'static str, result: CoreResult<T>) -> CoreResult<T> {
+        self.run_periodic();
         let (outcome, error) = match &result {
             Ok(_) if AUDITED_OPERATIONS.contains(&operation) => (Outcome::Success, None),
             Ok(_) => return result,
@@ -3235,6 +3280,12 @@ impl Engine {
     /// See [`AsyncEngine::with_uncommitted_subject_values`].
     pub fn with_uncommitted_subject_values(mut self, accept: bool) -> Self {
         self.inner = self.inner.with_uncommitted_subject_values(accept);
+        self
+    }
+
+    /// See [`AsyncEngine::with_periodic`].
+    pub fn with_periodic(mut self, every_seconds: u64, task: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.inner = self.inner.with_periodic(every_seconds, task);
         self
     }
 
