@@ -7,6 +7,8 @@ says what to check when you update.
 
 ## [Unreleased]
 
+## [0.1.0-beta.13] - 2026-12-29
+
 What to check when updating: a `<prefix>_APP_SCHEMA` that is set but empty is now refused (see
 Changed); unset it if the part needs no application schema.
 
@@ -16,6 +18,13 @@ Changed); unset it if the part needs no application schema.
   rows out has the metadata property `pqc-agility:inventory_rows_skipped`, so the count reaches
   whoever reads the report, not only standard error. Rust: a new public field on
   `EvaluationReport` and on `CbomInput`.
+
+### Fixed
+
+- Messages within one organization: the sending part no longer loads the receiving part's
+  decapsulation key, and the receiving part no longer loads the sending part's signing key, so
+  each part's secrets-store policy can refuse it the other's private key (as for stored values in
+  0.1.0-beta.12). A MAC or symmetric key is still loaded by both sides, since both need it.
 
 ### Changed
 
@@ -231,7 +240,8 @@ listed here, with that fixed.
 
 First public beta.
 
-[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.12...HEAD
+[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.13...HEAD
+[0.1.0-beta.13]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.12...v0.1.0-beta.13
 [0.1.0-beta.12]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.11...v0.1.0-beta.12
 [0.1.0-beta.11]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.9...v0.1.0-beta.11
 [0.1.0-beta.9]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.8...v0.1.0-beta.9
