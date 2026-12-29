@@ -12,6 +12,7 @@
 )]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, FieldContext, KeyStatus, Reason};
@@ -385,4 +386,191 @@ fn rotation_batches() {
     assert_eq!(report.blind_index_mismatches, vec![pk("row-04")]);
     let (s, t) = counts();
     assert!(report.checks(s, t).iter().all(|c| !c.passed));
+}
+
+/// Key metadata that counts the key change checks (each reads the change marks once) and can
+/// revoke one key version at a given check, as another service would between two rows.
+struct Counting {
+    store: Arc<MemoryStore>,
+    checks: AtomicU64,
+    revoke_at: AtomicU64,
+    revoke: Binding,
+}
+
+impl pqc_agility_core::engine::KeyMetadataRepository for Counting {
+    fn current_version(
+        &self,
+        org_id: Option<&str>,
+        key_label: &str,
+    ) -> pqc_agility_core::engine::StoreResult<Option<u32>> {
+        self.store.current_version(org_id, key_label)
+    }
+    fn usable_versions(
+        &self,
+        org_id: Option<&str>,
+        key_label: &str,
+    ) -> pqc_agility_core::engine::StoreResult<Vec<u32>> {
+        self.store.usable_versions(org_id, key_label)
+    }
+    fn encryption_key(
+        &self,
+        b: &Binding,
+    ) -> pqc_agility_core::engine::StoreResult<Option<pqc_agility_core::engine::EncryptionKeyRecord>>
+    {
+        self.store.encryption_key(b)
+    }
+    fn signature_key(
+        &self,
+        b: &Binding,
+    ) -> pqc_agility_core::engine::StoreResult<Option<pqc_agility_core::engine::SignatureKeyRecord>>
+    {
+        self.store.signature_key(b)
+    }
+    fn blind_index_key(
+        &self,
+        b: &Binding,
+    ) -> pqc_agility_core::engine::StoreResult<Option<pqc_agility_core::engine::BlindIndexKeyRecord>>
+    {
+        self.store.blind_index_key(b)
+    }
+    fn change_marks(
+        &self,
+    ) -> pqc_agility_core::engine::StoreResult<pqc_agility_core::engine::ChangeMarks> {
+        let n = self.checks.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == self.revoke_at.load(Ordering::SeqCst) {
+            self.store
+                .set_status(&self.revoke, KeyStatus::CompromisedRevoked);
+        }
+        self.store.change_marks()
+    }
+    fn changes_after(
+        &self,
+        after_hash: &str,
+        limit: u32,
+    ) -> pqc_agility_core::engine::StoreResult<Vec<pqc_agility_core::engine::KeyChange>> {
+        self.store.changes_after(after_hash, limit)
+    }
+}
+
+#[test]
+fn rotation_and_validation_check_for_key_changes_once_per_row() {
+    let chain = Arc::new(ProviderChain::new(
+        vec![
+            Arc::new(AwsLcProvider::new().unwrap()),
+            Arc::new(RustCryptoProvider::new()),
+        ],
+        false,
+    ));
+    let store = Arc::new(MemoryStore::new());
+    let spec = |subject_kek: bool, bi: bool| KeySetSpec {
+        cipher: "AES-256-CTR".into(),
+        kem: None,
+        ds_algorithm: "HMAC-SHA512".into(),
+        blind_index: bi.then(|| "HMAC-SHA512".into()),
+        subject_kek,
+    };
+    for (label, subject_kek, bi) in [("contact-pii", false, true), ("dob-pii", true, false)] {
+        store
+            .provision(&chain, &binding(label, 1), &spec(subject_kek, bi))
+            .unwrap();
+    }
+    store.put_policy(
+        SERVICE,
+        "customers",
+        "email",
+        policy("contact-pii", false, BlindIndexMode::Standalone, &[]),
+    );
+    store.put_policy(
+        SERVICE,
+        "customers",
+        "date_of_birth",
+        policy("dob-pii", true, BlindIndexMode::None, &[]),
+    );
+    let metadata = Arc::new(Counting {
+        store: store.clone(),
+        checks: AtomicU64::new(0),
+        revoke_at: AtomicU64::new(0),
+        revoke: binding("contact-pii", 1),
+    });
+    let engine = Engine::new(
+        SERVICE,
+        chain.clone(),
+        metadata.clone(),
+        store.clone(),
+        store.clone(),
+        Arc::new(SystemClock),
+        300,
+    )
+    .with_key_change_check()
+    .with_data_subjects(SubjectPorts {
+        keys: store.clone(),
+        wrapper: Arc::new(LocalKeyWrapper::new(chain.clone(), store.clone())),
+    });
+
+    let source = Arc::new(MemoryStorageBinding::new());
+    for i in 1..=4 {
+        let c = ctx("email", &format!("row-{i:02}"));
+        let v = engine
+            .protect_field(&c, format!("user{i}@example.com").as_bytes(), Some(ORG))
+            .unwrap();
+        source
+            .write(&c, &engine.to_stored(&v).unwrap(), None)
+            .unwrap();
+    }
+    for (subject, row, dob) in [
+        (ALICE, "row-01", "1990-04-01"),
+        (BOB, "row-02", "1985-11-30"),
+        (CAROL, "row-03", "1979-01-15"),
+    ] {
+        let c = ctx("date_of_birth", row);
+        let v = engine
+            .protect_subject_field(&c, dob.as_bytes(), subject, Some(ORG))
+            .unwrap();
+        source
+            .write(&c, &engine.to_stored(&v).unwrap(), Some(subject))
+            .unwrap();
+    }
+    for (label, subject_kek, bi) in [("contact-pii", false, true), ("dob-pii", true, false)] {
+        store
+            .provision(&chain, &binding(label, 2), &spec(subject_kek, bi))
+            .unwrap();
+        store.set_status(&binding(label, 1), KeyStatus::VerifyDecryptOnly);
+    }
+    let checks = || metadata.checks.load(Ordering::SeqCst);
+
+    // One check per row (each row is one operation), not one per step of the row.
+    let target = Arc::new(MemoryStorageBinding::new());
+    for (column, rows) in [("email", 4), ("date_of_birth", 3)] {
+        let before = checks();
+        let p = engine
+            .rotate_batch(source.clone(), target.clone(), &batch(column, 2, None, 10))
+            .unwrap();
+        assert_eq!((p.rotated, p.failed.len(), p.done), (rows, 0, true));
+        assert_eq!(checks() - before, rows, "{column}: rotation");
+        let before = checks();
+        let r = engine
+            .validate_batch(source.clone(), target.clone(), &batch(column, 2, None, 10))
+            .unwrap();
+        assert_eq!((r.verified, r.plaintext_mismatches.len()), (rows, 0));
+        assert_eq!(checks() - before, rows, "{column}: validation");
+    }
+
+    // Revoked between the first and the second row of a batch: the second row already sees it.
+    metadata.revoke_at.store(checks() + 2, Ordering::SeqCst);
+    let again = Arc::new(MemoryStorageBinding::new());
+    let p = engine
+        .rotate_batch(source.clone(), again.clone(), &batch("email", 2, None, 10))
+        .unwrap();
+    assert_eq!(p.rotated, 1);
+    assert_eq!(
+        p.failed
+            .iter()
+            .map(|(pk, reason)| (pk[0].as_str(), *reason))
+            .collect::<Vec<_>>(),
+        vec![
+            ("row-02", Reason::KeyStatusNotUsable),
+            ("row-03", Reason::KeyStatusNotUsable),
+            ("row-04", Reason::KeyStatusNotUsable),
+        ]
+    );
 }

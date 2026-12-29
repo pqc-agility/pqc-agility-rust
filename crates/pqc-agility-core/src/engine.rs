@@ -2451,6 +2451,17 @@ impl AsyncEngine {
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
         self.check_key_changes().await;
+        self.unchecked_protect_field(ctx, plaintext, org_id).await
+    }
+
+    /// [`AsyncEngine::protect_field`] without the key change check, for the steps of one operation
+    /// that has run it already (a row of a rotation or validation batch).
+    async fn unchecked_protect_field(
+        &self,
+        ctx: &FieldContext,
+        plaintext: &[u8],
+        org_id: Option<&str>,
+    ) -> CoreResult<ProtectedValue> {
         let result = async {
             let policy = self.policy(&ctx.table, &ctx.column).await?;
             if policy.blind_index == BlindIndexMode::Compound || policy.data_subject_scope {
@@ -2603,6 +2614,16 @@ impl AsyncEngine {
         value: &ProtectedValue,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
         self.check_key_changes().await;
+        self.unchecked_open_field(ctx, value).await
+    }
+
+    /// [`AsyncEngine::open_field`] without the key change check, for the steps of one operation
+    /// that has run it already (a row of a rotation or validation batch).
+    async fn unchecked_open_field(
+        &self,
+        ctx: &FieldContext,
+        value: &ProtectedValue,
+    ) -> CoreResult<Zeroizing<Vec<u8>>> {
         let result = async {
             let policy = self.policy(&ctx.table, &ctx.column).await?;
             if policy.data_subject_scope {
@@ -2717,7 +2738,11 @@ impl AsyncEngine {
                 next_after: rows.last().map(|r| r.record_pk.clone()),
                 done: rows.len() < usize::try_from(batch.limit).unwrap_or(usize::MAX),
             };
-            for row in rows {
+            for (i, row) in rows.into_iter().enumerate() {
+                // One operation per row: the batch's own check covers the first.
+                if i > 0 {
+                    self.check_key_changes().await;
+                }
                 let ctx = FieldContext {
                     table: batch.table.clone(),
                     column: batch.column.clone(),
@@ -2748,24 +2773,30 @@ impl AsyncEngine {
         row: &RotationRow,
         org_id: Option<&str>,
     ) -> CoreResult<StoredValue> {
-        let old = self.from_stored(&row.value).await?;
+        let old = self.unchecked_from_stored(&row.value).await?;
         let mut new = if policy.data_subject_scope {
             let subject = row
                 .data_subject_id
                 .as_deref()
                 .ok_or(CryptoError::new(Reason::InvalidInput))?;
-            let plain = self.open_subject_field(ctx, &old, subject).await?;
-            let new = self
-                .protect_subject_field(ctx, &plain, subject, org_id)
+            let plain = self
+                .unchecked_open_subject_field(ctx, &old, subject)
                 .await?;
-            if *self.open_subject_field(ctx, &new, subject).await? != *plain {
+            let new = self
+                .unchecked_protect_subject_field(ctx, &plain, subject, org_id)
+                .await?;
+            if *self
+                .unchecked_open_subject_field(ctx, &new, subject)
+                .await?
+                != *plain
+            {
                 return fail(Reason::DecryptionFailed);
             }
             new
         } else {
-            let plain = self.open_field(ctx, &old).await?;
-            let new = self.protect_field(ctx, &plain, org_id).await?;
-            if *self.open_field(ctx, &new).await? != *plain {
+            let plain = self.unchecked_open_field(ctx, &old).await?;
+            let new = self.unchecked_protect_field(ctx, &plain, org_id).await?;
+            if *self.unchecked_open_field(ctx, &new).await? != *plain {
                 return fail(Reason::DecryptionFailed);
             }
             new
@@ -2774,7 +2805,7 @@ impl AsyncEngine {
         if old.blind_index.is_none() {
             new.blind_index = None;
         }
-        self.to_stored(&new).await
+        self.unchecked_to_stored(&new).await
     }
 
     /// Validates one batch of a rotated field before cutover (Section 11 step 4). For each source
@@ -2813,7 +2844,11 @@ impl AsyncEngine {
                 done: rows.len() < usize::try_from(batch.limit).unwrap_or(usize::MAX),
                 ..ValidationReport::default()
             };
-            for row in rows {
+            for (i, row) in rows.into_iter().enumerate() {
+                // One operation per row: the batch's own check covers the first.
+                if i > 0 {
+                    self.check_key_changes().await;
+                }
                 report.source_values = report.source_values.saturating_add(1);
                 let pk = row.record_pk.clone();
                 let source_ctx = FieldContext {
@@ -3013,18 +3048,25 @@ impl AsyncEngine {
         stored: &StoredValue,
         data_subject_id: Option<&str>,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
-        let value = self.from_stored(stored).await?;
+        let value = self.unchecked_from_stored(stored).await?;
         if policy.data_subject_scope {
             let subject = data_subject_id.ok_or(CryptoError::new(Reason::InvalidInput))?;
-            self.open_subject_field(ctx, &value, subject).await
+            self.unchecked_open_subject_field(ctx, &value, subject)
+                .await
         } else {
-            self.open_field(ctx, &value).await
+            self.unchecked_open_field(ctx, &value).await
         }
     }
 
     /// The stored text form of a protected value, in its key version's encodings (Section 10).
     pub async fn to_stored(&self, value: &ProtectedValue) -> CoreResult<StoredValue> {
         self.check_key_changes().await;
+        self.unchecked_to_stored(value).await
+    }
+
+    /// [`AsyncEngine::to_stored`] without the key change check, for the steps of one operation
+    /// that has run it already (a row of a rotation or validation batch).
+    async fn unchecked_to_stored(&self, value: &ProtectedValue) -> CoreResult<StoredValue> {
         let result = async {
             let e = self.resolver.encodings(&value.binding).await?;
             Ok(StoredValue {
@@ -3046,6 +3088,12 @@ impl AsyncEngine {
     /// closed.
     pub async fn from_stored(&self, value: &StoredValue) -> CoreResult<ProtectedValue> {
         self.check_key_changes().await;
+        self.unchecked_from_stored(value).await
+    }
+
+    /// [`AsyncEngine::from_stored`] without the key change check, for the steps of one operation
+    /// that has run it already (a row of a rotation or validation batch).
+    async fn unchecked_from_stored(&self, value: &StoredValue) -> CoreResult<ProtectedValue> {
         let result = async {
             use crate::limits::{MAX_BLIND_INDEX, MAX_SIGNATURE, MAX_STORED_VALUE, check_encoded};
             check_encoded(&value.ciphertext, MAX_STORED_VALUE)?;
@@ -3418,6 +3466,19 @@ impl AsyncEngine {
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
         self.check_key_changes().await;
+        self.unchecked_protect_subject_field(ctx, plaintext, data_subject_id, org_id)
+            .await
+    }
+
+    /// [`AsyncEngine::protect_subject_field`] without the key change check, for the steps of one operation
+    /// that has run it already (a row of a rotation or validation batch).
+    async fn unchecked_protect_subject_field(
+        &self,
+        ctx: &FieldContext,
+        plaintext: &[u8],
+        data_subject_id: &str,
+        org_id: Option<&str>,
+    ) -> CoreResult<ProtectedValue> {
         let result = async {
             let policy = self.subject_policy(ctx, data_subject_id).await?;
             let binding = self.current(org_id, &policy.key_label).await?;
@@ -3452,6 +3513,18 @@ impl AsyncEngine {
         data_subject_id: &str,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
         self.check_key_changes().await;
+        self.unchecked_open_subject_field(ctx, value, data_subject_id)
+            .await
+    }
+
+    /// [`AsyncEngine::open_subject_field`] without the key change check, for the steps of one operation
+    /// that has run it already (a row of a rotation or validation batch).
+    async fn unchecked_open_subject_field(
+        &self,
+        ctx: &FieldContext,
+        value: &ProtectedValue,
+        data_subject_id: &str,
+    ) -> CoreResult<Zeroizing<Vec<u8>>> {
         let result = async {
             let policy = self.subject_policy(ctx, data_subject_id).await?;
             let generation = self.resolver.generation();

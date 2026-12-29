@@ -50,7 +50,9 @@ What to check when updating:
   counted (operation `key_change_check`). A key loaded while keys are being dropped is used for
   that call but not cached. Rows changed by hand in SQL bypass the audit chain and are not seen:
   make every change, emergency revocations included, through the provisioning service. Measured
-  locally: about 1 to 1.5 ms per operation over container networking.
+  locally: about 1 to 1.5 ms per operation over container networking. Rotation and validation
+  batches count each row as one operation: one check per row, not one per step of the row
+  (measured locally on PostgreSQL, 10,000 rows: rotation 10% and validation 8% faster).
 - Key time limits per label: `cache.key_ttl_seconds_by_label` (key label to 0–86400 seconds)
   overrides `cache.key_ttl_seconds` for that label, so the most sensitive keys stay in memory for
   seconds and others for minutes. With the check on, the time limit only bounds how long unwrapped
