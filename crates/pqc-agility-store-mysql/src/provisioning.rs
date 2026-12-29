@@ -1594,6 +1594,7 @@ impl MySqlProvisioning {
         &self,
         conn: &mut crate::PooledConn,
         as_of: &str,
+        part: &str,
     ) -> ProvisioningResult<Vec<ProviderUse>> {
         let k = &self.k;
         type Row = (
@@ -1627,8 +1628,10 @@ impl MySqlProvisioning {
             .map_err(dbe)?;
         // The runtime roles can insert rows: one the library did not write (algorithms or
         // connections that do not parse) is left out, so it cannot stop the export or the
-        // evaluation for every service.
-        rows.into_iter()
+        // evaluation for every service; one warning line counts them.
+        let total = rows.len();
+        let uses = rows
+            .into_iter()
             .filter_map(
                 |(
                     service_name,
@@ -1665,7 +1668,9 @@ impl MySqlProvisioning {
                     }))
                 },
             )
-            .collect()
+            .collect::<ProvisioningResult<Vec<_>>>()?;
+        warn_skipped(part, total.saturating_sub(uses.len()));
+        Ok(uses)
     }
 
     /// Evaluates every active key version against its tenant's assigned profiles on `as_of`
@@ -1744,7 +1749,7 @@ impl MySqlProvisioning {
         }
 
         let mut report = EvaluationReport::default();
-        let uses = self.provider_uses(&mut conn, as_of)?;
+        let uses = self.provider_uses(&mut conn, as_of, "evaluation")?;
         report.inventory_observations = u64::try_from(uses.len()).unwrap_or(u64::MAX);
         let mut findings: Vec<Finding> = Vec::new();
         for (org, keys) in &by_org {
@@ -2096,7 +2101,7 @@ impl MySqlProvisioning {
             )
             .collect::<ProvisioningResult<Vec<_>>>()?;
         let today = timestamp.get(..10).unwrap_or_default();
-        let providers = self.provider_uses(&mut conn, today)?;
+        let providers = self.provider_uses(&mut conn, today, "cbom")?;
         Ok(to_cyclonedx(
             &CbomInput {
                 serial_uuid: self.uuid()?,
@@ -2330,5 +2335,46 @@ impl MySqlProvisioning {
             )));
         }
         Ok(count)
+    }
+}
+
+/// The `inventory_row_skipped` line: inventory rows left out of a CBOM export or an evaluation
+/// because their algorithms or connections do not parse (rows the library did not write).
+fn skipped_line(part: &str, skipped: usize) -> Option<String> {
+    (skipped > 0).then(|| {
+        serde_json::json!({
+            "pqca_warning": "inventory_row_skipped",
+            "part": part,
+            "count": skipped,
+            "message": format!(
+                "{skipped} provider inventory row(s) left out: their algorithms_json or connections_json does not parse"
+            ),
+        })
+        .to_string()
+    })
+}
+
+/// Writes [`skipped_line`] to standard error; a standard error that cannot be written is ignored.
+fn warn_skipped(part: &str, skipped: usize) {
+    if let Some(line) = skipped_line(part, skipped) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod skipped_tests {
+    #![allow(clippy::unwrap_used)]
+
+    #[test]
+    fn skipped_rows_are_counted_in_one_warning_line() {
+        assert!(super::skipped_line("cbom", 0).is_none());
+        let v: serde_json::Value =
+            serde_json::from_str(&super::skipped_line("cbom", 2).unwrap()).unwrap();
+        assert_eq!(v["pqca_warning"], "inventory_row_skipped");
+        assert_eq!(
+            (v["part"].as_str(), v["count"].as_u64()),
+            (Some("cbom"), Some(2))
+        );
     }
 }

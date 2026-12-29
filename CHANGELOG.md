@@ -7,6 +7,9 @@ says what to check when you update.
 
 ## [Unreleased]
 
+What to check when updating: a `<prefix>_KEYS_SCHEMA` or `<prefix>_SUBJECT_SCHEMA` that is set but
+empty is now refused (see Changed); unset it to use the default schema.
+
 ### Added
 
 - Open a file only if it is the one you expect: `Engine::open_file_expecting` and
@@ -22,11 +25,18 @@ says what to check when you update.
     `store_unavailable` message (it said only "postgres unavailable").
   - A stored value with a property the library does not write (such as a whole database row)
     names the property, when it is a plain name, and lists the accepted ones (`value_malformed`).
+  - A schema, table or column name the library refuses says "invalid identifier" and which
+    characters are accepted (it said "invalid schema name" for all three).
+- `<prefix>_KEYS_SCHEMA` or `<prefix>_SUBJECT_SCHEMA` set but empty fails with `invalid_input`
+  (it used the default schema without a word). Unset, they keep their defaults.
 - The checkpoint signer's connection (AWS KMS or Vault Transit) set to accept TLS 1.2 writes the
   `tls12_allowed` line in the production profile, like the other parts' connections.
 - An engine that runs for days records its provider inventory again once a day, on its next call,
   so the policy evaluator's 7-day window keeps seeing it. A failed write only writes
   `inventory_not_recorded`.
+- An inventory row whose algorithms or connections do not parse (one the library did not write) is
+  left out of the CBOM export and the policy evaluation, which go on; one JSON line on standard
+  error counts them: `{"pqca_warning": "inventory_row_skipped", "part", "count", "message"}`.
 
 ## [0.1.0-beta.11] - 2026-12-28
 

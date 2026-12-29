@@ -1897,6 +1897,45 @@ mod inventory_tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
 
+    /// The MySQL driver builds its TLS configuration from rustls's process-wide default provider;
+    /// with every dependency of the library linked, that must be the provider the inventory
+    /// records (same key exchange groups in the same order, same cipher suites). A second
+    /// provider enabled by another dependency would also make the driver fail to connect.
+    #[test]
+    // The driver calls this (deprecated) constructor, so the test checks the same call.
+    #[allow(deprecated)]
+    fn the_recorded_offer_is_what_the_mysql_driver_offers() {
+        let driver = rustls::ClientConfig::builder();
+        let provider = driver.crypto_provider();
+        let groups: Vec<String> = provider
+            .kx_groups
+            .iter()
+            .filter_map(|g| g.name().as_str().map(str::to_owned))
+            .collect();
+        let suites: Vec<String> = provider
+            .cipher_suites
+            .iter()
+            .filter_map(|cs| cs.suite().as_str())
+            .map(|n| n.replacen("TLS13_", "TLS_", 1))
+            .collect();
+        let recorded = tls_offers(false);
+        let mut recorded_suites: Vec<String> = Vec::new();
+        for offer in &recorded {
+            assert!(
+                offer.key_exchange_groups.iter().all(|g| groups.contains(g)),
+                "{} offers {:?}; the driver {groups:?}",
+                offer.version,
+                offer.key_exchange_groups
+            );
+            recorded_suites.extend(offer.cipher_suites.iter().cloned());
+        }
+        assert_eq!(recorded[0].key_exchange_groups, groups, "TLS 1.3 groups");
+        recorded_suites.sort();
+        let mut driver_suites = suites;
+        driver_suites.sort();
+        assert_eq!(recorded_suites, driver_suites);
+    }
+
     #[test]
     fn tls13_only_offers_the_post_quantum_group_first() {
         let only = tls_offers(true);

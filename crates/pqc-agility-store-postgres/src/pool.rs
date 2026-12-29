@@ -138,10 +138,11 @@ impl PgConfig {
             c.database = d;
         }
         c.app_schema = var("APP_SCHEMA");
-        if let Some(s) = var("KEYS_SCHEMA") {
+        let raw = |name: &str| std::env::var(format!("{prefix}_{name}")).ok();
+        if let Some(s) = schema_setting(prefix, "KEYS_SCHEMA", raw("KEYS_SCHEMA"))? {
             c.keys_schema = s;
         }
-        if let Some(s) = var("SUBJECT_SCHEMA") {
+        if let Some(s) = schema_setting(prefix, "SUBJECT_SCHEMA", raw("SUBJECT_SCHEMA"))? {
             c.subject_schema = s;
         }
         c.require_tls = var("REQUIRE_TLS").is_none_or(|v| v != "false");
@@ -609,5 +610,38 @@ fn connect_error(e: postgres::Error) -> StoreError {
         )
     } else {
         db(e)
+    }
+}
+
+/// A schema setting (`KEYS_SCHEMA`, `SUBJECT_SCHEMA`): unset keeps the default; set but empty is
+/// refused, as it would otherwise fall back to the default schema unnoticed.
+fn schema_setting(prefix: &str, name: &str, raw: Option<String>) -> StoreResult<Option<String>> {
+    match raw {
+        Some(v) if v.is_empty() => Err(StoreError::invalid_input(format!(
+            "{prefix}_{name} is set but empty: name the schema, or unset it to use the default"
+        ))),
+        other => Ok(other),
+    }
+}
+
+#[cfg(test)]
+mod schema_setting_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::schema_setting;
+
+    #[test]
+    fn an_empty_schema_setting_is_refused_and_an_unset_one_keeps_the_default() {
+        assert_eq!(schema_setting("P", "KEYS_SCHEMA", None).unwrap(), None);
+        assert_eq!(
+            schema_setting("P", "KEYS_SCHEMA", Some("keys_b".into())).unwrap(),
+            Some("keys_b".into())
+        );
+        let e = schema_setting("P", "SUBJECT_SCHEMA", Some(String::new())).unwrap_err();
+        assert_eq!(e.kind().reason().as_str(), "invalid_input");
+        assert!(
+            e.message().contains("P_SUBJECT_SCHEMA is set but empty"),
+            "{}",
+            e.message()
+        );
     }
 }

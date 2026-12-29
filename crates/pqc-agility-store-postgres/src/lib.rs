@@ -54,7 +54,9 @@ fn ident(name: &str) -> StoreResult<&str> {
     {
         Ok(name)
     } else {
-        Err(StoreError::invalid_input("invalid schema name"))
+        Err(StoreError::invalid_input(
+            "invalid identifier: schema, table and column names take only a-z, 0-9 and _ (at most 63)",
+        ))
     }
 }
 
