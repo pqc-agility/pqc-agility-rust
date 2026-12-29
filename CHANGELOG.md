@@ -7,8 +7,14 @@ says what to check when you update.
 
 ## [Unreleased]
 
-What to check when updating: a `<prefix>_KEYS_SCHEMA` or `<prefix>_SUBJECT_SCHEMA` that is set but
-empty is now refused (see Changed); unset it to use the default schema.
+## [0.1.0-beta.12] - 2026-12-29
+
+What to check when updating:
+
+- A `<prefix>_KEYS_SCHEMA` or `<prefix>_SUBJECT_SCHEMA` that is set but empty is now refused
+  (see Changed); unset it to use the default schema.
+- A reader whose secrets-store policy allowed the signing key only so that reads worked can now
+  be refused it (see Fixed).
 
 ### Added
 
@@ -17,6 +23,19 @@ empty is now refused (see Changed); unset it to use the default schema.
   library's `open_file_start` takes an optional `file_id`. Another file, even a valid one under the
   same key, fails with `context_mismatch` before any plaintext is written. The existing functions
   are unchanged. `verify_file_start` takes the same optional `file_id`.
+
+### Fixed
+
+- Messages: a receiver keeps each message ID until the message is no longer fresh, counted from
+  the later of its arrival and its own timestamp, plus 60 seconds for the clock of the host that
+  purges expired IDs. Before, a message whose sender's clock ran ahead could be accepted a second
+  time after the purge.
+- Reading a protected value no longer loads the writer's signing key: a signature is checked with
+  the public key, so the secrets store can refuse readers the signing key. A MAC still needs its
+  secret to be checked. Protecting never loads the decapsulation key.
+- Data subjects' keys (Mode C): at most 10,000 are kept per engine, and expired keys are removed
+  rather than kept until the process ends. An erasure run by another process reaches a running
+  engine when its cached key expires (`cache.key_ttl_seconds`).
 
 ### Changed
 
@@ -197,7 +216,8 @@ listed here, with that fixed.
 
 First public beta.
 
-[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.11...HEAD
+[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.12...HEAD
+[0.1.0-beta.12]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.11...v0.1.0-beta.12
 [0.1.0-beta.11]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.9...v0.1.0-beta.11
 [0.1.0-beta.9]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.8...v0.1.0-beta.9
 [0.1.0-beta.8]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.7...v0.1.0-beta.8
