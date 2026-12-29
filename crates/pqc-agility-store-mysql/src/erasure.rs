@@ -583,6 +583,8 @@ impl MySqlErasureService {
                         (org_id, data_subject_id, &label),
                     )
                     .map_err(dbe)?;
+                    // Engines drop their cached subject keys at their next operation.
+                    tx.exec_drop(erasure_head_update(k), ()).map_err(dbe)?;
                     let tombstoned: Option<u8> = tx
                         .exec_first(
                             format!(
@@ -785,7 +787,8 @@ impl MySqlErasureService {
             .map_err(dbe)?;
         let mut deleted: u64 = 0;
         for (org, subject, label) in events {
-            conn.exec_drop(
+            let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
+            tx.exec_drop(
                 format!(
                     "DELETE FROM {}.data_subject_keys WHERE org_id <=> ? AND data_subject_id = ? AND (? IS NULL OR key_label = ?)",
                     self.s
@@ -793,8 +796,23 @@ impl MySqlErasureService {
                 (org.as_deref(), &subject, label.as_deref(), label.as_deref()),
             )
             .map_err(dbe)?;
-            deleted = deleted.saturating_add(conn.affected_rows());
+            let n = tx.affected_rows();
+            if n > 0 {
+                tx.exec_drop(erasure_head_update(&self.k), ())
+                    .map_err(dbe)?;
+            }
+            tx.commit().map_err(dbe)?;
+            deleted = deleted.saturating_add(n);
         }
         Ok(deleted)
     }
+}
+
+/// Moves the erasure counter read by the engines' key change check (one statement of the
+/// transaction that deletes subject keys).
+fn erasure_head_update(k: &str) -> String {
+    format!(
+        "UPDATE {k}.data_subject_erasure_head SET erasure_count = erasure_count + 1, \
+         updated_datetime = UTC_TIMESTAMP(6) WHERE head_name = 'data_subject_keys'"
+    )
 }

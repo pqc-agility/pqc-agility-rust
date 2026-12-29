@@ -31,10 +31,10 @@ use pqc_agility_core::chain::{CapabilityReport, ConnectionTls, ProviderChain};
 use pqc_agility_core::credentials::DatabaseCredentials;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
-    BlindIndexKeyRecord, BlindIndexMode, Counterparty, CounterpartyRepository, EncryptionKeyRecord,
-    FieldPolicy, FieldPolicyRepository, KeyChanges, KeyMetadataRepository, ReplayGuardStore,
-    SecretKeyStore, SignatureKeyRecord, SqlState, StoreDetail, StoreError, StoreErrorKind,
-    StoreResult, WireChannelPolicy, WireChannelPolicyRepository, WireDirection,
+    BlindIndexKeyRecord, BlindIndexMode, ChangeMarks, Counterparty, CounterpartyRepository,
+    EncryptionKeyRecord, FieldPolicy, FieldPolicyRepository, KeyChange, KeyMetadataRepository,
+    ReplayGuardStore, SecretKeyStore, SignatureKeyRecord, SqlState, StoreDetail, StoreError,
+    StoreErrorKind, StoreResult, WireChannelPolicy, WireChannelPolicyRepository, WireDirection,
 };
 use pqc_agility_core::provider::Backend;
 use pqc_agility_core::subject::{DataSubjectKeyRepository, WrappedSubjectKey};
@@ -393,8 +393,9 @@ struct Sql {
     bi_self: String,
     current_version: String,
     usable_versions: String,
-    key_changes: String,
-    cp_changes: String,
+    change_marks: String,
+    changes_after: String,
+    erasure_head_update: String,
     field_policy: String,
     cp_by_partner: String,
     cp_by_id: String,
@@ -471,16 +472,24 @@ impl Sql {
                  JOIN {k}.crypto_algorithm_registry ba ON ba.algorithm_id = b.blind_index_algorithm_id \
                  WHERE b.org_id <=> ? AND b.key_label = ? AND b.key_version = ?"
             ),
-            // Rows added, or whose status or other metadata changed (the key change check); a row
-            // changed by hand without setting last_updated_datetime_epoch is not seen. Key tables
-            // are small, so no index on the update time is needed.
-            key_changes: format!(
-                "SELECT DISTINCT org_id, key_label FROM (SELECT org_id, key_label FROM {k}.message_encryption_keys WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= ? UNION SELECT org_id, key_label FROM {k}.message_digital_signature_keys WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= ? UNION SELECT org_id, key_label FROM {k}.message_blind_index_keys WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= ?) c"
+            // The key change check: the audit chain's head (moved by every change the library
+            // makes, in commit order) and the erasure counter, in one query.
+            change_marks: format!(
+                "SELECT (SELECT last_row_hash FROM {k}.audit_chain_head WHERE chain_name = 'key_lifecycle_audit_log'), \
+                 (SELECT erasure_count FROM {k}.data_subject_erasure_head WHERE head_name = 'data_subject_keys')"
             ),
-            cp_changes: format!(
-                "SELECT DISTINCT counterparty_id FROM (SELECT counterparty_id FROM {k}.counterparties WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= ? \
-                 UNION SELECT counterparty_id FROM {k}.message_encryption_keys WHERE counterparty_id IS NOT NULL AND COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= ? \
-                 UNION SELECT counterparty_id FROM {k}.message_digital_signature_keys WHERE counterparty_id IS NOT NULL AND COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= ?) c"
+            // The chain after a row, followed through prev_row_hash (unique), oldest first.
+            changes_after: format!(
+                "WITH RECURSIVE c (n, row_hash, org_id, key_label, target_table, target_id) AS ( \
+                 SELECT 1, row_hash, org_id, key_label, target_table, target_id \
+                 FROM {k}.key_lifecycle_audit_log WHERE prev_row_hash = ? \
+                 UNION ALL SELECT c.n + 1, l.row_hash, l.org_id, l.key_label, l.target_table, l.target_id \
+                 FROM {k}.key_lifecycle_audit_log l JOIN c ON l.prev_row_hash = c.row_hash WHERE c.n < ?) \
+                 SELECT row_hash, org_id, key_label, target_table, target_id FROM c ORDER BY n"
+            ),
+            erasure_head_update: format!(
+                "UPDATE {k}.data_subject_erasure_head SET erasure_count = erasure_count + 1, \
+                 updated_datetime = UTC_TIMESTAMP(6) WHERE head_name = 'data_subject_keys'"
             ),
             current_version: format!(
                 "SELECT MAX(key_version) FROM {k}.message_encryption_keys \
@@ -962,24 +971,48 @@ impl KeyMetadataRepository for MySqlStore {
         .transpose()
     }
 
-    fn key_changes_since(&self, since_epoch_ms: u64) -> StoreResult<KeyChanges> {
-        let mut c = self.conn()?;
-        let labels: Vec<(Option<String>, String)> = c
-            .exec(
-                &self.sql.key_changes,
-                (since_epoch_ms, since_epoch_ms, since_epoch_ms),
-            )
+    fn change_marks(&self) -> StoreResult<ChangeMarks> {
+        let row: Option<(Option<String>, Option<i64>)> = self
+            .conn()?
+            .exec_first(&self.sql.change_marks, ())
             .map_err(db)?;
-        let counterparties: Vec<String> = c
-            .exec(
-                &self.sql.cp_changes,
-                (since_epoch_ms, since_epoch_ms, since_epoch_ms),
-            )
-            .map_err(db)?;
-        Ok(KeyChanges {
-            labels,
-            counterparties,
+        let (head, erasures) = row.ok_or_else(|| StoreError::data("no change marks"))?;
+        let chain_head = head.ok_or_else(|| {
+            StoreError::data("audit_chain_head has no key_lifecycle_audit_log row")
+        })?;
+        let erasures = erasures.ok_or_else(|| {
+            StoreError::data("data_subject_erasure_head has no data_subject_keys row")
+        })?;
+        Ok(ChangeMarks {
+            chain_head,
+            erasures: u64::try_from(erasures).unwrap_or(0),
         })
+    }
+
+    fn changes_after(&self, after_hash: &str, limit: u32) -> StoreResult<Vec<KeyChange>> {
+        type Row = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let rows: Vec<Row> = self
+            .conn()?
+            .exec(&self.sql.changes_after, (after_hash, limit))
+            .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(row_hash, org_id, key_label, target_table, target_id)| KeyChange {
+                    row_hash,
+                    org_id,
+                    key_label,
+                    target_table,
+                    target_id,
+                },
+            )
+            .collect())
     }
 }
 
@@ -1342,13 +1375,21 @@ impl DataSubjectKeyRepository for MySqlStore {
         data_subject_id: &str,
         key_label: Option<&str>,
     ) -> StoreResult<u64> {
+        // The erasure counter moves in the same transaction as the deletion.
         let mut c = self.conn()?;
-        c.exec_drop(
+        let mut tx = c.start_transaction(mysql::TxOpts::default()).map_err(db)?;
+        tx.exec_drop(
             &self.sql.dsk_delete,
             (org_id, data_subject_id, key_label, key_label),
         )
         .map_err(db)?;
-        Ok(c.affected_rows())
+        let deleted = tx.affected_rows();
+        if deleted > 0 {
+            tx.exec_drop(&self.sql.erasure_head_update, ())
+                .map_err(db)?;
+        }
+        tx.commit().map_err(db)?;
+        Ok(deleted)
     }
     fn is_tombstoned(
         &self,

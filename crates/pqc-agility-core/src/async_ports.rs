@@ -21,9 +21,9 @@ use crate::crypto_core::FieldContext;
 use crate::crypto_core::{Binding, CoreResult};
 use crate::engine::BlindIndexKeyRecord;
 use crate::engine::{
-    Counterparty, CounterpartyRepository, EncryptionKeyRecord, FieldPolicy, FieldPolicyRepository,
-    KeyChanges, KeyMetadataRepository, ReplayGuardStore, SecretKeyStore, SignatureKeyRecord,
-    StoreError, StoreResult, WireChannelPolicy, WireChannelPolicyRepository,
+    ChangeMarks, Counterparty, CounterpartyRepository, EncryptionKeyRecord, FieldPolicy,
+    FieldPolicyRepository, KeyChange, KeyMetadataRepository, ReplayGuardStore, SecretKeyStore,
+    SignatureKeyRecord, StoreError, StoreResult, WireChannelPolicy, WireChannelPolicyRepository,
 };
 use crate::provider::KeyHandle;
 use crate::storage::{RecordPk, RotationRow, RotationSource, StorageBinding, StoredValue};
@@ -64,12 +64,18 @@ pub trait AsyncKeyMetadataRepository: Send + Sync {
         &'a self,
         binding: &'a Binding,
     ) -> PortFuture<'a, Option<BlindIndexKeyRecord>>;
-    /// See [`KeyMetadataRepository::key_changes_since`].
-    fn key_changes_since<'a>(&'a self, since_epoch_ms: u64) -> PortFuture<'a, KeyChanges> {
-        let _ = since_epoch_ms;
-        Box::pin(std::future::ready(Err(StoreError::invalid_input(
-            "this metadata store does not report key changes: leave cache.revocation_check_seconds unset",
-        ))))
+    /// See [`KeyMetadataRepository::change_marks`].
+    fn change_marks(&self) -> PortFuture<'_, ChangeMarks> {
+        Box::pin(std::future::ready(Err(crate::engine::no_change_marks())))
+    }
+    /// See [`KeyMetadataRepository::changes_after`].
+    fn changes_after<'a>(
+        &'a self,
+        after_hash: &'a str,
+        limit: u32,
+    ) -> PortFuture<'a, Vec<KeyChange>> {
+        let _ = (after_hash, limit);
+        Box::pin(std::future::ready(Err(crate::engine::no_change_marks())))
     }
 }
 
@@ -312,8 +318,15 @@ impl<T: KeyMetadataRepository + ?Sized> AsyncKeyMetadataRepository for Inline<T>
     ) -> PortFuture<'a, Option<BlindIndexKeyRecord>> {
         ready(self.0.blind_index_key(binding))
     }
-    fn key_changes_since<'a>(&'a self, since_epoch_ms: u64) -> PortFuture<'a, KeyChanges> {
-        ready(self.0.key_changes_since(since_epoch_ms))
+    fn change_marks(&self) -> PortFuture<'_, ChangeMarks> {
+        ready(self.0.change_marks())
+    }
+    fn changes_after<'a>(
+        &'a self,
+        after_hash: &'a str,
+        limit: u32,
+    ) -> PortFuture<'a, Vec<KeyChange>> {
+        ready(self.0.changes_after(after_hash, limit))
     }
 }
 
@@ -660,8 +673,16 @@ impl<T: KeyMetadataRepository + ?Sized + 'static> AsyncKeyMetadataRepository for
         let b = binding.clone();
         self.run(move |s| s.blind_index_key(&b))
     }
-    fn key_changes_since<'a>(&'a self, since_epoch_ms: u64) -> PortFuture<'a, KeyChanges> {
-        self.run(move |s| s.key_changes_since(since_epoch_ms))
+    fn change_marks(&self) -> PortFuture<'_, ChangeMarks> {
+        self.run(|s| s.change_marks())
+    }
+    fn changes_after<'a>(
+        &'a self,
+        after_hash: &'a str,
+        limit: u32,
+    ) -> PortFuture<'a, Vec<KeyChange>> {
+        let after = after_hash.to_owned();
+        self.run(move |s| s.changes_after(&after, limit))
     }
 }
 

@@ -22,10 +22,10 @@ use postgres::types::{FromSql, ToSql, Type};
 use pqc_agility_core::chain::{CapabilityReport, ConnectionTls, ProviderChain};
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
-    BlindIndexKeyRecord, BlindIndexMode, Counterparty, CounterpartyRepository, EncryptionKeyRecord,
-    FieldPolicy, FieldPolicyRepository, KeyChanges, KeyMetadataRepository, ReplayGuardStore,
-    SecretKeyStore, SignatureKeyRecord, SqlState, StoreDetail, StoreError, StoreErrorKind,
-    StoreResult, WireChannelPolicy, WireChannelPolicyRepository, WireDirection,
+    BlindIndexKeyRecord, BlindIndexMode, ChangeMarks, Counterparty, CounterpartyRepository,
+    EncryptionKeyRecord, FieldPolicy, FieldPolicyRepository, KeyChange, KeyMetadataRepository,
+    ReplayGuardStore, SecretKeyStore, SignatureKeyRecord, SqlState, StoreDetail, StoreError,
+    StoreErrorKind, StoreResult, WireChannelPolicy, WireChannelPolicyRepository, WireDirection,
 };
 use pqc_agility_core::provider::Backend;
 use pqc_agility_core::storage::TextEncoding;
@@ -177,8 +177,8 @@ struct Sql {
     bi_self: String,
     current_version: String,
     usable_versions: String,
-    key_changes: String,
-    cp_changes: String,
+    change_marks: String,
+    changes_after: String,
     field_policy: String,
     cp_by_partner: String,
     cp_by_id: String,
@@ -253,16 +253,20 @@ impl Sql {
                  JOIN {k}.crypto_algorithm_registry ba ON ba.algorithm_id = b.blind_index_algorithm_id \
                  WHERE b.org_id IS NOT DISTINCT FROM $1 AND b.key_label = $2 AND b.key_version = $3"
             ),
-            // Rows added, or whose status or other metadata changed (the key change check); a row
-            // changed by hand without setting last_updated_datetime_epoch is not seen. Key tables
-            // are small, so no index on the update time is needed.
-            key_changes: format!(
-                "SELECT DISTINCT org_id::text, key_label FROM (SELECT org_id, key_label FROM {k}.message_encryption_keys WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= $1 UNION SELECT org_id, key_label FROM {k}.message_digital_signature_keys WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= $1 UNION SELECT org_id, key_label FROM {k}.message_blind_index_keys WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= $1) c"
+            // The key change check: the audit chain's head (moved by every change the library
+            // makes, in commit order) and the erasure counter, in one query.
+            change_marks: format!(
+                "SELECT (SELECT last_row_hash::text FROM {k}.audit_chain_head WHERE chain_name = 'key_lifecycle_audit_log'), \
+                 (SELECT erasure_count FROM {k}.data_subject_erasure_head WHERE head_name = 'data_subject_keys')"
             ),
-            cp_changes: format!(
-                "SELECT DISTINCT counterparty_id::text FROM (SELECT counterparty_id FROM {k}.counterparties WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= $1 \
-                 UNION SELECT counterparty_id FROM {k}.message_encryption_keys WHERE counterparty_id IS NOT NULL AND COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= $1 \
-                 UNION SELECT counterparty_id FROM {k}.message_digital_signature_keys WHERE counterparty_id IS NOT NULL AND COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= $1) c"
+            // The chain after a row, followed through prev_row_hash (unique), oldest first.
+            changes_after: format!(
+                "WITH RECURSIVE c (n, row_hash, org_id, key_label, target_table, target_id) AS ( \
+                 SELECT 1, row_hash::text, org_id::text, key_label::text, target_table::text, target_id::text \
+                 FROM {k}.key_lifecycle_audit_log WHERE prev_row_hash = $1::text \
+                 UNION ALL SELECT c.n + 1, l.row_hash::text, l.org_id::text, l.key_label::text, l.target_table::text, l.target_id::text \
+                 FROM {k}.key_lifecycle_audit_log l JOIN c ON l.prev_row_hash = c.row_hash WHERE c.n < $2::bigint) \
+                 SELECT row_hash, org_id, key_label, target_table, target_id FROM c ORDER BY n"
             ),
             current_version: format!(
                 "SELECT MAX(key_version) FROM {k}.message_encryption_keys \
@@ -344,8 +348,11 @@ impl Sql {
                  WHERE org_id IS NOT DISTINCT FROM $4 AND data_subject_id = $5"
             ),
             dsk_delete: format!(
-                "DELETE FROM {s}.data_subject_keys WHERE org_id IS NOT DISTINCT FROM $1 AND data_subject_id = $2 \
-                 AND ($3::varchar IS NULL OR key_label = $3)"
+                "WITH d AS (DELETE FROM {s}.data_subject_keys WHERE org_id IS NOT DISTINCT FROM $1 AND data_subject_id = $2 \
+                 AND ($3::varchar IS NULL OR key_label = $3) RETURNING 1), \
+                 u AS (UPDATE {k}.data_subject_erasure_head SET erasure_count = erasure_count + 1, \
+                 updated_datetime = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') WHERE head_name = 'data_subject_keys' \
+                 AND EXISTS (SELECT 1 FROM d)) SELECT COUNT(*) FROM d"
             ),
             tomb_check: format!(
                 "SELECT 1 FROM {k}.data_subject_tombstones WHERE org_id IS NOT DISTINCT FROM $1 AND data_subject_id = $2 \
@@ -618,22 +625,35 @@ impl KeyMetadataRepository for PgStore {
             .transpose()
     }
 
-    fn key_changes_since(&self, since_epoch_ms: u64) -> StoreResult<KeyChanges> {
-        let since = i64::try_from(since_epoch_ms).unwrap_or(i64::MAX);
-        let labels = self
-            .query(&self.sql.key_changes, &[&since])?
-            .iter()
-            .map(|r| Ok((col::<Option<String>>(r, 0)?, col::<String>(r, 1)?)))
-            .collect::<StoreResult<Vec<_>>>()?;
-        let counterparties = self
-            .query(&self.sql.cp_changes, &[&since])?
-            .iter()
-            .map(|r| col::<String>(r, 0))
-            .collect::<StoreResult<Vec<_>>>()?;
-        Ok(KeyChanges {
-            labels,
-            counterparties,
+    fn change_marks(&self) -> StoreResult<ChangeMarks> {
+        let row = self
+            .query_opt(&self.sql.change_marks, &[])?
+            .ok_or_else(|| StoreError::data("no change marks"))?;
+        let chain_head = col::<Option<String>>(&row, 0)?.ok_or_else(|| {
+            StoreError::data("audit_chain_head has no key_lifecycle_audit_log row")
+        })?;
+        let erasures = col::<Option<i64>>(&row, 1)?.ok_or_else(|| {
+            StoreError::data("data_subject_erasure_head has no data_subject_keys row")
+        })?;
+        Ok(ChangeMarks {
+            chain_head,
+            erasures: u64::try_from(erasures).unwrap_or(0),
         })
+    }
+
+    fn changes_after(&self, after_hash: &str, limit: u32) -> StoreResult<Vec<KeyChange>> {
+        self.query(&self.sql.changes_after, &[&after_hash, &i64::from(limit)])?
+            .iter()
+            .map(|r| {
+                Ok(KeyChange {
+                    row_hash: col(r, 0)?,
+                    org_id: col(r, 1)?,
+                    key_label: col(r, 2)?,
+                    target_table: col(r, 3)?,
+                    target_id: col(r, 4)?,
+                })
+            })
+            .collect()
     }
 }
 
@@ -1025,10 +1045,14 @@ impl DataSubjectKeyRepository for PgStore {
         data_subject_id: &str,
         key_label: Option<&str>,
     ) -> StoreResult<u64> {
-        self.execute(
-            &self.sql.dsk_delete,
-            &[&ouid(org_id)?, &uid(data_subject_id)?, &key_label],
-        )
+        // One statement: the erasure counter moves in the same transaction as the deletion.
+        let row = self
+            .query_opt(
+                &self.sql.dsk_delete,
+                &[&ouid(org_id)?, &uid(data_subject_id)?, &key_label],
+            )?
+            .ok_or_else(|| StoreError::data("no row from the subject key deletion"))?;
+        Ok(u64::try_from(col::<i64>(&row, 0)?).unwrap_or(0))
     }
 
     fn is_tombstoned(

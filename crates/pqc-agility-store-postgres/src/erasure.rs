@@ -614,6 +614,8 @@ impl PgErasureService {
                         &[&org_id, &data_subject_id, &label],
                     )
                     .map_err(dbe)?;
+                    // Engines drop their cached subject keys at their next operation.
+                    tx.execute(&erasure_head_update(k), &[]).map_err(dbe)?;
                     let tombstoned = tx
                         .query_opt(
                             &format!(
@@ -842,17 +844,30 @@ impl PgErasureService {
         for r in &events {
             let (org, subject, label) = (opt_text(r, 0)?, text(r, 1)?, opt_text(r, 2)?);
             let n = client
-                .execute(
+                .query_one(
                     &format!(
-                        "DELETE FROM {}.data_subject_keys WHERE org_id IS NOT DISTINCT FROM $1::text::uuid \
-                         AND data_subject_id = $2::text::uuid AND ($3::text IS NULL OR key_label = $3::text)",
-                        self.s
+                        "WITH d AS (DELETE FROM {}.data_subject_keys WHERE org_id IS NOT DISTINCT FROM $1::text::uuid \
+                         AND data_subject_id = $2::text::uuid AND ($3::text IS NULL OR key_label = $3::text) RETURNING 1), \
+                         u AS ({} AND EXISTS (SELECT 1 FROM d)) SELECT COUNT(*) FROM d",
+                        self.s,
+                        erasure_head_update(&self.k)
                     ),
                     &[&org, &subject, &label],
                 )
-                .map_err(dbe)?;
+                .map_err(dbe)
+                .and_then(|r| r.try_get::<_, i64>(0).map_err(dbe))
+                .map(|n| u64::try_from(n).unwrap_or(0))?;
             deleted = deleted.saturating_add(n);
         }
         Ok(deleted)
     }
+}
+
+/// Moves the erasure counter read by the engines' key change check (one statement of the
+/// transaction that deletes subject keys).
+fn erasure_head_update(k: &str) -> String {
+    format!(
+        "UPDATE {k}.data_subject_erasure_head SET erasure_count = erasure_count + 1, \
+         updated_datetime = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') WHERE head_name = 'data_subject_keys'"
+    )
 }

@@ -513,25 +513,52 @@ pub trait KeyMetadataRepository: Send + Sync {
     fn signature_key(&self, binding: &Binding) -> StoreResult<Option<SignatureKeyRecord>>;
     /// Blind-index key metadata (labels that protect searchable fields only).
     fn blind_index_key(&self, binding: &Binding) -> StoreResult<Option<BlindIndexKeyRecord>>;
-    /// Key labels and counterparties whose rows changed (`last_updated_datetime_epoch`) at or
-    /// after `since_epoch_ms`: status changes, revocation, destruction, suspension. Used by the
-    /// key change check ([`AsyncEngine::with_key_change_check`]); a store that cannot answer
-    /// keeps the default, and the check then counts a failure each time it runs.
-    fn key_changes_since(&self, since_epoch_ms: u64) -> StoreResult<KeyChanges> {
-        let _ = since_epoch_ms;
-        Err(StoreError::invalid_input(
-            "this metadata store does not report key changes: leave cache.revocation_check_seconds unset",
-        ))
+    /// The marks the key change check compares before each operation
+    /// ([`AsyncEngine::with_key_change_check`]): the head of the audit chain, which every key,
+    /// partner, and policy change made through the library moves in the same transaction (so in
+    /// commit order), and the erasure counter, which every deletion of subject keys moves. A
+    /// store that cannot answer keeps the default; the check then counts a failure each time.
+    fn change_marks(&self) -> StoreResult<ChangeMarks> {
+        Err(no_change_marks())
+    }
+    /// The audit-chain entries after the one whose `row_hash` is `after_hash`, oldest first, at
+    /// most `limit`. Empty when `after_hash` is not in the chain (the engine then drops every
+    /// cached key).
+    fn changes_after(&self, after_hash: &str, limit: u32) -> StoreResult<Vec<KeyChange>> {
+        let _ = (after_hash, limit);
+        Err(no_change_marks())
     }
 }
 
-/// What changed in the key metadata since a time ([`KeyMetadataRepository::key_changes_since`]).
+pub(crate) fn no_change_marks() -> StoreError {
+    StoreError::invalid_input(
+        "this metadata store does not report key changes: set cache.key_change_check to \"off\"",
+    )
+}
+
+/// What the key change check compares ([`KeyMetadataRepository::change_marks`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct KeyChanges {
-    /// (`org_id`, `key_label`) of key versions whose row changed.
-    pub labels: Vec<(Option<String>, String)>,
-    /// Counterparties whose row changed (for example, suspended).
-    pub counterparties: Vec<String>,
+pub struct ChangeMarks {
+    /// `row_hash` of the latest audit-chain entry (64 zeros for an empty chain).
+    pub chain_head: String,
+    /// Deletions of subject keys so far.
+    pub erasures: u64,
+}
+
+/// One audit-chain entry, as far as cached keys are concerned
+/// ([`KeyMetadataRepository::changes_after`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyChange {
+    /// The entry's `row_hash`.
+    pub row_hash: String,
+    /// The organization, when the change has one.
+    pub org_id: Option<String>,
+    /// The key label, when the change concerns one.
+    pub key_label: Option<String>,
+    /// The table changed, when recorded (`counterparties`, `wire_channel_policies`, ...).
+    pub target_table: Option<String>,
+    /// The changed row's identifier (the counterparty, for `counterparties`).
+    pub target_id: Option<String>,
 }
 
 /// `ISecretKeyStore`: returns key material by reference; the resolver imports it into a provider.
@@ -865,6 +892,8 @@ pub struct KeyResolver {
     /// whatever the key cache's lifetime: converting a value to or from its stored text form
     /// then reads no key material.
     encodings: Mutex<HashMap<Binding, ValueEncodings>>,
+    /// Key time limits by label (milliseconds), overriding `ttl_ms`.
+    ttl_by_label: HashMap<String, u64>,
     /// Raised by every invalidation: a key loaded while an invalidation ran is returned to its
     /// caller but not cached, so a load that read the status before a revocation cannot put the
     /// old key back.
@@ -924,6 +953,7 @@ impl KeyResolver {
             own_encapsulation: TtlCache::new(ttl_ms),
             blind_index_only: TtlCache::new(ttl_ms),
             encodings: Mutex::new(HashMap::new()),
+            ttl_by_label: HashMap::new(),
             generation: AtomicU64::new(0),
         }
     }
@@ -990,6 +1020,14 @@ impl KeyResolver {
         self.encodings_map().clear();
     }
 
+    /// How long keys of a label may stay cached, in milliseconds.
+    pub(crate) fn ttl_for(&self, key_label: &str) -> u64 {
+        self.ttl_by_label
+            .get(key_label)
+            .copied()
+            .unwrap_or(self.ttl_ms)
+    }
+
     /// Marks an invalidation (see `generation`).
     pub(crate) fn bump(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
@@ -1017,8 +1055,12 @@ impl KeyResolver {
         }
         let k = Arc::new(self.own_authentication(binding).await?);
         if self.unchanged_since(generation) {
-            self.own_authentication
-                .insert(binding.clone(), k.clone(), now);
+            self.own_authentication.insert_for(
+                binding.clone(),
+                k.clone(),
+                now,
+                self.ttl_for(&binding.key_label),
+            );
         }
         Ok(k)
     }
@@ -1047,8 +1089,12 @@ impl KeyResolver {
             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
         let k = Arc::new(self.authentication_with(rec, false).await?);
         if self.unchanged_since(generation) {
-            self.own_verification
-                .insert(binding.clone(), k.clone(), now);
+            self.own_verification.insert_for(
+                binding.clone(),
+                k.clone(),
+                now,
+                self.ttl_for(&binding.key_label),
+            );
         }
         Ok(k)
     }
@@ -1074,8 +1120,12 @@ impl KeyResolver {
             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
         let k = Arc::new(self.encryption_with(rec, false).await?);
         if self.unchanged_since(generation) {
-            self.own_encapsulation
-                .insert(binding.clone(), k.clone(), now);
+            self.own_encapsulation.insert_for(
+                binding.clone(),
+                k.clone(),
+                now,
+                self.ttl_for(&binding.key_label),
+            );
         }
         Ok(k)
     }
@@ -1089,7 +1139,12 @@ impl KeyResolver {
         }
         let k = Arc::new(self.own_encryption(binding).await?);
         if self.unchanged_since(generation) {
-            self.own_encryption.insert(binding.clone(), k.clone(), now);
+            self.own_encryption.insert_for(
+                binding.clone(),
+                k.clone(),
+                now,
+                self.ttl_for(&binding.key_label),
+            );
         }
         Ok(k)
     }
@@ -1192,8 +1247,12 @@ impl KeyResolver {
         let (keys, encoding) = self.load_blind_index(binding).await?;
         let found = BlindIndexKeys::Only(Arc::new(keys), encoding);
         if self.unchanged_since(generation) {
-            self.blind_index_only
-                .insert(binding.clone(), found.clone(), now);
+            self.blind_index_only.insert_for(
+                binding.clone(),
+                found.clone(),
+                now,
+                self.ttl_for(&binding.key_label),
+            );
         }
         Ok(found)
     }
@@ -1246,7 +1305,7 @@ impl KeyResolver {
         self.cache().insert(
             binding.clone(),
             CacheEntry {
-                expires_at_ms: now.saturating_add(self.ttl_ms),
+                expires_at_ms: now.saturating_add(self.ttl_for(&binding.key_label)),
                 keys: keys.clone(),
                 can_open,
                 can_sign,
@@ -1490,7 +1549,6 @@ pub struct AsyncEngine {
     subject_cache: Mutex<HashMap<SubjectCacheKey, SubjectCacheEntry>>,
     /// When expired subject keys were last swept from the cache.
     subject_swept_ms: AtomicU64,
-    cache_ttl_ms: u64,
     wire_cache: WireCache,
     events: Arc<dyn EventSink>,
     accept_uncommitted_subject_values: bool,
@@ -1566,17 +1624,12 @@ struct SubjectKey {
     key: Arc<KeyHandle>,
 }
 
-/// A task an engine runs again on its first call after each interval.
-/// How far back each key change check looks before the previous one, for clocks of other
-/// hosts that run a little behind: 2 minutes.
-const CHANGE_CHECK_SKEW_MS: u64 = 120_000;
+/// Most audit-chain entries one key change check applies; past that, every cached key is dropped.
+const CHANGE_WALK_LIMIT: u32 = 500;
 
-/// State of the key change check.
+/// State of the key change check: the marks seen by the last successful check.
 struct ChangeCheck {
-    every_ms: u64,
-    next_ms: AtomicU64,
-    /// When the last successful check started; the next one asks from here (less the skew).
-    from_ms: AtomicU64,
+    seen: Mutex<Option<ChangeMarks>>,
 }
 
 struct Periodic {
@@ -1642,7 +1695,6 @@ impl AsyncEngine {
             subjects: None,
             subject_cache: Mutex::new(HashMap::new()),
             subject_swept_ms: AtomicU64::new(0),
-            cache_ttl_ms: ttl_ms,
             wire_cache: WireCache::new(ttl_ms),
             events: Arc::new(NoopSink),
             accept_uncommitted_subject_values: true,
@@ -1742,64 +1794,97 @@ impl AsyncEngine {
         }
     }
 
-    /// Checks the key metadata for changes every `every_seconds` (at least 1), within the first
-    /// public operation after each interval, before it uses a key: cached keys of every label
-    /// whose rows changed since the last check, and cached data of every changed counterparty,
-    /// are dropped, so a revocation reaches this engine within about one interval rather than the
-    /// key cache's lifetime. The check runs in the calling task, with no background thread; of
-    /// concurrent calls, only one runs it. A check that fails is counted
-    /// ([`AsyncEngine::security_counts`], operation `key_change_check`) and does not fail the
-    /// operation; the next check covers the time since the last successful one.
-    pub fn with_key_change_check(mut self, every_seconds: u64) -> Self {
-        let every_ms = every_seconds.max(1).saturating_mul(1000);
-        let now = self.clock.now_epoch_ms();
+    /// Sets how long keys of one label may stay in memory, overriding the engine's key cache
+    /// lifetime for that label: seconds for the most sensitive content, minutes for the rest; 0
+    /// caches nothing (every use reloads the key from the secret store).
+    pub fn with_key_ttl_for_label(mut self, key_label: &str, seconds: u64) -> Self {
+        self.resolver
+            .ttl_by_label
+            .insert(key_label.to_owned(), seconds.saturating_mul(1000));
+        self
+    }
+
+    /// Checks for key changes before every public operation, so a change committed before an
+    /// operation starts is seen by it: the engine reads the store's change marks (one small
+    /// query) and, when they moved, drops the cached keys of every label, counterparty, and wire
+    /// policy changed since (from the audit chain), and its cached subject keys after an erasure.
+    /// No thread, no interval, no clocks. When the marks cannot be read (the database is down),
+    /// cached keys keep serving and the failure is counted ([`AsyncEngine::security_counts`],
+    /// operation `key_change_check`); the operation goes ahead.
+    pub fn with_key_change_check(mut self) -> Self {
         self.change_check = Some(ChangeCheck {
-            every_ms,
-            next_ms: AtomicU64::new(now.saturating_add(every_ms)),
-            from_ms: AtomicU64::new(now),
+            seen: Mutex::new(None),
         });
         self
     }
 
-    /// Runs the key change check when it is due.
+    fn count_check_failure(&self, e: StoreError) {
+        self.counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .add("key_change_check", store(e).reason());
+    }
+
+    /// Runs the key change check (see [`AsyncEngine::with_key_change_check`]).
     pub(crate) async fn check_key_changes(&self) {
         let Some(c) = &self.change_check else {
             return;
         };
-        let now = self.clock.now_epoch_ms();
-        let due = c.next_ms.load(Ordering::SeqCst);
-        // A wall clock set back must not postpone the check for longer than one interval.
-        if !(now >= due || due > now.saturating_add(c.every_ms))
-            || c.next_ms
-                .compare_exchange(
-                    due,
-                    now.saturating_add(c.every_ms),
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                )
-                .is_err()
-        {
-            return;
-        }
-        let since = c
-            .from_ms
-            .load(Ordering::SeqCst)
-            .saturating_sub(CHANGE_CHECK_SKEW_MS);
-        match self.metadata.key_changes_since(since).await {
-            Ok(changes) => {
-                for (org_id, label) in &changes.labels {
-                    self.invalidate_keys(Some(label), org_id.as_deref());
+        let marks = match self.metadata.change_marks().await {
+            Ok(m) => m,
+            Err(e) => return self.count_check_failure(e),
+        };
+        let seen = c
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match seen {
+            Some(seen) if seen == marks => return,
+            // First success: keys cached while the marks could not be read are not trusted.
+            None => self.invalidate_keys(None, None),
+            Some(seen) => {
+                if seen.chain_head != marks.chain_head {
+                    match self
+                        .metadata
+                        .changes_after(&seen.chain_head, CHANGE_WALK_LIMIT)
+                        .await
+                    {
+                        Ok(changes)
+                            if changes.last().map(|c| c.row_hash.as_str())
+                                == Some(marks.chain_head.as_str()) =>
+                        {
+                            for change in &changes {
+                                self.apply_change(change);
+                            }
+                        }
+                        // Too many changes, or a chain that no longer leads here (a restore).
+                        Ok(_) => self.invalidate_keys(None, None),
+                        Err(e) => return self.count_check_failure(e),
+                    }
                 }
-                for cp in &changes.counterparties {
-                    self.invalidate_counterparty(cp);
+                if seen.erasures != marks.erasures {
+                    self.resolver.bump();
+                    self.subject_cache().clear();
                 }
-                c.from_ms.store(now, Ordering::SeqCst);
             }
-            Err(e) => {
-                self.counts
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .add("key_change_check", store(e).reason());
+        }
+        // Recorded only after the keys are dropped: a concurrent call that reads the same marks
+        // meanwhile drops them again rather than going ahead with them.
+        *c.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(marks);
+    }
+
+    /// Drops what one audit-chain entry makes stale.
+    fn apply_change(&self, change: &KeyChange) {
+        match (change.target_table.as_deref(), change.target_id.as_deref()) {
+            (Some("counterparties"), Some(id)) => self.invalidate_counterparty(id),
+            (Some("counterparties" | "wire_channel_policies"), _) => self.clear_wire_cache(),
+            _ => {
+                if let Some(label) = change.key_label.as_deref() {
+                    self.invalidate_keys(Some(label), change.org_id.as_deref());
+                }
             }
         }
     }
@@ -1924,7 +2009,12 @@ impl AsyncEngine {
                     .map_err(store)?
                     .ok_or_else(not_found)?;
                 if self.resolver.unchanged_since(generation) {
-                    self.wire_cache.current_encryption.insert(vkey, v, now);
+                    self.wire_cache.current_encryption.insert_for(
+                        vkey,
+                        v,
+                        now,
+                        self.resolver.ttl_for(label),
+                    );
                 }
                 v
             }
@@ -1941,7 +2031,12 @@ impl AsyncEngine {
             .ok_or_else(not_found)?;
         let k = Arc::new(self.resolver.encryption_from(rec).await?);
         if self.resolver.unchanged_since(generation) {
-            self.wire_cache.encryption.insert(kkey, k.clone(), now);
+            self.wire_cache.encryption.insert_for(
+                kkey,
+                k.clone(),
+                now,
+                self.resolver.ttl_for(label),
+            );
         }
         Ok(k)
     }
@@ -2095,7 +2190,12 @@ impl AsyncEngine {
                                 .ok_or(CryptoError::new(Reason::KeyNotFound))?;
                             let k = Arc::new(self.resolver.authentication_from(rec).await?);
                             if self.resolver.unchanged_since(generation) {
-                                self.wire_cache.signature.insert(key, k.clone(), now);
+                                self.wire_cache.signature.insert_for(
+                                    key,
+                                    k.clone(),
+                                    now,
+                                    self.resolver.ttl_for(&h.signer_key_label),
+                                );
                             }
                             k
                         }
@@ -3094,7 +3194,7 @@ impl AsyncEngine {
     /// grows without bound nor keeps keys much past their lifetime.
     fn cache_subject_key(&self, k: SubjectCacheKey, key: SubjectKey) {
         let now = self.clock.now_epoch_ms();
-        let expires_at_ms = now.saturating_add(self.cache_ttl_ms);
+        let expires_at_ms = now.saturating_add(self.resolver.ttl_for(&k.2));
         let mut cache = self.subject_cache();
         let swept = self.subject_swept_ms.load(Ordering::Relaxed);
         if cache.len() >= MAX_SUBJECT_KEYS || now.abs_diff(swept) >= 1000 {
@@ -3612,9 +3712,15 @@ impl Engine {
         self
     }
 
+    /// See [`AsyncEngine::with_key_ttl_for_label`].
+    pub fn with_key_ttl_for_label(mut self, key_label: &str, seconds: u64) -> Self {
+        self.inner = self.inner.with_key_ttl_for_label(key_label, seconds);
+        self
+    }
+
     /// See [`AsyncEngine::with_key_change_check`].
-    pub fn with_key_change_check(mut self, every_seconds: u64) -> Self {
-        self.inner = self.inner.with_key_change_check(every_seconds);
+    pub fn with_key_change_check(mut self) -> Self {
+        self.inner = self.inner.with_key_change_check();
         self
     }
 

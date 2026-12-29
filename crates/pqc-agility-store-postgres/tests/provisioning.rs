@@ -412,7 +412,7 @@ fn status_transitions_and_destruction() {
     let p = e.dev();
     p.add_key_version(&request(&org, "docs"), &who).unwrap();
     let v1 = b(&org, "docs", 1);
-    let changes_from = now_ms();
+    let marks_before = e.rt.change_marks().unwrap();
     let refuse = |r: Result<(), ProvisioningError>| {
         assert!(matches!(r, Err(ProvisioningError::Transition(_))), "{r:?}")
     };
@@ -429,21 +429,22 @@ fn status_transitions_and_destruction() {
     // Destruction is off by default.
     refuse(p.change_key_status(&v1, KeyStatus::Destroyed, "erase", &who));
 
-    // The runtime credential sees the changes (the engine's key change check), and only from the
-    // time asked.
-    let docs = (Some(org.clone()), "docs".to_owned());
+    // The runtime credential sees the changes (the engine's key change check): the audit chain
+    // after the head it last saw leads to the new head and names the label; an unknown hash
+    // leads nowhere.
+    let marks = e.rt.change_marks().unwrap();
+    assert_ne!(marks.chain_head, marks_before.chain_head);
+    let changes = e.rt.changes_after(&marks_before.chain_head, 500).unwrap();
+    assert_eq!(changes.last().unwrap().row_hash, marks.chain_head);
+    assert!(changes.iter().all(
+        |c| c.key_label.as_deref() == Some("docs") && c.org_id.as_deref() == Some(org.as_str())
+    ));
+    assert_eq!(changes.len(), 2, "two status changes");
+    assert!(e.rt.changes_after(&"f".repeat(64), 500).unwrap().is_empty());
     assert!(
-        e.rt.key_changes_since(changes_from)
+        e.rt.changes_after(&marks.chain_head, 500)
             .unwrap()
-            .labels
-            .contains(&docs)
-    );
-    assert!(
-        !e.rt
-            .key_changes_since(now_ms() + 600_000)
-            .unwrap()
-            .labels
-            .contains(&docs)
+            .is_empty()
     );
 
     // With allow_key_destruction, disabled -> destroyed removes the material from the secret store.
@@ -675,8 +676,7 @@ fn counterparties_and_tampered_audit_chain() {
     )
     .unwrap();
     // A partner's new key version (an added row) reaches the key change check.
-    let before_v2 = now_ms();
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    let before_v2 = e.rt.change_marks().unwrap().chain_head;
     let kem2 = AwsLcProvider::new()
         .unwrap()
         .generate_key("ML-KEM-768")
@@ -694,10 +694,13 @@ fn counterparties_and_tampered_audit_chain() {
     )
     .unwrap();
     assert!(
-        e.rt.key_changes_since(before_v2)
+        e.rt.changes_after(&before_v2, 500)
             .unwrap()
-            .counterparties
-            .contains(&cp),
+            .iter()
+            .any(|c| {
+                c.target_table.as_deref() == Some("counterparties")
+                    && c.target_id.as_deref() == Some(cp.as_str())
+            }),
         "a partner's new key version is reported to the key change check"
     );
     use pqc_agility_core::engine::CounterpartyRepository;
@@ -708,13 +711,17 @@ fn counterparties_and_tampered_audit_chain() {
         (rec.public_key.unwrap(), rec.binding.org_id.unwrap()),
         (kem, partner.clone())
     );
+    let before_status = e.rt.change_marks().unwrap().chain_head;
     p.set_counterparty_status(&cp, "offboarded", "contract ended", &who)
         .unwrap();
     assert!(
-        e.rt.key_changes_since(now_ms().saturating_sub(60_000))
+        e.rt.changes_after(&before_status, 500)
             .unwrap()
-            .counterparties
-            .contains(&cp),
+            .iter()
+            .any(|c| {
+                c.target_table.as_deref() == Some("counterparties")
+                    && c.target_id.as_deref() == Some(cp.as_str())
+            }),
         "a suspended counterparty is reported to the key change check"
     );
     assert!(matches!(
@@ -1540,5 +1547,93 @@ fn signed_checkpoints_detect_a_rebuilt_chain() {
     assert_eq!(
         admin.verify_audit_chain_with(&[copy], &trusted).unwrap(),
         cp.event_count
+    );
+}
+
+#[test]
+fn two_engines_see_each_change_at_their_next_operation() {
+    let _g = serial();
+    let e = require_env!();
+    let (org, who, service) = (uuid(), actor(), uuid());
+    let p = e.dev();
+    p.add_key_version(&request(&org, "customer-pii"), &who)
+        .unwrap();
+    p.upsert_field_policy(
+        &FieldPolicySpec {
+            service_name: service.clone(),
+            table_name: "customers".into(),
+            column_name: "email".into(),
+            classification: "sensitive_searchable".into(),
+            key_label: "customer-pii".into(),
+            data_subject_scope: false,
+            blind_index_mode: "standalone".into(),
+            normalization_rule: Some("nfc_trim_lower".into()),
+            compound_columns: Vec::new(),
+            active: true,
+        },
+        &who,
+    )
+    .unwrap();
+    // Two services with a five-minute key cache: one checks before each operation, one does not.
+    let cached = |check: bool| {
+        let engine = Engine::new(
+            &service,
+            e.chain.clone(),
+            e.rt.clone(),
+            e.rt_secrets.clone(),
+            e.rt.clone(),
+            Arc::new(SystemClock),
+            300,
+        );
+        if check {
+            engine.with_key_change_check()
+        } else {
+            engine
+        }
+    };
+    let (checking, unchecked) = (cached(true), cached(false));
+    let ctx = FieldContext {
+        table: "customers".into(),
+        column: "email".into(),
+        record_pk: vec![uuid()],
+        row_version: None,
+    };
+    let v = checking
+        .protect_field(&ctx, b"a@example.com", Some(&org))
+        .unwrap();
+    assert!(unchecked.open_field(&ctx, &v).is_ok());
+    assert!(checking.open_field(&ctx, &v).is_ok());
+
+    // The cost of the check: one small query per operation.
+    let rounds: u32 = 200;
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        e.rt.change_marks().unwrap();
+    }
+    eprintln!(
+        "key change check: {:?} per operation over {rounds} reads",
+        start.elapsed() / rounds
+    );
+
+    // Revoked through the provisioning service: the checking engine refuses at its next
+    // operation; the other keeps its cached key until its time limit.
+    p.change_key_status(
+        &b(&org, "customer-pii", 1),
+        KeyStatus::CompromisedRevoked,
+        "leaked",
+        &who,
+    )
+    .unwrap();
+    assert_eq!(
+        checking.open_field(&ctx, &v).unwrap_err().reason(),
+        pqc_agility_core::crypto_core::Reason::KeyStatusNotUsable
+    );
+    assert!(unchecked.open_field(&ctx, &v).is_ok());
+    assert_eq!(
+        checking
+            .security_counts()
+            .by_operation
+            .get("key_change_check"),
+        None
     );
 }

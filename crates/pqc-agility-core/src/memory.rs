@@ -40,8 +40,10 @@ struct Inner {
     sequences: HashMap<(String, &'static str, String, u64), u64>,
     subject_keys: HashMap<(Option<String>, String, String), WrappedSubjectKey>,
     tombstones: std::collections::HashSet<(Option<String>, String, String)>,
-    /// When each key version's status last changed ([`MemoryStore::set_status_at`]).
-    changed_ms: HashMap<Binding, u64>,
+    /// The changes recorded, like a database's audit chain ([`KeyMetadataRepository::changes_after`]).
+    changes: Vec<crate::engine::KeyChange>,
+    /// Deletions of subject keys so far.
+    erasures: u64,
 }
 
 /// In-memory store implementing [`KeyMetadataRepository`], [`SecretKeyStore`], and [`FieldPolicyRepository`].
@@ -100,16 +102,10 @@ impl MemoryStore {
         self.inner().secrets.remove(reference);
     }
 
-    /// Sets the status of every key of a binding (rotation, revocation).
+    /// Sets the status of every key of a binding (rotation, revocation), and records the change
+    /// for the key change check, as the provisioning service records it in the audit chain.
     pub fn set_status(&self, binding: &Binding, status: KeyStatus) {
-        self.set_status_at(binding, status, 0);
-    }
-
-    /// Changes a key version's status and records when (reported by
-    /// [`KeyMetadataRepository::key_changes_since`]).
-    pub fn set_status_at(&self, binding: &Binding, status: KeyStatus, epoch_ms: u64) {
         let mut i = self.inner();
-        i.changed_ms.insert(binding.clone(), epoch_ms);
         if let Some(r) = i.encryption.get_mut(binding) {
             r.status = status;
         }
@@ -119,6 +115,42 @@ impl MemoryStore {
         if let Some(r) = i.blind_index.get_mut(binding) {
             r.status = status;
         }
+        Self::record(
+            &mut i,
+            binding.org_id.clone(),
+            Some(binding.key_label.clone()),
+            None,
+            None,
+        );
+    }
+
+    /// Records a change to a counterparty (for the key change check).
+    pub fn record_counterparty_change(&self, counterparty_id: &str) {
+        let mut i = self.inner();
+        Self::record(
+            &mut i,
+            None,
+            None,
+            Some("counterparties".into()),
+            Some(counterparty_id.into()),
+        );
+    }
+
+    fn record(
+        i: &mut Inner,
+        org_id: Option<String>,
+        key_label: Option<String>,
+        target_table: Option<String>,
+        target_id: Option<String>,
+    ) {
+        let row_hash = format!("{:064x}", i.changes.len().saturating_add(1));
+        i.changes.push(crate::engine::KeyChange {
+            row_hash,
+            org_id,
+            key_label,
+            target_table,
+            target_id,
+        });
     }
 
     /// Adds metadata records directly.
@@ -351,20 +383,37 @@ impl KeyMetadataRepository for MemoryStore {
         Ok(self.inner().blind_index.get(binding).cloned())
     }
 
-    fn key_changes_since(&self, since_epoch_ms: u64) -> StoreResult<crate::engine::KeyChanges> {
-        let mut labels: Vec<(Option<String>, String)> = self
-            .inner()
-            .changed_ms
-            .iter()
-            .filter(|(_, at)| **at >= since_epoch_ms)
-            .map(|(b, _)| (b.org_id.clone(), b.key_label.clone()))
-            .collect();
-        labels.sort();
-        labels.dedup();
-        Ok(crate::engine::KeyChanges {
-            labels,
-            counterparties: Vec::new(),
+    fn change_marks(&self) -> StoreResult<crate::engine::ChangeMarks> {
+        let i = self.inner();
+        Ok(crate::engine::ChangeMarks {
+            chain_head: i
+                .changes
+                .last()
+                .map_or_else(|| "0".repeat(64), |c| c.row_hash.clone()),
+            erasures: i.erasures,
         })
+    }
+
+    fn changes_after(
+        &self,
+        after_hash: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<crate::engine::KeyChange>> {
+        let i = self.inner();
+        let start = if after_hash == "0".repeat(64) {
+            0
+        } else {
+            match i.changes.iter().position(|c| c.row_hash == after_hash) {
+                Some(p) => p.saturating_add(1),
+                None => return Ok(Vec::new()),
+            }
+        };
+        Ok(i.changes
+            .iter()
+            .skip(start)
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .cloned()
+            .collect())
     }
 }
 
@@ -695,7 +744,12 @@ impl DataSubjectKeyRepository for MemoryStore {
             !(subject_matches(k, org_id, data_subject_id)
                 && key_label.is_none_or(|l| k.key_label == l))
         });
-        Ok(u64::try_from(before.saturating_sub(i.subject_keys.len())).unwrap_or(u64::MAX))
+        let deleted =
+            u64::try_from(before.saturating_sub(i.subject_keys.len())).unwrap_or(u64::MAX);
+        if deleted > 0 {
+            i.erasures = i.erasures.saturating_add(1);
+        }
+        Ok(deleted)
     }
     fn is_tombstoned(
         &self,

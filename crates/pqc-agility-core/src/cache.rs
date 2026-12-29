@@ -37,14 +37,19 @@ impl<K: Eq + Hash, V: Clone> TtlCache<K, V> {
     }
 
     pub(crate) fn insert(&self, key: K, value: V, now_ms: u64) {
-        if self.ttl_ms == 0 {
+        self.insert_for(key, value, now_ms, self.ttl_ms);
+    }
+
+    /// Inserts with its own lifetime (a per-label key time limit); 0 caches nothing.
+    pub(crate) fn insert_for(&self, key: K, value: V, now_ms: u64, ttl_ms: u64) {
+        if ttl_ms == 0 {
             return;
         }
         let mut map = self.lock();
         if map.len() >= SWEEP_AT {
             map.retain(|_, (_, expires)| now_ms < *expires);
         }
-        map.insert(key, (value, now_ms.saturating_add(self.ttl_ms)));
+        map.insert(key, (value, now_ms.saturating_add(ttl_ms)));
     }
 
     pub(crate) fn retain(&self, mut keep: impl FnMut(&K, &V) -> bool) {

@@ -226,6 +226,8 @@ fn retention_aware_erasure() {
     )
     .unwrap();
 
+    use pqc_agility_core::engine::KeyMetadataRepository;
+    let erasures_before = rt.change_marks().unwrap().erasures;
     let d = svc
         .request_erasure(
             Some(&org),
@@ -237,6 +239,10 @@ fn retention_aware_erasure() {
         )
         .unwrap();
     assert_eq!(d.erased, vec!["marketing-pii".to_owned()]);
+    assert!(
+        rt.change_marks().unwrap().erasures > erasures_before,
+        "the erasure moved the counter the engines read before each operation"
+    );
     assert_eq!(d.deferred.len(), 1);
     assert_eq!(
         (

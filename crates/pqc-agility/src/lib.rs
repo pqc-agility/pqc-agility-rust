@@ -611,9 +611,11 @@ struct Deployment {
     secrets: Secrets,
     key_wrapping: KeyWrapping,
     key_ttl_seconds: u64,
-    /// `cache.revocation_check_seconds`: how often the engine checks for key changes; `None`
-    /// leaves the check off.
-    revocation_check_seconds: Option<u64>,
+    /// `cache.key_change_check`: `true` (the default, `"every_operation"`) checks for key changes
+    /// before every operation; `false` (`"off"`) leaves the check off.
+    key_change_check: bool,
+    /// `cache.key_ttl_seconds_by_label`: key time limits per label, overriding `key_ttl_seconds`.
+    key_ttl_by_label: Vec<(String, u64)>,
     accept_v1_subject_values: bool,
     audit_checkpoints: Value,
     provisioning: Value,
@@ -903,7 +905,11 @@ impl Deployment {
         only_keys(
             &cache,
             "cache",
-            &["key_ttl_seconds", "revocation_check_seconds"],
+            &[
+                "key_ttl_seconds",
+                "key_ttl_seconds_by_label",
+                "key_change_check",
+            ],
         )?;
         let key_ttl_seconds = match cache.get("key_ttl_seconds") {
             None | Some(Value::Null) => 300,
@@ -912,13 +918,39 @@ impl Deployment {
                 .filter(|n| *n <= 86_400)
                 .ok_or_else(|| Error::config("cache.key_ttl_seconds must be 0 to 86400"))?,
         };
-        let revocation_check_seconds =
-            match cache.get("revocation_check_seconds") {
-                None | Some(Value::Null) => None,
-                Some(n) => Some(n.as_u64().filter(|n| (1..=86_400).contains(n)).ok_or_else(
-                    || Error::config("cache.revocation_check_seconds must be 1 to 86400"),
-                )?),
-            };
+        let key_change_check = match cache.get("key_change_check") {
+            None | Some(Value::Null) => true,
+            Some(v) => match v.as_str() {
+                Some("every_operation") => true,
+                Some("off") => false,
+                _ => {
+                    return Err(Error::config(
+                        "cache.key_change_check must be \"every_operation\" or \"off\"",
+                    ));
+                }
+            },
+        };
+        let key_ttl_by_label = match cache.get("key_ttl_seconds_by_label") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Object(m)) => m
+                .iter()
+                .map(|(label, n)| {
+                    n.as_u64()
+                        .filter(|n| *n <= 86_400 && !label.is_empty())
+                        .map(|n| (label.clone(), n))
+                        .ok_or_else(|| {
+                            Error::config(
+                                "cache.key_ttl_seconds_by_label maps key labels to 0 to 86400 seconds",
+                            )
+                        })
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => {
+                return Err(Error::config(
+                    "cache.key_ttl_seconds_by_label maps key labels to 0 to 86400 seconds",
+                ));
+            }
+        };
 
         let subject_values = c.get("subject_values").cloned().unwrap_or(Value::Null);
         only_keys(&subject_values, "subject_values", &["accept_v1"])?;
@@ -954,7 +986,8 @@ impl Deployment {
             secrets,
             key_wrapping,
             key_ttl_seconds,
-            revocation_check_seconds,
+            key_change_check,
+            key_ttl_by_label,
             accept_v1_subject_values,
             audit_checkpoints,
             provisioning,
@@ -1343,6 +1376,16 @@ impl FromConfig for Engine {
             (store.clone(), secrets, store, subject, wire)
         };
         d.warn_tls12("engine");
+        if d.key_change_check {
+            // Refuse to open rather than count a failure on every operation.
+            if let Err(e) = metadata.change_marks() {
+                return Err(Error::config(format!(
+                    "the key change check cannot read its marks ({}): apply the schema upgrade \
+                     upgrades/2026-12-erasure-head.sql, or set cache.key_change_check to \"off\"",
+                    e.message()
+                )));
+            }
+        }
         let chain_for_engine = chain.clone();
         let engine = Engine::new(
             &service,
@@ -1356,9 +1399,16 @@ impl FromConfig for Engine {
         .with_data_subjects(subject)
         .with_uncommitted_subject_values(d.accept_v1_subject_values)
         .with_wire(wire);
-        let engine = match d.revocation_check_seconds {
-            Some(every) => engine.with_key_change_check(every),
-            None => engine,
+        let engine = d
+            .key_ttl_by_label
+            .iter()
+            .fold(engine, |e, (label, seconds)| {
+                e.with_key_ttl_for_label(label, *seconds)
+            });
+        let engine = if d.key_change_check {
+            engine.with_key_change_check()
+        } else {
+            engine
         };
         Ok(engine.with_periodic(INVENTORY_DAILY.as_secs(), refresh))
     }
@@ -1902,31 +1952,52 @@ mod secrets_tests {
     }
 
     #[test]
-    fn the_revocation_check_is_off_unless_set_and_its_interval_is_checked() {
+    fn the_key_change_check_is_on_unless_off_and_label_time_limits_are_checked() {
         let with = |cache: &str| {
             WITHOUT_SECRETS.replace(
                 r#""service_name": "t","#,
                 &format!(r#""service_name": "t", "cache": {cache},"#),
             )
         };
-        assert_eq!(
-            Deployment::parse(WITHOUT_SECRETS)
+        let d = Deployment::parse(WITHOUT_SECRETS).unwrap();
+        assert!(d.key_change_check);
+        assert!(d.key_ttl_by_label.is_empty());
+        assert!(
+            !Deployment::parse(&with(r#"{"key_change_check": "off"}"#))
                 .unwrap()
-                .revocation_check_seconds,
-            None
+                .key_change_check
         );
-        let d = Deployment::parse(&with(r#"{"revocation_check_seconds": 30}"#)).unwrap();
-        assert_eq!(d.revocation_check_seconds, Some(30));
-        for bad in ["0", "86401", "\"30\"", "-1"] {
-            let Err(e) =
-                Deployment::parse(&with(&format!(r#"{{"revocation_check_seconds": {bad}}}"#)))
-            else {
+        let d = Deployment::parse(&with(
+            r#"{"key_change_check": "every_operation", "key_ttl_seconds_by_label": {"card-data": 30, "audit": 0}}"#,
+        ))
+        .unwrap();
+        assert!(d.key_change_check);
+        assert_eq!(
+            d.key_ttl_by_label,
+            vec![("audit".to_owned(), 0), ("card-data".to_owned(), 30)]
+        );
+        for (bad, message) in [
+            (
+                r#"{"key_change_check": "30"}"#,
+                r#"cache.key_change_check must be "every_operation" or "off""#,
+            ),
+            (
+                r#"{"key_change_check": true}"#,
+                r#"cache.key_change_check must be "every_operation" or "off""#,
+            ),
+            (
+                r#"{"key_ttl_seconds_by_label": {"x": 86401}}"#,
+                "cache.key_ttl_seconds_by_label maps key labels to 0 to 86400 seconds",
+            ),
+            (
+                r#"{"key_ttl_seconds_by_label": [30]}"#,
+                "cache.key_ttl_seconds_by_label maps key labels to 0 to 86400 seconds",
+            ),
+        ] {
+            let Err(e) = Deployment::parse(&with(bad)) else {
                 panic!("{bad} accepted");
             };
-            assert_eq!(
-                e.message,
-                "cache.revocation_check_seconds must be 1 to 86400"
-            );
+            assert_eq!(e.message, message);
         }
     }
 

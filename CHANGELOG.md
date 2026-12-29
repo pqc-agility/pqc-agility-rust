@@ -11,13 +11,17 @@ says what to check when you update.
 
 What to check when updating:
 
+- Run the schema upgrade `upgrades/2026-12-erasure-head.sql` (MySQL, MariaDB or PostgreSQL)
+  before updating: the key change check, now on by default, reads its new table, and an engine
+  refuses to open without it (the message names the script). Or set `cache.key_change_check` to
+  `"off"`.
 - A `<prefix>_APP_SCHEMA` that is set but empty is now refused (see Changed); unset it if the part
   needs no application schema.
 - Rust: `PgConfig` and `MySqlConfig` have a new public field, `client_cert`; code that builds them
   with a struct literal adds `client_cert: None`. Code that uses `new` or `from_env` is unaffected.
-- Rust: `KeyMetadataRepository` (and its asynchronous form) has a new method,
-  `key_changes_since`, with a default; a custom metadata store implements it to use the key change
-  check.
+- Rust: `KeyMetadataRepository` (and its asynchronous form) has two new methods, `change_marks`
+  and `changes_after`, with defaults; a custom metadata store implements them to use the key
+  change check.
 
 ### Added
 
@@ -34,16 +38,22 @@ What to check when updating:
   key, or every version of one key label (of one organization, optionally). Call it when your own
   queue or notification says a key was revoked, disabled or destroyed; the next use reloads the
   key and checks its status.
-- Key change check: the setting `cache.revocation_check_seconds` (off by default; 1 to 86400)
-  makes the engine ask the database, within the first call after each interval, which key labels
-  and counterparties changed, and drop their cached keys. A revocation then reaches running
-  engines within about one interval instead of the key cache's lifetime
-  (`cache.key_ttl_seconds`, default 300). There is no background thread. A check that fails is
-  counted (operation `key_change_check`) and does not fail the call.
-  The check covers every operation, files included; it reports new key versions (your own and
-  partners') as well as status changes; and a key loaded while keys are being dropped is used for
-  that call but not cached. It does not report erasures made by another service, nor rows changed
-  by hand in SQL without setting `last_updated_datetime_epoch`.
+- Key change check before every operation (`cache.key_change_check`, `"every_operation"` by
+  default, or `"off"`): before each operation the engine reads the audit chain's head and a new
+  erasure counter (one small query) and, when they moved, drops the cached keys changed since: a
+  key revoked or a new version, a partner suspended or its new key, a wire policy, a person's
+  erased key. A change committed through the library before an operation starts is therefore
+  seen by that operation, on every service, with no interval, background thread or clock
+  involved. If the database cannot be reached, cached keys keep serving and the failure is
+  counted (operation `key_change_check`). A key loaded while keys are being dropped is used for
+  that call but not cached. Rows changed by hand in SQL bypass the audit chain and are not seen:
+  make every change, emergency revocations included, through the provisioning service. Measured
+  locally: about 1 to 1.5 ms per operation over container networking.
+- Key time limits per label: `cache.key_ttl_seconds_by_label` (key label to 0–86400 seconds)
+  overrides `cache.key_ttl_seconds` for that label, so the most sensitive keys stay in memory for
+  seconds and others for minutes. With the check on, the time limit only bounds how long unwrapped
+  keys stay in memory; it is no longer how changes spread. Rust:
+  `Engine::with_key_ttl_for_label`.
 - TLS client certificates for the databases: `<prefix>_CLIENT_CERT_FILE` and
   `<prefix>_CLIENT_KEY_FILE` (PEM, both or neither) for PostgreSQL and MySQL. With PostgreSQL's
   `cert` authentication, the password may then be left empty.

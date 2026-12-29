@@ -355,9 +355,9 @@ fn a_status_change_takes_effect_when_the_application_drops_the_keys() {
 }
 
 #[test]
-fn a_status_change_reaches_the_engine_at_the_next_key_change_check() {
+fn a_status_change_reaches_the_engine_at_its_next_operation() {
     let mut s = setup();
-    s.engine = s.engine.with_key_change_check(30);
+    s.engine = s.engine.with_key_change_check();
     s.store
         .put_policy(SERVICE, "customers", "email", email_policy());
     s.store
@@ -371,23 +371,15 @@ fn a_status_change_reaches_the_engine_at_the_next_key_change_check() {
         .engine
         .protect_field(&ctx("email"), b"bob@example.com", Some(ORG))
         .unwrap();
+    assert!(s.engine.open_field(&ctx("email"), &v).is_ok());
 
-    // Revoked elsewhere, 10 seconds after the engine opened: still cached until the check.
-    s.store.set_status_at(
-        &binding("customer-pii", 1),
-        KeyStatus::CompromisedRevoked,
-        1_010_000,
-    );
-    s.clock.0.store(1_020_000, Ordering::SeqCst);
-    assert!(
-        s.engine.open_field(&ctx("email"), &v).is_ok(),
-        "check not yet due"
-    );
-    s.clock.0.store(1_030_000, Ordering::SeqCst);
+    // Revoked elsewhere (recorded, as the provisioning service records it in the audit chain):
+    // the very next operation sees it, with no wait and no clock involved.
+    s.store
+        .set_status(&binding("customer-pii", 1), KeyStatus::CompromisedRevoked);
     assert_eq!(
         reason(s.engine.open_field(&ctx("email"), &v)),
-        Reason::KeyStatusNotUsable,
-        "the check is due: the key is reloaded and refused, long before the 300-second cache"
+        Reason::KeyStatusNotUsable
     );
     assert_eq!(
         s.engine
@@ -395,6 +387,135 @@ fn a_status_change_reaches_the_engine_at_the_next_key_change_check() {
             .by_operation
             .get("key_change_check"),
         None
+    );
+}
+
+#[test]
+fn without_the_check_a_change_waits_for_the_key_time_limit_of_its_label() {
+    let mut s = setup();
+    s.engine = s.engine.with_key_ttl_for_label("customer-pii", 10);
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("HMAC-SHA512", None, true),
+        )
+        .unwrap();
+    let v = s
+        .engine
+        .protect_field(&ctx("email"), b"bob@example.com", Some(ORG))
+        .unwrap();
+    s.store
+        .set_status(&binding("customer-pii", 1), KeyStatus::CompromisedRevoked);
+    assert!(
+        s.engine.open_field(&ctx("email"), &v).is_ok(),
+        "still cached: no check"
+    );
+    let t = s.clock.0.load(Ordering::SeqCst);
+    s.clock.0.store(t + 10_000, Ordering::SeqCst);
+    assert_eq!(
+        reason(s.engine.open_field(&ctx("email"), &v)),
+        Reason::KeyStatusNotUsable,
+        "the label's 10-second limit, not the engine's 300"
+    );
+}
+
+#[test]
+fn a_chain_that_no_longer_leads_to_the_head_drops_every_cached_key() {
+    // A store whose chain lost the entry the engine last saw (as after a restore).
+    struct Restored {
+        store: Arc<MemoryStore>,
+        restored: std::sync::atomic::AtomicBool,
+    }
+    impl pqc_agility_core::engine::KeyMetadataRepository for Restored {
+        fn current_version(
+            &self,
+            org_id: Option<&str>,
+            key_label: &str,
+        ) -> pqc_agility_core::engine::StoreResult<Option<u32>> {
+            self.store.current_version(org_id, key_label)
+        }
+        fn usable_versions(
+            &self,
+            org_id: Option<&str>,
+            key_label: &str,
+        ) -> pqc_agility_core::engine::StoreResult<Vec<u32>> {
+            self.store.usable_versions(org_id, key_label)
+        }
+        fn encryption_key(
+            &self,
+            b: &Binding,
+        ) -> pqc_agility_core::engine::StoreResult<Option<EncryptionKeyRecord>> {
+            self.store.encryption_key(b)
+        }
+        fn signature_key(
+            &self,
+            b: &Binding,
+        ) -> pqc_agility_core::engine::StoreResult<Option<SignatureKeyRecord>> {
+            self.store.signature_key(b)
+        }
+        fn blind_index_key(
+            &self,
+            b: &Binding,
+        ) -> pqc_agility_core::engine::StoreResult<
+            Option<pqc_agility_core::engine::BlindIndexKeyRecord>,
+        > {
+            self.store.blind_index_key(b)
+        }
+        fn change_marks(
+            &self,
+        ) -> pqc_agility_core::engine::StoreResult<pqc_agility_core::engine::ChangeMarks> {
+            let mut m = self.store.change_marks()?;
+            if self.restored.load(Ordering::SeqCst) {
+                m.chain_head = "f".repeat(64);
+            }
+            Ok(m)
+        }
+        fn changes_after(
+            &self,
+            after_hash: &str,
+            limit: u32,
+        ) -> pqc_agility_core::engine::StoreResult<Vec<pqc_agility_core::engine::KeyChange>>
+        {
+            self.store.changes_after(after_hash, limit)
+        }
+    }
+    let s = setup();
+    let restored = Arc::new(Restored {
+        store: s.store.clone(),
+        restored: std::sync::atomic::AtomicBool::new(false),
+    });
+    let engine = Engine::new(
+        SERVICE,
+        s.chain.clone(),
+        restored.clone(),
+        s.store.clone(),
+        s.store.clone(),
+        s.clock.clone(),
+        300,
+    )
+    .with_key_change_check();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("HMAC-SHA512", None, true),
+        )
+        .unwrap();
+    let v = engine
+        .protect_field(&ctx("email"), b"bob@example.com", Some(ORG))
+        .unwrap();
+    // Changed with no record the engine can follow: only dropping everything finds it.
+    restored.restored.store(true, Ordering::SeqCst);
+    s.store
+        .set_status(&binding("customer-pii", 1), KeyStatus::CompromisedRevoked);
+    assert_eq!(
+        reason(engine.open_field(&ctx("email"), &v)),
+        Reason::KeyStatusNotUsable
     );
 }
 
@@ -447,7 +568,7 @@ fn a_store_without_key_changes_is_counted_and_does_not_fail_the_operation() {
         s.clock.clone(),
         300,
     )
-    .with_key_change_check(30);
+    .with_key_change_check();
     s.store
         .put_policy(SERVICE, "customers", "email", email_policy());
     s.store
