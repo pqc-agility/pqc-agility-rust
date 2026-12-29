@@ -67,6 +67,7 @@ fn input() -> CbomInput {
     partner.key_label = "partner-wire".into();
     CbomInput {
         serial_uuid: "0190f1a2-7c00-7a11-9b22-0123456789ab".into(),
+        inventory_rows_skipped: 0,
         timestamp: "2026-12-21T12:00:00Z".into(),
         keys: vec![
             key(
@@ -205,6 +206,22 @@ fn renders_keys_algorithms_modules_and_services() {
             }
         }
     }
+}
+
+#[test]
+fn inventory_rows_left_out_are_counted_only_when_there_are_some() {
+    let name = "\"pqc-agility:inventory_rows_skipped\"";
+    assert!(!to_cyclonedx(&input(), CbomOptions::default()).contains(name));
+    let mut skipped = input();
+    skipped.inventory_rows_skipped = 3;
+    let doc: Value = serde_json::from_str(&to_cyclonedx(&skipped, CbomOptions::default())).unwrap();
+    let property = doc["metadata"]["properties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "pqc-agility:inventory_rows_skipped")
+        .unwrap();
+    assert_eq!(property["value"], "3");
 }
 
 #[test]

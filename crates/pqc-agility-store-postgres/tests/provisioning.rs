@@ -1310,6 +1310,27 @@ fn live_cbom_shows_the_current_keys_and_modules() {
         hiding.contains(&shown),
         "a newer row that does not parse hid {shown}"
     );
+    // The rows left out are counted, in the export and in the evaluation.
+    assert!(
+        hiding.contains("\"pqc-agility:inventory_rows_skipped\""),
+        "the export does not count the rows left out"
+    );
+    let today: String = {
+        let mut c = e.pol_pool.get().unwrap();
+        c.client()
+            .unwrap()
+            .query_one(
+                "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD')",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let r = e.policy_admin().evaluate_policy(&today, &who).unwrap();
+    assert!(
+        r.inventory_rows_skipped >= u64::try_from(providers.len()).unwrap(),
+        "{r:?}"
+    );
 }
 
 /// The attacker's rebuild: changes `new_value` of the last event, recomputes its `row_hash`, and

@@ -1589,13 +1589,14 @@ impl MySqlProvisioning {
         Ok(id)
     }
 
-    /// The latest inventory observation per node, service, and provider within the window.
+    /// The latest inventory observation per node, service, and provider within the window, and
+    /// the number of rows left out because they do not parse.
     fn provider_uses(
         &self,
         conn: &mut crate::PooledConn,
         as_of: &str,
         part: &str,
-    ) -> ProvisioningResult<Vec<ProviderUse>> {
+    ) -> ProvisioningResult<(Vec<ProviderUse>, u64)> {
         let k = &self.k;
         type Row = (
             String,
@@ -1679,7 +1680,7 @@ impl MySqlProvisioning {
             });
         }
         warn_skipped(part, skipped);
-        Ok(uses)
+        Ok((uses, u64::try_from(skipped).unwrap_or(u64::MAX)))
     }
 
     /// Evaluates every active key version against its tenant's assigned profiles on `as_of`
@@ -1758,8 +1759,9 @@ impl MySqlProvisioning {
         }
 
         let mut report = EvaluationReport::default();
-        let uses = self.provider_uses(&mut conn, as_of, "evaluation")?;
+        let (uses, skipped) = self.provider_uses(&mut conn, as_of, "evaluation")?;
         report.inventory_observations = u64::try_from(uses.len()).unwrap_or(u64::MAX);
+        report.inventory_rows_skipped = skipped;
         let mut findings: Vec<Finding> = Vec::new();
         for (org, keys) in &by_org {
             let ids = crate::policy::assigned_profiles(&mut conn, &k, org.as_deref(), as_of)?;
@@ -2110,13 +2112,14 @@ impl MySqlProvisioning {
             )
             .collect::<ProvisioningResult<Vec<_>>>()?;
         let today = timestamp.get(..10).unwrap_or_default();
-        let providers = self.provider_uses(&mut conn, today, "cbom")?;
+        let (providers, inventory_rows_skipped) = self.provider_uses(&mut conn, today, "cbom")?;
         Ok(to_cyclonedx(
             &CbomInput {
                 serial_uuid: self.uuid()?,
                 timestamp,
                 keys,
                 providers,
+                inventory_rows_skipped,
             },
             options,
         ))

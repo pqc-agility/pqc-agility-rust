@@ -167,6 +167,9 @@ pub struct EvaluationReport {
     pub out_of_band: u64,
     /// Provider inventory observations considered (latest per node, service, and provider).
     pub inventory_observations: u64,
+    /// Inventory rows left out because their algorithms or connections do not parse (rows the
+    /// library did not write); also counted in an `inventory_row_skipped` warning line.
+    pub inventory_rows_skipped: u64,
     /// Open actions about a key version that a rotation has since cut over, now `done`.
     pub closed: u64,
 }

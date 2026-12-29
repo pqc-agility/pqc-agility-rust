@@ -587,6 +587,109 @@ fn internal_traffic_with_shared_keys() {
     );
 }
 
+/// Another part (process) of the same deployment: its own engine and caches over the same store.
+fn part_on(chain: &Arc<ProviderChain>, store: &Arc<MemoryStore>) -> Party {
+    let clock = Arc::new(ManualClock(AtomicU64::new(T0)));
+    let counts = Arc::new(Counted {
+        store: store.clone(),
+        secret_loads: AtomicU64::new(0),
+        partner_calls: AtomicU64::new(0),
+    });
+    let engine = Engine::new(
+        "gateway",
+        chain.clone(),
+        store.clone(),
+        counts.clone(),
+        store.clone(),
+        clock.clone(),
+        300,
+    )
+    .with_wire(WirePorts {
+        counterparties: counts.clone(),
+        policies: store.clone(),
+        replay: store.clone(),
+    });
+    Party {
+        engine,
+        store: store.clone(),
+        clock,
+        counts,
+    }
+}
+
+/// Messages within one organization load only the key each side needs: the sending part loads
+/// its signing key but not the receiver's decapsulation key, and the receiving part loads its
+/// decapsulation key but not the sender's signing key, so each part's secrets-store policy can
+/// refuse it the other.
+#[test]
+fn internal_messages_load_only_the_key_each_side_needs() {
+    let chain = Arc::new(ProviderChain::new(
+        vec![
+            Arc::new(AwsLcProvider::new().unwrap()),
+            Arc::new(RustCryptoProvider::new()),
+        ],
+        false,
+    ));
+    let sender = party(&chain);
+    let spec = |kem: Option<&str>| KeySetSpec {
+        cipher: "AES-256-CTR".into(),
+        kem: kem.map(Into::into),
+        ds_algorithm: "ML-DSA-65".into(),
+        blind_index: None,
+        subject_kek: false,
+    };
+    sender
+        .store
+        .provision(&chain, &b(ACME, "svc-sig", 1), &spec(None))
+        .unwrap();
+    sender
+        .store
+        .provision(
+            &chain,
+            &b(ACME, "svc-inbound", 1),
+            &spec(Some("ML-KEM-768")),
+        )
+        .unwrap();
+    sender.store.put_wire_policy(
+        Some(ACME),
+        None,
+        Channel::Webhook,
+        policy(WireDirection::Both, "svc-sig", "svc-inbound"),
+    );
+    let receiver = part_on(&chain, &sender.store);
+    let req = WireSendRequest {
+        channel: Channel::Webhook,
+        counterparty_id: None,
+        endpoint: Some("POST /internal/events".into()),
+        ..b2b(M1)
+    };
+    sender.counts.reset();
+    let json = sender.engine.seal_wire(&req, b"event").unwrap();
+    assert_eq!(
+        sender.counts.secret_loads(),
+        1,
+        "sending loaded more than its signing key"
+    );
+    receiver.counts.reset();
+    let opened = receiver
+        .engine
+        .open_wire(
+            &json,
+            &WireReceiveContext {
+                channel: Channel::Webhook,
+                org_id: ACME.into(),
+                endpoint: Some("POST /internal/events".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(*opened.payload, b"event");
+    assert_eq!(
+        receiver.counts.secret_loads(),
+        1,
+        "opening loaded more than the decapsulation key"
+    );
+}
+
 #[test]
 fn replay_store_sequences_are_strictly_increasing() {
     use pqc_agility_core::engine::ReplayGuardStore;

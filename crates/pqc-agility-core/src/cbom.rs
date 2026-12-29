@@ -80,6 +80,8 @@ pub struct CbomInput {
     pub keys: Vec<CbomKey>,
     /// The latest provider observations.
     pub providers: Vec<ProviderUse>,
+    /// Inventory rows left out because they do not parse; shown as a property when not zero.
+    pub inventory_rows_skipped: u64,
 }
 
 type KeyGroup<'a> = (
@@ -91,6 +93,21 @@ type KeyGroup<'a> = (
     &'a str,
     Option<&'a str>,
 );
+
+/// The document's properties: its scope, and the inventory rows left out, if any.
+fn metadata_properties(inventory_rows_skipped: u64) -> Vec<Value> {
+    let mut properties = vec![property(
+        "scope",
+        "Only data protected through PQC Agility, and the TLS of the library's own connections. Other connections, libraries, and purchased products are not covered.",
+    )];
+    if inventory_rows_skipped > 0 {
+        properties.push(property(
+            "inventory_rows_skipped",
+            inventory_rows_skipped.to_string(),
+        ));
+    }
+    properties
+}
 
 fn property(name: &str, value: impl Into<String>) -> Value {
     json!({ "name": format!("pqc-agility:{name}"), "value": value.into() })
@@ -523,9 +540,7 @@ pub fn to_cyclonedx(input: &CbomInput, options: CbomOptions) -> String {
                 "name": "pqc-agility",
                 "version": env!("CARGO_PKG_VERSION"),
             }]},
-            "properties": [
-                property("scope", "Only data protected through PQC Agility, and the TLS of the library's own connections. Other connections, libraries, and purchased products are not covered."),
-            ],
+            "properties": metadata_properties(input.inventory_rows_skipped),
         },
         "components": components,
         "dependencies": dependencies,

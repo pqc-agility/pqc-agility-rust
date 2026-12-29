@@ -1380,6 +1380,7 @@ impl ProvisioningHandle {
                     "unassigned_orgs": r.unassigned_orgs,
                     "out_of_band": r.out_of_band,
                     "inventory_observations": r.inventory_observations,
+                    "inventory_rows_skipped": r.inventory_rows_skipped,
                     "closed": r.closed,
                 })
                 .to_string()

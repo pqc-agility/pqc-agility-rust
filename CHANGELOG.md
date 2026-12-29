@@ -7,6 +7,21 @@ says what to check when you update.
 
 ## [Unreleased]
 
+What to check when updating: a `<prefix>_APP_SCHEMA` that is set but empty is now refused (see
+Changed); unset it if the part needs no application schema.
+
+### Added
+
+- The policy evaluation report has `inventory_rows_skipped`, and a CBOM export that left inventory
+  rows out has the metadata property `pqc-agility:inventory_rows_skipped`, so the count reaches
+  whoever reads the report, not only standard error. Rust: a new public field on
+  `EvaluationReport` and on `CbomInput`.
+
+### Changed
+
+- `<prefix>_APP_SCHEMA` set to an empty value fails with `invalid_input` when the part opens, as
+  the keys and subject schema settings already do, instead of being treated as unset.
+
 ## [0.1.0-beta.12] - 2026-12-29
 
 What to check when updating:

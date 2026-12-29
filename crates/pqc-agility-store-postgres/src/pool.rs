@@ -106,11 +106,12 @@ impl PgConfig {
     /// `{prefix}_REQUIRE_TLS` (`false` to disable), `{prefix}_CA_FILE`, `{prefix}_POOL_MAX`,
     /// `{prefix}_TIMEOUT_MS`.
     pub fn from_env(prefix: &str) -> StoreResult<Self> {
-        let var = |name: &str| {
-            std::env::var(format!("{prefix}_{name}"))
-                .ok()
-                .filter(|v| !v.is_empty())
-        };
+        Self::from_lookup(prefix, |name| std::env::var(name).ok())
+    }
+
+    /// [`Self::from_env`], with each variable read through `get`.
+    fn from_lookup(prefix: &str, get: impl Fn(&str) -> Option<String>) -> StoreResult<Self> {
+        let var = |name: &str| get(&format!("{prefix}_{name}")).filter(|v| !v.is_empty());
         let need = |name: &'static str| {
             var(name).ok_or(StoreError::invalid_input(format!("{name} is required")))
         };
@@ -137,8 +138,8 @@ impl PgConfig {
         if let Some(d) = var("DATABASE") {
             c.database = d;
         }
-        c.app_schema = var("APP_SCHEMA");
-        let raw = |name: &str| std::env::var(format!("{prefix}_{name}")).ok();
+        let raw = |name: &str| get(&format!("{prefix}_{name}"));
+        c.app_schema = schema_setting(prefix, "APP_SCHEMA", raw("APP_SCHEMA"))?;
         if let Some(s) = schema_setting(prefix, "KEYS_SCHEMA", raw("KEYS_SCHEMA"))? {
             c.keys_schema = s;
         }
@@ -617,8 +618,14 @@ fn connect_error(e: postgres::Error) -> StoreError {
 /// refused, as it would otherwise fall back to the default schema unnoticed.
 fn schema_setting(prefix: &str, name: &str, raw: Option<String>) -> StoreResult<Option<String>> {
     match raw {
+        // The application schema has no default: unset, the operations that need it say so.
         Some(v) if v.is_empty() => Err(StoreError::invalid_input(format!(
-            "{prefix}_{name} is set but empty: name the schema, or unset it to use the default"
+            "{prefix}_{name} is set but empty: name the schema, or unset it{}",
+            if name == "APP_SCHEMA" {
+                ""
+            } else {
+                " to use the default"
+            }
         ))),
         other => Ok(other),
     }
@@ -627,7 +634,31 @@ fn schema_setting(prefix: &str, name: &str, raw: Option<String>) -> StoreResult<
 #[cfg(test)]
 mod schema_setting_tests {
     #![allow(clippy::unwrap_used)]
-    use super::schema_setting;
+    use super::{PgConfig, schema_setting};
+
+    #[test]
+    fn an_empty_app_schema_is_refused_when_the_settings_are_read() {
+        let read = |app: Option<&'static str>| {
+            PgConfig::from_lookup("P", move |name| match name {
+                "P_HOST" => Some("db".to_owned()),
+                "P_ACTOR_ID" => Some("actor".to_owned()),
+                "P_APP_SCHEMA" => app.map(str::to_owned),
+                _ => None,
+            })
+        };
+        let e = read(Some("")).unwrap_err();
+        assert_eq!(e.kind().reason().as_str(), "invalid_input");
+        assert!(
+            e.message().contains("P_APP_SCHEMA is set but empty"),
+            "{}",
+            e.message()
+        );
+        assert_eq!(read(None).unwrap().app_schema, None);
+        assert_eq!(
+            read(Some("app")).unwrap().app_schema.as_deref(),
+            Some("app")
+        );
+    }
 
     #[test]
     fn an_empty_schema_setting_is_refused_and_an_unset_one_keeps_the_default() {
@@ -635,6 +666,14 @@ mod schema_setting_tests {
         assert_eq!(
             schema_setting("P", "KEYS_SCHEMA", Some("keys_b".into())).unwrap(),
             Some("keys_b".into())
+        );
+        let e = schema_setting("P", "APP_SCHEMA", Some(String::new())).unwrap_err();
+        assert_eq!(e.kind().reason().as_str(), "invalid_input");
+        assert!(
+            e.message()
+                .ends_with("P_APP_SCHEMA is set but empty: name the schema, or unset it"),
+            "{}",
+            e.message()
         );
         let e = schema_setting("P", "SUBJECT_SCHEMA", Some(String::new())).unwrap_err();
         assert_eq!(e.kind().reason().as_str(), "invalid_input");

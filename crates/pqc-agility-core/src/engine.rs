@@ -835,6 +835,10 @@ pub struct KeyResolver {
     cache: Mutex<HashMap<Binding, CacheEntry>>,
     own_authentication: TtlCache<Binding, Arc<AuthenticationKey>>,
     own_encryption: TtlCache<Binding, Arc<EncryptionKey>>,
+    /// Own keys loaded only to check a signature (no signing private key).
+    own_verification: TtlCache<Binding, Arc<AuthenticationKey>>,
+    /// Own keys loaded only to encrypt to this organization (no decapsulation key).
+    own_encapsulation: TtlCache<Binding, Arc<EncryptionKey>>,
     blind_index_only: TtlCache<Binding, BlindIndexKeys>,
     /// Encodings are public metadata fixed when a key version is created, so they are kept
     /// whatever the key cache's lifetime: converting a value to or from its stored text form
@@ -891,6 +895,8 @@ impl KeyResolver {
             cache: Mutex::new(HashMap::new()),
             own_authentication: TtlCache::new(ttl_ms),
             own_encryption: TtlCache::new(ttl_ms),
+            own_verification: TtlCache::new(ttl_ms),
+            own_encapsulation: TtlCache::new(ttl_ms),
             blind_index_only: TtlCache::new(ttl_ms),
             encodings: Mutex::new(HashMap::new()),
         }
@@ -924,6 +930,8 @@ impl KeyResolver {
         self.cache().remove(binding);
         self.own_authentication.remove(binding);
         self.own_encryption.remove(binding);
+        self.own_verification.remove(binding);
+        self.own_encapsulation.remove(binding);
         self.blind_index_only.remove(binding);
         self.encodings_map().remove(binding);
     }
@@ -933,6 +941,8 @@ impl KeyResolver {
         self.cache().clear();
         self.own_authentication.clear();
         self.own_encryption.clear();
+        self.own_verification.clear();
+        self.own_encapsulation.clear();
         self.blind_index_only.clear();
         self.encodings_map().clear();
     }
@@ -948,6 +958,57 @@ impl KeyResolver {
         }
         let k = Arc::new(self.own_authentication(binding).await?);
         self.own_authentication
+            .insert(binding.clone(), k.clone(), now);
+        Ok(k)
+    }
+
+    /// This deployment's key for checking a signature or MAC on a binding, cached (wire
+    /// envelopes from this organization). A signing private key is not loaded for it; a MAC
+    /// secret is, since checking a MAC needs it. A cached key that can also sign is used as it is.
+    pub async fn cached_verification(
+        &self,
+        binding: &Binding,
+    ) -> CoreResult<Arc<AuthenticationKey>> {
+        let now = self.clock.now_epoch_ms();
+        if let Some(k) = self
+            .own_authentication
+            .get(binding, now)
+            .or_else(|| self.own_verification.get(binding, now))
+        {
+            return Ok(k);
+        }
+        let rec = self
+            .metadata
+            .signature_key(binding)
+            .await
+            .map_err(store)?
+            .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+        let k = Arc::new(self.authentication_with(rec, false).await?);
+        self.own_verification
+            .insert(binding.clone(), k.clone(), now);
+        Ok(k)
+    }
+
+    /// This deployment's encryption key for sending to a binding, cached (wire envelopes to this
+    /// organization). A decapsulation key is not loaded for it; a symmetric key is, since it both
+    /// encrypts and decrypts. A cached key that can also decrypt is used as it is.
+    pub async fn cached_encapsulation(&self, binding: &Binding) -> CoreResult<Arc<EncryptionKey>> {
+        let now = self.clock.now_epoch_ms();
+        if let Some(k) = self
+            .own_encryption
+            .get(binding, now)
+            .or_else(|| self.own_encapsulation.get(binding, now))
+        {
+            return Ok(k);
+        }
+        let rec = self
+            .metadata
+            .encryption_key(binding)
+            .await
+            .map_err(store)?
+            .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+        let k = Arc::new(self.encryption_with(rec, false).await?);
+        self.own_encapsulation
             .insert(binding.clone(), k.clone(), now);
         Ok(k)
     }
@@ -1734,7 +1795,7 @@ impl AsyncEngine {
                     let binding = self
                         .current(Some(&receiver), &policy.recipient_key_label)
                         .await?;
-                    let key = self.resolver.cached_encryption(&binding).await?;
+                    let key = self.resolver.cached_encapsulation(&binding).await?;
                     (receiver, key)
                 }
             };
@@ -1832,7 +1893,7 @@ impl AsyncEngine {
                         key_label: h.signer_key_label.clone(),
                         key_version: h.signer_key_version,
                     };
-                    self.resolver.cached_authentication(&b).await?
+                    self.resolver.cached_verification(&b).await?
                 }
             };
             let recipient_binding = Binding {
