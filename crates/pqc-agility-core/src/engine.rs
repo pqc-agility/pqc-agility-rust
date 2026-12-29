@@ -865,6 +865,10 @@ pub struct KeyResolver {
     /// whatever the key cache's lifetime: converting a value to or from its stored text form
     /// then reads no key material.
     encodings: Mutex<HashMap<Binding, ValueEncodings>>,
+    /// Raised by every invalidation: a key loaded while an invalidation ran is returned to its
+    /// caller but not cached, so a load that read the status before a revocation cannot put the
+    /// old key back.
+    generation: AtomicU64,
 }
 
 /// The blind-index keys of one key version, from its fully resolved keys or loaded alone.
@@ -920,6 +924,7 @@ impl KeyResolver {
             own_encapsulation: TtlCache::new(ttl_ms),
             blind_index_only: TtlCache::new(ttl_ms),
             encodings: Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -948,6 +953,7 @@ impl KeyResolver {
     /// Drops one binding from the cache (on rotation, status change, or revocation), including
     /// its cached wire keys.
     pub fn invalidate(&self, binding: &Binding) {
+        self.bump();
         self.cache().remove(binding);
         self.own_authentication.remove(binding);
         self.own_encryption.remove(binding);
@@ -963,6 +969,7 @@ impl KeyResolver {
         let hit = |b: &Binding| {
             b.key_label == key_label && org_id.is_none_or(|o| b.org_id.as_deref() == Some(o))
         };
+        self.bump();
         self.cache().retain(|b, _| !hit(b));
         self.own_authentication.retain(|b, _| !hit(b));
         self.own_encryption.retain(|b, _| !hit(b));
@@ -973,6 +980,7 @@ impl KeyResolver {
 
     /// Drops every cached key.
     pub fn clear(&self) {
+        self.bump();
         self.cache().clear();
         self.own_authentication.clear();
         self.own_encryption.clear();
@@ -982,18 +990,36 @@ impl KeyResolver {
         self.encodings_map().clear();
     }
 
+    /// Marks an invalidation (see `generation`).
+    pub(crate) fn bump(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The current invalidation generation, read before a load.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Whether no invalidation ran since `generation` was read: only then is a loaded key cached.
+    pub(crate) fn unchanged_since(&self, generation: u64) -> bool {
+        self.generation() == generation
+    }
+
     /// This deployment's signature or MAC key for a binding, cached (wire envelopes).
     pub async fn cached_authentication(
         &self,
         binding: &Binding,
     ) -> CoreResult<Arc<AuthenticationKey>> {
         let now = self.clock.now_epoch_ms();
+        let generation = self.generation();
         if let Some(k) = self.own_authentication.get(binding, now) {
             return Ok(k);
         }
         let k = Arc::new(self.own_authentication(binding).await?);
-        self.own_authentication
-            .insert(binding.clone(), k.clone(), now);
+        if self.unchanged_since(generation) {
+            self.own_authentication
+                .insert(binding.clone(), k.clone(), now);
+        }
         Ok(k)
     }
 
@@ -1005,6 +1031,7 @@ impl KeyResolver {
         binding: &Binding,
     ) -> CoreResult<Arc<AuthenticationKey>> {
         let now = self.clock.now_epoch_ms();
+        let generation = self.generation();
         if let Some(k) = self
             .own_authentication
             .get(binding, now)
@@ -1019,8 +1046,10 @@ impl KeyResolver {
             .map_err(store)?
             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
         let k = Arc::new(self.authentication_with(rec, false).await?);
-        self.own_verification
-            .insert(binding.clone(), k.clone(), now);
+        if self.unchanged_since(generation) {
+            self.own_verification
+                .insert(binding.clone(), k.clone(), now);
+        }
         Ok(k)
     }
 
@@ -1029,6 +1058,7 @@ impl KeyResolver {
     /// encrypts and decrypts. A cached key that can also decrypt is used as it is.
     pub async fn cached_encapsulation(&self, binding: &Binding) -> CoreResult<Arc<EncryptionKey>> {
         let now = self.clock.now_epoch_ms();
+        let generation = self.generation();
         if let Some(k) = self
             .own_encryption
             .get(binding, now)
@@ -1043,19 +1073,24 @@ impl KeyResolver {
             .map_err(store)?
             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
         let k = Arc::new(self.encryption_with(rec, false).await?);
-        self.own_encapsulation
-            .insert(binding.clone(), k.clone(), now);
+        if self.unchanged_since(generation) {
+            self.own_encapsulation
+                .insert(binding.clone(), k.clone(), now);
+        }
         Ok(k)
     }
 
     /// This deployment's encryption key for a binding, cached (wire envelopes).
     pub async fn cached_encryption(&self, binding: &Binding) -> CoreResult<Arc<EncryptionKey>> {
         let now = self.clock.now_epoch_ms();
+        let generation = self.generation();
         if let Some(k) = self.own_encryption.get(binding, now) {
             return Ok(k);
         }
         let k = Arc::new(self.own_encryption(binding).await?);
-        self.own_encryption.insert(binding.clone(), k.clone(), now);
+        if self.unchanged_since(generation) {
+            self.own_encryption.insert(binding.clone(), k.clone(), now);
+        }
         Ok(k)
     }
 
@@ -1147,6 +1182,7 @@ impl KeyResolver {
     /// keys are not loaded.
     pub async fn resolve_blind_index(&self, binding: &Binding) -> CoreResult<BlindIndexKeys> {
         let now = self.clock.now_epoch_ms();
+        let generation = self.generation();
         if let Some(keys) = self.cached(binding, now, false, false) {
             return Ok(BlindIndexKeys::Resolved(keys));
         }
@@ -1155,8 +1191,10 @@ impl KeyResolver {
         }
         let (keys, encoding) = self.load_blind_index(binding).await?;
         let found = BlindIndexKeys::Only(Arc::new(keys), encoding);
-        self.blind_index_only
-            .insert(binding.clone(), found.clone(), now);
+        if self.unchanged_since(generation) {
+            self.blind_index_only
+                .insert(binding.clone(), found.clone(), now);
+        }
         Ok(found)
     }
 
@@ -1198,7 +1236,11 @@ impl KeyResolver {
         // over: protecting never loads it.
         let (_, had_sign) = self.cached_abilities(binding, now);
         let to_sign = to_sign || (to_open && had_sign);
+        let generation = self.generation();
         let keys = Arc::new(self.load(binding, to_open, to_sign).await?);
+        if !self.unchanged_since(generation) {
+            return Ok(keys);
+        }
         let can_open = to_open || matches!(keys.encryption.mode, EncryptionMode::Symmetric(_));
         let can_sign = to_sign || keys.authentication.secret.is_some();
         self.cache().insert(
@@ -1720,7 +1762,7 @@ impl AsyncEngine {
     }
 
     /// Runs the key change check when it is due.
-    async fn check_key_changes(&self) {
+    pub(crate) async fn check_key_changes(&self) {
         let Some(c) = &self.change_check else {
             return;
         };
@@ -1835,6 +1877,7 @@ impl AsyncEngine {
             channel.as_str(),
         );
         let now = self.clock.now_epoch_ms();
+        let generation = self.resolver.generation();
         let p = match self.wire_cache.policies.get(&key, now) {
             Some(p) => p,
             None => {
@@ -1844,7 +1887,9 @@ impl AsyncEngine {
                     .await
                     .map_err(store)?
                     .ok_or(CryptoError::new(Reason::PolicyNotFound))?;
-                self.wire_cache.policies.insert(key, p.clone(), now);
+                if self.resolver.unchanged_since(generation) {
+                    self.wire_cache.policies.insert(key, p.clone(), now);
+                }
                 p
             }
         };
@@ -1866,6 +1911,7 @@ impl AsyncEngine {
     ) -> CoreResult<Arc<EncryptionKey>> {
         let ports = self.wire_ports()?;
         let now = self.clock.now_epoch_ms();
+        let generation = self.resolver.generation();
         let not_found = || CryptoError::new(Reason::KeyNotFound);
         let vkey = (cp_id.to_owned(), label.to_owned());
         let version = match self.wire_cache.current_encryption.get(&vkey, now) {
@@ -1877,7 +1923,9 @@ impl AsyncEngine {
                     .await
                     .map_err(store)?
                     .ok_or_else(not_found)?;
-                self.wire_cache.current_encryption.insert(vkey, v, now);
+                if self.resolver.unchanged_since(generation) {
+                    self.wire_cache.current_encryption.insert(vkey, v, now);
+                }
                 v
             }
         };
@@ -1892,13 +1940,16 @@ impl AsyncEngine {
             .map_err(store)?
             .ok_or_else(not_found)?;
         let k = Arc::new(self.resolver.encryption_from(rec).await?);
-        self.wire_cache.encryption.insert(kkey, k.clone(), now);
+        if self.resolver.unchanged_since(generation) {
+            self.wire_cache.encryption.insert(kkey, k.clone(), now);
+        }
         Ok(k)
     }
 
     async fn counterparty_by_id(&self, cp_id: &str) -> CoreResult<Counterparty> {
         let ports = self.wire_ports()?;
         let now = self.clock.now_epoch_ms();
+        let generation = self.resolver.generation();
         if let Some(cp) = self.wire_cache.by_id.get(&cp_id.to_owned(), now) {
             return Ok(cp);
         }
@@ -1908,9 +1959,11 @@ impl AsyncEngine {
             .await
             .map_err(store)?
             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
-        self.wire_cache
-            .by_id
-            .insert(cp_id.to_owned(), cp.clone(), now);
+        if self.resolver.unchanged_since(generation) {
+            self.wire_cache
+                .by_id
+                .insert(cp_id.to_owned(), cp.clone(), now);
+        }
         Ok(cp)
     }
 
@@ -1994,6 +2047,7 @@ impl AsyncEngine {
             } else {
                 let key = (rx.org_id.clone(), h.sender_org_id.clone());
                 let now = self.clock.now_epoch_ms();
+                let generation = self.resolver.generation();
                 let cp = match self.wire_cache.by_partner_org.get(&key, now) {
                     Some(cp) => cp,
                     None => {
@@ -2003,7 +2057,9 @@ impl AsyncEngine {
                             .await
                             .map_err(store)?
                             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
-                        self.wire_cache.by_partner_org.insert(key, cp.clone(), now);
+                        if self.resolver.unchanged_since(generation) {
+                            self.wire_cache.by_partner_org.insert(key, cp.clone(), now);
+                        }
                         cp
                     }
                 };
@@ -2027,6 +2083,7 @@ impl AsyncEngine {
                         h.signer_key_version,
                     );
                     let now = self.clock.now_epoch_ms();
+                    let generation = self.resolver.generation();
                     match self.wire_cache.signature.get(&key, now) {
                         Some(k) => k,
                         None => {
@@ -2037,7 +2094,9 @@ impl AsyncEngine {
                                 .map_err(store)?
                                 .ok_or(CryptoError::new(Reason::KeyNotFound))?;
                             let k = Arc::new(self.resolver.authentication_from(rec).await?);
-                            self.wire_cache.signature.insert(key, k.clone(), now);
+                            if self.resolver.unchanged_since(generation) {
+                                self.wire_cache.signature.insert(key, k.clone(), now);
+                            }
                             k
                         }
                     }
@@ -2168,6 +2227,7 @@ impl AsyncEngine {
     /// key-cache lifetime.
     pub fn invalidate_counterparty(&self, counterparty_id: &str) {
         let c = &self.wire_cache;
+        self.resolver.bump();
         c.by_partner_org
             .retain(|_, cp| cp.counterparty_id != counterparty_id);
         c.by_id.remove(&counterparty_id.to_owned());
@@ -2182,6 +2242,7 @@ impl AsyncEngine {
     /// Drops every cached counterparty record, partner key, and wire policy.
     pub fn clear_wire_cache(&self) {
         let c = &self.wire_cache;
+        self.resolver.bump();
         c.by_partner_org.clear();
         c.by_id.clear();
         c.policies.clear();
@@ -3130,12 +3191,16 @@ impl AsyncEngine {
         k: &SubjectCacheKey,
         rec: &WrappedSubjectKey,
         cipher: &str,
+        generation: u64,
     ) -> CoreResult<SubjectKey> {
         let key = SubjectKey {
             id: rec.subject_key_id.clone(),
             key: Arc::new(self.unwrap_subject_key(rec, cipher).await?),
         };
-        self.cache_subject_key(k.clone(), key.clone());
+        // Not cached when keys were dropped meanwhile (an erasure or a key change).
+        if self.resolver.unchanged_since(generation) {
+            self.cache_subject_key(k.clone(), key.clone());
+        }
         Ok(key)
     }
 
@@ -3147,6 +3212,7 @@ impl AsyncEngine {
         data_subject_id: &str,
         cipher: &str,
     ) -> CoreResult<SubjectKey> {
+        let generation = self.resolver.generation();
         let k: SubjectCacheKey = (
             current.org_id.clone(),
             data_subject_id.to_owned(),
@@ -3154,7 +3220,7 @@ impl AsyncEngine {
         );
         match self.subject_key_source(&k).await {
             Ok(Ok(key)) => return Ok(key),
-            Ok(Err(rec)) => return self.unwrap_and_cache(&k, &rec, cipher).await,
+            Ok(Err(rec)) => return self.unwrap_and_cache(&k, &rec, cipher, generation).await,
             Err(e) if e.reason() == Reason::KeyNotFound => {}
             Err(e) => return Err(e),
         }
@@ -3210,14 +3276,16 @@ impl AsyncEngine {
             // A concurrent writer created the subject's key first; use that one.
             return match self.subject_key_source(&k).await? {
                 Ok(key) => Ok(key),
-                Err(rec) => self.unwrap_and_cache(&k, &rec, cipher).await,
+                Err(rec) => self.unwrap_and_cache(&k, &rec, cipher, generation).await,
             };
         }
         let key = SubjectKey {
             id: subject_key_id,
             key: Arc::new(generated.handle),
         };
-        self.cache_subject_key(k, key.clone());
+        if self.resolver.unchanged_since(generation) {
+            self.cache_subject_key(k, key.clone());
+        }
         Ok(key)
     }
 
@@ -3266,6 +3334,7 @@ impl AsyncEngine {
         self.check_key_changes().await;
         let result = async {
             let policy = self.subject_policy(ctx, data_subject_id).await?;
+            let generation = self.resolver.generation();
             // Verify first; only then obtain (unwrap) the subject key.
             let (keys, k, source, verified) = self
                 .verify_subject_value(&policy, ctx, value, data_subject_id)
@@ -3276,7 +3345,7 @@ impl AsyncEngine {
             let key = match source {
                 Ok(key) => key.key,
                 Err(rec) => {
-                    self.unwrap_and_cache(&k, &rec, &keys.encryption.cipher)
+                    self.unwrap_and_cache(&k, &rec, &keys.encryption.cipher, generation)
                         .await?
                         .key
                 }
@@ -3408,6 +3477,7 @@ impl AsyncEngine {
                     .await
                     .map_err(store)?;
             }
+            self.resolver.bump();
             self.subject_cache()
                 .retain(|(o, s, _), _| !(o.as_deref() == org_id && s == data_subject_id));
             Ok(ErasureOutcome::Executed { deleted })

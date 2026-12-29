@@ -199,6 +199,10 @@ impl Engine {
             if size == 0 || size > MAX_CHUNK_SIZE {
                 return fail(Reason::InvalidInput);
             }
+            block_on(async {
+                self.inner.check_key_changes().await;
+                Ok::<(), CryptoError>(())
+            })?;
             let binding = block_on(self.inner.current(org_id, key_label))?;
             let keys = block_on(self.inner.resolver.resolve(&binding))?;
             let file_id = self.new_file_id()?;
@@ -288,6 +292,10 @@ impl Engine {
             return fail(Reason::ValueMalformed);
         }
         let footer = reader.read_at(footer_at, flen).map_err(io)?;
+        block_on(async {
+            self.inner.check_key_changes().await;
+            Ok::<(), CryptoError>(())
+        })?;
         let keys = block_on(self.inner.resolver.resolve_for_open(&header.binding))?;
         Ok(Located {
             keys,

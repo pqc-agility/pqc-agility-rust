@@ -41,6 +41,7 @@ struct Setup {
     engine: Engine,
     store: Arc<MemoryStore>,
     chain: Arc<ProviderChain>,
+    clock: Arc<ManualClock>,
 }
 
 fn setup(ds: &str, kem: Option<&str>) -> Setup {
@@ -59,13 +60,14 @@ fn setup(ds: &str, kem: Option<&str>) -> Setup {
         store.clone(),
         store.clone(),
         store.clone(),
-        clock,
+        clock.clone(),
         300,
     );
     let s = Setup {
         engine,
         store,
         chain,
+        clock,
     };
     s.provision(1, ds, kem);
     s
@@ -356,6 +358,31 @@ fn rotation_and_revocation() {
     assert_eq!(
         reason(s.open(&old, FileVerification::WholeFile)),
         Reason::KeyStatusNotUsable
+    );
+}
+
+#[test]
+fn a_revocation_reaches_file_operations_at_the_next_key_change_check() {
+    let mut s = setup("HMAC-SHA512", None);
+    s.engine = s.engine.with_key_change_check(30);
+    let t0 = s.clock.0.load(Ordering::SeqCst);
+    let old = s.protect(&data(100), 64);
+    // Revoked elsewhere, 10 seconds later: the cached key serves until the check is due.
+    s.store
+        .set_status_at(&b(1), KeyStatus::CompromisedRevoked, t0 + 10_000);
+    s.clock.0.store(t0 + 20_000, Ordering::SeqCst);
+    assert!(s.open(&old, FileVerification::WholeFile).is_ok());
+    s.clock.0.store(t0 + 30_000, Ordering::SeqCst);
+    assert_eq!(
+        reason(s.open(&old, FileVerification::WholeFile)),
+        Reason::KeyStatusNotUsable,
+        "opening a file runs the check"
+    );
+    assert!(
+        s.engine
+            .protect_file(&data(10)[..], Vec::new(), DOCS, Some(ORG), Some(64))
+            .is_err(),
+        "no usable version is left to protect with"
     );
 }
 

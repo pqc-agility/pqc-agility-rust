@@ -467,6 +467,94 @@ fn a_store_without_key_changes_is_counted_and_does_not_fail_the_operation() {
 }
 
 #[test]
+fn a_key_loaded_while_the_keys_are_dropped_is_not_cached() {
+    // The keys are dropped while a load is under way (as when a revocation is announced): that
+    // call may still use what it loaded, but it must not cache it.
+    struct Racing {
+        store: Arc<MemoryStore>,
+        engine: std::sync::OnceLock<Arc<Engine>>,
+        armed: std::sync::atomic::AtomicBool,
+    }
+    impl pqc_agility_core::engine::KeyMetadataRepository for Racing {
+        fn current_version(
+            &self,
+            org_id: Option<&str>,
+            key_label: &str,
+        ) -> pqc_agility_core::engine::StoreResult<Option<u32>> {
+            self.store.current_version(org_id, key_label)
+        }
+        fn usable_versions(
+            &self,
+            org_id: Option<&str>,
+            key_label: &str,
+        ) -> pqc_agility_core::engine::StoreResult<Vec<u32>> {
+            self.store.usable_versions(org_id, key_label)
+        }
+        fn encryption_key(
+            &self,
+            b: &Binding,
+        ) -> pqc_agility_core::engine::StoreResult<Option<EncryptionKeyRecord>> {
+            let r = self.store.encryption_key(b);
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.engine.get().unwrap().invalidate_keys(None, None);
+            }
+            r
+        }
+        fn signature_key(
+            &self,
+            b: &Binding,
+        ) -> pqc_agility_core::engine::StoreResult<Option<SignatureKeyRecord>> {
+            self.store.signature_key(b)
+        }
+        fn blind_index_key(
+            &self,
+            b: &Binding,
+        ) -> pqc_agility_core::engine::StoreResult<
+            Option<pqc_agility_core::engine::BlindIndexKeyRecord>,
+        > {
+            self.store.blind_index_key(b)
+        }
+    }
+    let s = setup();
+    let racing = Arc::new(Racing {
+        store: s.store.clone(),
+        engine: std::sync::OnceLock::new(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let engine = Arc::new(Engine::new(
+        SERVICE,
+        s.chain.clone(),
+        racing.clone(),
+        s.store.clone(),
+        s.store.clone(),
+        s.clock.clone(),
+        300,
+    ));
+    let _ = racing.engine.set(engine.clone());
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("HMAC-SHA512", None, true),
+        )
+        .unwrap();
+    racing.armed.store(true, Ordering::SeqCst);
+    let v = engine
+        .protect_field(&ctx("email"), b"bob@example.com", Some(ORG))
+        .unwrap();
+    // Revoked with no further invalidation: only a key that was not cached sees it.
+    s.store
+        .set_status(&binding("customer-pii", 1), KeyStatus::CompromisedRevoked);
+    assert_eq!(
+        reason(engine.open_field(&ctx("email"), &v)),
+        Reason::KeyStatusNotUsable,
+        "the key loaded during the invalidation was not cached"
+    );
+}
+
+#[test]
 fn rotation_cache_and_status() {
     let s = setup();
     s.store

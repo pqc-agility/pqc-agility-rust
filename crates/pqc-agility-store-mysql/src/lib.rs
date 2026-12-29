@@ -471,13 +471,16 @@ impl Sql {
                  JOIN {k}.crypto_algorithm_registry ba ON ba.algorithm_id = b.blind_index_algorithm_id \
                  WHERE b.org_id <=> ? AND b.key_label = ? AND b.key_version = ?"
             ),
-            // Rows whose status or other metadata changed (the key change check); key tables are
-            // small, so no index on the update time is needed.
+            // Rows added, or whose status or other metadata changed (the key change check); a row
+            // changed by hand without setting last_updated_datetime_epoch is not seen. Key tables
+            // are small, so no index on the update time is needed.
             key_changes: format!(
-                "SELECT DISTINCT org_id, key_label FROM (SELECT org_id, key_label FROM {k}.message_encryption_keys WHERE last_updated_datetime_epoch >= ? UNION SELECT org_id, key_label FROM {k}.message_digital_signature_keys WHERE last_updated_datetime_epoch >= ? UNION SELECT org_id, key_label FROM {k}.message_blind_index_keys WHERE last_updated_datetime_epoch >= ?) c"
+                "SELECT DISTINCT org_id, key_label FROM (SELECT org_id, key_label FROM {k}.message_encryption_keys WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= ? UNION SELECT org_id, key_label FROM {k}.message_digital_signature_keys WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= ? UNION SELECT org_id, key_label FROM {k}.message_blind_index_keys WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= ?) c"
             ),
             cp_changes: format!(
-                "SELECT counterparty_id FROM {k}.counterparties WHERE last_updated_datetime_epoch >= ?"
+                "SELECT DISTINCT counterparty_id FROM (SELECT counterparty_id FROM {k}.counterparties WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= ? \
+                 UNION SELECT counterparty_id FROM {k}.message_encryption_keys WHERE counterparty_id IS NOT NULL AND COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= ? \
+                 UNION SELECT counterparty_id FROM {k}.message_digital_signature_keys WHERE counterparty_id IS NOT NULL AND COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= ?) c"
             ),
             current_version: format!(
                 "SELECT MAX(key_version) FROM {k}.message_encryption_keys \
@@ -968,7 +971,10 @@ impl KeyMetadataRepository for MySqlStore {
             )
             .map_err(db)?;
         let counterparties: Vec<String> = c
-            .exec(&self.sql.cp_changes, (since_epoch_ms,))
+            .exec(
+                &self.sql.cp_changes,
+                (since_epoch_ms, since_epoch_ms, since_epoch_ms),
+            )
             .map_err(db)?;
         Ok(KeyChanges {
             labels,

@@ -40,6 +40,10 @@ What to check when updating:
   engines within about one interval instead of the key cache's lifetime
   (`cache.key_ttl_seconds`, default 300). There is no background thread. A check that fails is
   counted (operation `key_change_check`) and does not fail the call.
+  The check covers every operation, files included; it reports new key versions (your own and
+  partners') as well as status changes; and a key loaded while keys are being dropped is used for
+  that call but not cached. It does not report erasures made by another service, nor rows changed
+  by hand in SQL without setting `last_updated_datetime_epoch`.
 - TLS client certificates for the databases: `<prefix>_CLIENT_CERT_FILE` and
   `<prefix>_CLIENT_KEY_FILE` (PEM, both or neither) for PostgreSQL and MySQL. With PostgreSQL's
   `cert` authentication, the password may then be left empty.

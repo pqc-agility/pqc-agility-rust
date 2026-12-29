@@ -675,6 +675,32 @@ fn counterparties_and_tampered_audit_chain() {
         &who,
     )
     .unwrap();
+    // A partner's new key version (an added row) reaches the key change check.
+    let before_v2 = now_ms();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let kem2 = AwsLcProvider::new()
+        .unwrap()
+        .generate_key("ML-KEM-768")
+        .unwrap()
+        .public;
+    p.import_counterparty_keys(
+        &CounterpartyKeyImport {
+            counterparty_id: cp.clone(),
+            key_label: "partner-inbound".into(),
+            key_version: 2,
+            encryption: Some(("AES-256-CTR".into(), "ML-KEM-768".into(), kem2)),
+            signature: None,
+        },
+        &who,
+    )
+    .unwrap();
+    assert!(
+        e.rt.key_changes_since(before_v2)
+            .unwrap()
+            .counterparties
+            .contains(&cp),
+        "a partner's new key version is reported to the key change check"
+    );
     use pqc_agility_core::engine::CounterpartyRepository;
     let rec = CounterpartyRepository::encryption_key(&*e.rt, &cp, "partner-inbound", 1)
         .unwrap()

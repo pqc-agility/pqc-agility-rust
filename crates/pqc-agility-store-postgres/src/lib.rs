@@ -253,13 +253,16 @@ impl Sql {
                  JOIN {k}.crypto_algorithm_registry ba ON ba.algorithm_id = b.blind_index_algorithm_id \
                  WHERE b.org_id IS NOT DISTINCT FROM $1 AND b.key_label = $2 AND b.key_version = $3"
             ),
-            // Rows whose status or other metadata changed (the key change check); key tables are
-            // small, so no index on the update time is needed.
+            // Rows added, or whose status or other metadata changed (the key change check); a row
+            // changed by hand without setting last_updated_datetime_epoch is not seen. Key tables
+            // are small, so no index on the update time is needed.
             key_changes: format!(
-                "SELECT DISTINCT org_id::text, key_label FROM (SELECT org_id, key_label FROM {k}.message_encryption_keys WHERE last_updated_datetime_epoch >= $1 UNION SELECT org_id, key_label FROM {k}.message_digital_signature_keys WHERE last_updated_datetime_epoch >= $1 UNION SELECT org_id, key_label FROM {k}.message_blind_index_keys WHERE last_updated_datetime_epoch >= $1) c"
+                "SELECT DISTINCT org_id::text, key_label FROM (SELECT org_id, key_label FROM {k}.message_encryption_keys WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= $1 UNION SELECT org_id, key_label FROM {k}.message_digital_signature_keys WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= $1 UNION SELECT org_id, key_label FROM {k}.message_blind_index_keys WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= $1) c"
             ),
             cp_changes: format!(
-                "SELECT counterparty_id::text FROM {k}.counterparties WHERE last_updated_datetime_epoch >= $1"
+                "SELECT DISTINCT counterparty_id::text FROM (SELECT counterparty_id FROM {k}.counterparties WHERE COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= $1 \
+                 UNION SELECT counterparty_id FROM {k}.message_encryption_keys WHERE counterparty_id IS NOT NULL AND COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= $1 \
+                 UNION SELECT counterparty_id FROM {k}.message_digital_signature_keys WHERE counterparty_id IS NOT NULL AND COALESCE(last_updated_datetime_epoch, created_datetime_epoch) >= $1) c"
             ),
             current_version: format!(
                 "SELECT MAX(key_version) FROM {k}.message_encryption_keys \
