@@ -3646,6 +3646,17 @@ impl AsyncEngine {
     /// Other processes drop cached keys within the key-cache lifetime. Retention constraints are
     /// not consulted here; deployments with retention use the erasure service, which applies them
     /// per label.
+    ///
+    /// A key that is held, or whose data subject has an open legal hold record, is never deleted
+    /// (the store checks again on the locked row); only the labels whose keys were deleted get a
+    /// tombstone.
+    ///
+    /// Deprecated: it records no erasure event, so the erasure is not in the hash-chained
+    /// history, and retention constraints are not applied.
+    #[deprecated(
+        since = "0.1.0-beta.14",
+        note = "use pqc_agility::Erasure::request_erasure, which applies retention and legal hold records and records chained erasure events; removed before 1.0"
+    )]
     pub async fn erase_data_subject(
         &self,
         org_id: Option<&str>,
@@ -3676,7 +3687,21 @@ impl AsyncEngine {
                 .delete(org_id, data_subject_id, None, &counter_id)
                 .await
                 .map_err(store)?;
+            // A hold placed meanwhile, or an open hold record, keeps some keys: only the labels
+            // whose keys are gone get a tombstone.
+            let remaining = if usize::try_from(deleted).ok() == Some(keys.len()) {
+                Vec::new()
+            } else {
+                ports
+                    .keys
+                    .find_for_subject(org_id, data_subject_id)
+                    .await
+                    .map_err(store)?
+            };
             for label in keys.iter().map(|k| k.key_label.as_str()) {
+                if remaining.iter().any(|r| r.key_label == label) {
+                    continue;
+                }
                 let id = self.new_uuid_v7()?;
                 ports
                     .keys
@@ -3687,6 +3712,14 @@ impl AsyncEngine {
             self.resolver.bump();
             self.subject_cache()
                 .retain(|(o, s, _), _| !(o.as_deref() == org_id && s == data_subject_id));
+            if !remaining.is_empty() {
+                ports
+                    .keys
+                    .mark_erasure_deferred(org_id, data_subject_id)
+                    .await
+                    .map_err(store)?;
+                return Ok(ErasureOutcome::DeferredLegalHold);
+            }
             Ok(ErasureOutcome::Executed { deleted })
         }
         .await;
@@ -3695,6 +3728,13 @@ impl AsyncEngine {
 
     /// Lifts the erasure tombstone of a label so the identifier can receive a new subject key (an
     /// explicit application decision, e.g. a returning customer keeping the same identifier).
+    ///
+    /// Deprecated: it records no erasure event, so the reinstatement is not in the hash-chained
+    /// history.
+    #[deprecated(
+        since = "0.1.0-beta.14",
+        note = "use pqc_agility::Erasure::reinstate, which records a chained erasure event; removed before 1.0"
+    )]
     pub async fn reinstate_data_subject(
         &self,
         org_id: Option<&str>,
@@ -4190,6 +4230,11 @@ impl Engine {
     }
 
     /// See [`AsyncEngine::erase_data_subject`].
+    #[deprecated(
+        since = "0.1.0-beta.14",
+        note = "use pqc_agility::Erasure::request_erasure, which applies retention and legal hold records and records chained erasure events; removed before 1.0"
+    )]
+    #[allow(deprecated)] // the wrapper of a deprecated method
     pub fn erase_data_subject(
         &self,
         org_id: Option<&str>,
@@ -4199,6 +4244,11 @@ impl Engine {
     }
 
     /// See [`AsyncEngine::reinstate_data_subject`].
+    #[deprecated(
+        since = "0.1.0-beta.14",
+        note = "use pqc_agility::Erasure::reinstate, which records a chained erasure event; removed before 1.0"
+    )]
+    #[allow(deprecated)] // the wrapper of a deprecated method
     pub fn reinstate_data_subject(
         &self,
         org_id: Option<&str>,

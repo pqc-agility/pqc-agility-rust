@@ -203,9 +203,12 @@ impl Erasure {
         both!(self, s => s.reinstate(org_id, data_subject_id, key_label, actor))
     }
 
-    /// Verifies the erasure event chain (`ERASURE_EVENT:v1`): fails if an event was changed,
-    /// removed, or inserted outside the library. Events written before the upgrade that added
-    /// the chain are counted, not checked.
+    /// Verifies the erasure event chain (`ERASURE_EVENT:v1`): fails if an event was changed or
+    /// inserted outside the library, if an event in the chain or the head is missing, or if the
+    /// events written before the chain began (no hashes; counted, not checked) changed in number
+    /// or gained a later one. Removing the newest events and setting the head back to match is
+    /// not visible from the database alone: keep the returned `last_row_hash` and `events`
+    /// elsewhere and compare them at the next verification.
     pub fn verify_event_chain(&self) -> ProvisioningResult<EventChainReport> {
         both!(self, s => s.verify_event_chain())
     }
@@ -217,8 +220,16 @@ impl Erasure {
     /// replays nothing if it fails: the events must be the library's. The events and hold
     /// records live in `security_keys`, which is backed up separately; restore it first if it
     /// was lost too. Safe to repeat.
-    pub fn replay_erasure_events(&self, since_epoch_ms: u64) -> ProvisioningResult<ReplayReport> {
+    ///
+    /// `since_epoch_ms` is Unix milliseconds, not later than now (`invalid_request` otherwise).
+    /// A key created after its erasure event is kept. Each data subject whose keys changed gets
+    /// a `replayed` erasure event recorded under `actor`.
+    pub fn replay_erasure_events(
+        &self,
+        since_epoch_ms: u64,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<ReplayReport> {
         self.verify_event_chain()?;
-        both!(self, s => s.replay_erasure_events(since_epoch_ms))
+        both!(self, s => s.replay_erasure_events(since_epoch_ms, actor))
     }
 }

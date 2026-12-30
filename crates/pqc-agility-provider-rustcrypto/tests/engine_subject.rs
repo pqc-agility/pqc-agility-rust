@@ -211,6 +211,7 @@ fn subject_identifier_is_bound() {
     );
 }
 
+#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
 fn erasure_and_cache_lifetime() {
     let s = setup();
@@ -287,6 +288,7 @@ fn erasure_and_cache_lifetime() {
     );
 }
 
+#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
 fn legal_hold_defers_erasure() {
     let s = setup();
@@ -523,6 +525,7 @@ fn as_v1(s: &Setup, e: &Engine, v2: &ProtectedValue, row: &str, subject: &str) -
     }
 }
 
+#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
 fn count_subject_values_by_format() {
     let s = setup();

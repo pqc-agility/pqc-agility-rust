@@ -94,6 +94,7 @@ fn ctx(column: &str, row: &str) -> FieldContext {
     }
 }
 
+#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
 fn failures_are_recorded_under_the_callers_correlation_id() {
     let (store, chain) = setup();

@@ -92,7 +92,7 @@ impl From<CryptoError> for FfiError {
             // a cryptographic failure says only its reason.
             message: match e.store_detail() {
                 Some(d) => d.to_string(),
-                None => format!("operation failed: {}", e.reason().as_str()),
+                None => e.reason().describe().to_owned(),
             },
             correlation_id: e.correlation_id(),
         }
@@ -564,7 +564,7 @@ pub mod operations {
             &["actor", "org_id", "data_subject_id", "key_label"],
         ),
         ("verify_event_chain", &[]),
-        ("replay_erasure_events", &["since_epoch_ms"]),
+        ("replay_erasure_events", &["actor", "since_epoch_ms"]),
     ];
     pub(crate) const CORE_FIELDS: &[(&str, &[&str])] = &[
         (

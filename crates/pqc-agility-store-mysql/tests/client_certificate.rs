@@ -56,10 +56,12 @@ fn the_server_accepts_the_client_certificate_and_refuses_a_connection_without_it
         "pqca_mtls@%"
     );
     assert!(select_user(&config(&dir, port, None)).is_err());
-    assert_eq!(
-        select_user(&config(&dir, port, Some(("client.crt", "missing.key"))))
-            .err()
-            .as_deref(),
-        Some("CLIENT_KEY_FILE unreadable or not a PEM private key")
+    let err = select_user(&config(&dir, port, Some(("client.crt", "missing.key"))))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        err.starts_with("CLIENT_KEY_FILE cannot be read or is not a PEM private key: ")
+            && err.ends_with("missing.key"),
+        "{err}"
     );
 }

@@ -144,6 +144,7 @@ fn ctx() -> FieldContext {
     }
 }
 
+#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
 fn mode_c_with_transit() {
     let Some((addrs, token)) = servers() else {

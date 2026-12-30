@@ -510,6 +510,7 @@ fn concurrent_sequence_advance_accepts_one() {
     );
 }
 
+#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
 fn mode_c_with_role_separation() {
     let e = require_env!();

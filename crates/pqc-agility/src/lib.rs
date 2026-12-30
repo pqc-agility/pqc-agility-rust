@@ -267,6 +267,37 @@ fn clean_name(v: &str, max: usize) -> Option<String> {
     .then(|| v.to_owned())
 }
 
+/// Why an engine cannot read the key change marks at open. Only a missing table or column
+/// points to the schema upgrade; a connection, login or TLS failure keeps its own reason, so a
+/// wrong password is not reported as a missing upgrade.
+fn change_marks_error(e: &StoreError) -> Error {
+    use pqc_agility_core::crypto_core::StoreDetail;
+    use pqc_agility_core::engine::StoreErrorKind;
+    let code = match e.detail() {
+        Some(StoreDetail::Database { code: Some(c), .. }) => Some(c),
+        _ => None,
+    };
+    if code.is_some_and(|c| matches!(c.as_str(), "42P01" | "42S02" | "42703" | "42S22")) {
+        return Error::config(format!(
+            "the key change check cannot read its marks ({}): apply the schema upgrade \
+             upgrades/2026-12-erasure-head.sql, or set cache.key_change_check to \"off\"",
+            e.message()
+        ));
+    }
+    if e.kind() == StoreErrorKind::InvalidInput && code.is_none() {
+        // A store that does not report key changes says what to set.
+        return Error::config(e.message());
+    }
+    Error::new(
+        e.kind().reason().as_str(),
+        format!(
+            "the engine cannot read the database at open ({}): check the connection settings \
+             (host, port, user, password, TLS)",
+            e.message()
+        ),
+    )
+}
+
 impl From<StoreError> for Error {
     fn from(e: StoreError) -> Self {
         Self::new(e.kind().reason().as_str(), e.message())
@@ -1379,11 +1410,7 @@ impl FromConfig for Engine {
         if d.key_change_check {
             // Refuse to open rather than count a failure on every operation.
             if let Err(e) = metadata.change_marks() {
-                return Err(Error::config(format!(
-                    "the key change check cannot read its marks ({}); if the database is \
-                     reachable, apply the schema upgrade upgrades/2026-12-erasure-head.sql",
-                    e.message()
-                )));
+                return Err(change_marks_error(&e));
             }
         }
         let chain_for_engine = chain.clone();

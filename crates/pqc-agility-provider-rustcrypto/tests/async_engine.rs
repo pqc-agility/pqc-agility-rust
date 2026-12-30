@@ -237,6 +237,7 @@ async fn concurrent_tasks_and_interoperability() {
     );
 }
 
+#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mode_c_and_wire_asynchronously() {
     let s = setup();

@@ -87,7 +87,9 @@ pub trait DataSubjectKeyRepository: Send + Sync {
         data_subject_id: &str,
     ) -> StoreResult<u64>;
     /// Deletes a subject's keys (one label, or all) and, if any were deleted, moves the erasure
-    /// counter in the same transaction. `counter_id` is a new identifier (UUIDv7) for the
+    /// counter in the same transaction. A held key, or a key of a subject with an open legal hold
+    /// record, is not deleted: the store checks the flag on the locked row, so a hold placed
+    /// concurrently wins. `counter_id` is a new identifier (UUIDv7) for the
     /// counter's row, used only if the store creates that row (the first deletion).
     fn delete(
         &self,

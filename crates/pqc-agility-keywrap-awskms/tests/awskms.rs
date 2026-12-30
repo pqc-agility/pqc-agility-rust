@@ -92,6 +92,7 @@ fn provision(store: &MemoryStore, chain: &ProviderChain, v: u32, kms_key: &str) 
     store.put_records(enc, sig, None);
 }
 
+#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
 fn mode_c_with_aws_kms() {
     let Some(ep) = endpoint() else {

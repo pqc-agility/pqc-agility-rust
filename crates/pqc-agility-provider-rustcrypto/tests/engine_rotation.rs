@@ -105,6 +105,7 @@ fn run_pass(
     }
 }
 
+#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
 fn rotation_batches() {
     let chain = Arc::new(ProviderChain::new(

@@ -28,8 +28,8 @@ pub use pqc_agility_core::erasure::{
     Deferral, ErasedLabel, ErasureDecision, EventChainReport, HoldRelease, LegalHold, ReplayReport,
 };
 use pqc_agility_core::erasure::{
-    ERASURE_CHAIN, check_optional_label, check_ref, check_subject, deferral_outcome,
-    retention_rule_columns,
+    ERASURE_CHAIN, UNKNOWN_SUBJECT, check_optional_label, check_ref, check_replay_since,
+    check_subject, deferral_outcome, replay_reference, retention_rule_columns,
 };
 use pqc_agility_core::ids::is_canonical_uuid;
 use pqc_agility_core::provisioning::{
@@ -111,13 +111,17 @@ impl PgErasureService {
         if let Some(head) = tx.query_opt(&lock, &[&ERASURE_CHAIN]).map_err(dbe)? {
             return unhex32(&text(&head, 0)?);
         }
-        // A concurrent first writer may insert it too: the unique name keeps one row.
+        // A concurrent first writer may insert it too: the unique name keeps one row. The row
+        // records where the chain begins: the events written before it (no hashes) are counted,
+        // with the newest one's time, and verification requires both to stay as recorded.
         tx.execute(
             &format!(
-                "INSERT INTO {}.data_subject_erasure_chain_head (data_subject_erasure_chain_head_id, chain_name, \
-                 last_erasure_event_id, last_row_hash, updated_datetime) VALUES ($1::text::uuid, $2, NULL, $3, $4) \
+                "INSERT INTO {k}.data_subject_erasure_chain_head (data_subject_erasure_chain_head_id, chain_name, \
+                 last_erasure_event_id, last_row_hash, updated_datetime, unchained_event_count, unchained_until_epoch) \
+                 SELECT $1::text::uuid, $2, NULL, $3, $4, COUNT(*), COALESCE(MAX(event_datetime_epoch), 0) \
+                 FROM {k}.data_subject_erasure_events WHERE row_hash IS NULL \
                  ON CONFLICT (chain_name) DO NOTHING",
-                self.k
+                k = self.k
             ),
             &[&self.uuid()?, &ERASURE_CHAIN, &hex(&GENESIS), &Self::now().0],
         )
@@ -431,6 +435,7 @@ impl PgErasureService {
         let mut tx = conn.client()?.transaction().map_err(dbe)?;
         // The chain head before the subject keys (see lock_chain).
         self.lock_chain(&mut tx)?;
+        self.record_unrecorded_hold(&mut tx, org_id, data_subject_id, actor)?;
         let (now, epoch) = Self::now();
         tx.execute(
             &format!(
@@ -486,6 +491,57 @@ impl PgErasureService {
             legal_hold_id: id,
             keys,
         })
+    }
+
+    /// Keys held with no open hold record (held before 0.1.0-beta.14, or by the deprecated
+    /// `Engine::set_legal_hold`) get a record of their own before another hold is placed, with
+    /// the reason, time and actor of their last update and a `hold_placed` event; from then on
+    /// every held key is explained by a record, so releasing one hold by its identifier never
+    /// releases a hold that has none. Called with the chain head locked.
+    fn record_unrecorded_hold(
+        &self,
+        tx: &mut Transaction<'_>,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        let id = self.uuid()?;
+        let (k, s) = (&self.k, &self.s);
+        let recorded = tx
+            .query_opt(
+                &format!(
+                    "INSERT INTO {k}.data_subject_legal_holds (legal_hold_id, org_id, data_subject_id, hold_reason, \
+                     placed_datetime, placed_datetime_epoch, placed_by_sm_memb_id) \
+                     SELECT $1::text::uuid, dk.org_id, dk.data_subject_id, LEFT(dk.legal_hold_reason, 200), \
+                     COALESCE(dk.last_updated_datetime, dk.created_datetime), \
+                     COALESCE(dk.last_updated_datetime_epoch, dk.created_datetime_epoch), \
+                     COALESCE(dk.last_updated_by_sm_memb_id, dk.created_by_sm_memb_id) \
+                     FROM {s}.data_subject_keys dk WHERE dk.org_id IS NOT DISTINCT FROM $2::text::uuid \
+                     AND dk.data_subject_id = $3::text::uuid AND dk.legal_hold \
+                     AND NOT EXISTS (SELECT 1 FROM {k}.data_subject_legal_holds h \
+                     WHERE h.org_id IS NOT DISTINCT FROM $2::text::uuid AND h.data_subject_id = $3::text::uuid \
+                     AND h.released_datetime IS NULL) \
+                     ORDER BY COALESCE(dk.last_updated_datetime_epoch, dk.created_datetime_epoch) DESC LIMIT 1 \
+                     RETURNING hold_reason"
+                ),
+                &[&id, &org_id, &data_subject_id],
+            )
+            .map_err(dbe)?
+            .map(|r| text(&r, 0))
+            .transpose()?;
+        if let Some(reason) = recorded {
+            self.event_with_hold(
+                tx,
+                org_id,
+                data_subject_id,
+                None,
+                Some(&id),
+                "hold_placed",
+                &reason,
+                actor,
+            )?;
+        }
+        Ok(())
     }
 
     /// Releases legal holds on a data subject: the hold `legal_hold_id`, or every open hold when
@@ -631,6 +687,47 @@ impl PgErasureService {
         let id = self.uuid()?;
         let mut conn = self.pool.get()?;
         let mut tx = conn.client()?.transaction().map_err(dbe)?;
+        // The chain head before the request and the subject keys (see lock_chain).
+        self.lock_chain(&mut tx)?;
+        // The same request again (same subject, scope and reference): the existing request is
+        // returned, and processed again while it is pending, instead of a second one.
+        let existing = tx
+            .query_opt(
+                &format!(
+                    "SELECT request_id::text, status FROM {}.data_subject_erasure_requests \
+                     WHERE org_id IS NOT DISTINCT FROM $1::text::uuid AND data_subject_id = $2::text::uuid \
+                     AND key_label IS NOT DISTINCT FROM $3::text AND request_ref = $4 \
+                     AND status IN ('pending', 'completed') ORDER BY created_datetime_epoch DESC LIMIT 1 FOR UPDATE",
+                    self.k
+                ),
+                &[&org_id, &data_subject_id, &key_label, &request_ref],
+            )
+            .map_err(dbe)?;
+        if let Some(row) = existing {
+            let (request_id, status) = (text(&row, 0)?, text(&row, 1)?);
+            let decision = if status == "pending" {
+                self.process(
+                    &mut tx,
+                    &request_id,
+                    org_id,
+                    data_subject_id,
+                    key_label,
+                    request_ref,
+                    today,
+                    actor,
+                    false,
+                )?
+            } else {
+                ErasureDecision {
+                    request_id,
+                    erased: Vec::new(),
+                    deferred: Vec::new(),
+                    completed: true,
+                }
+            };
+            tx.commit().map_err(dbe)?;
+            return Ok(decision);
+        }
         let (now, epoch) = Self::now();
         tx.execute(
             &format!(
@@ -778,11 +875,70 @@ impl PgErasureService {
             .iter()
             .map(|r| Ok((text(r, 0)?, col::<bool>(r, 1)?)))
             .collect::<ProvisioningResult<Vec<_>>>()?;
+        // An open hold record holds every label of the subject, including keys created after
+        // the hold and flags cleared by other means.
+        let held_by_record = tx
+            .query_opt(
+                &format!(
+                    "SELECT 1 FROM {k}.data_subject_legal_holds WHERE org_id IS NOT DISTINCT FROM $1::text::uuid \
+                     AND data_subject_id = $2::text::uuid AND released_datetime IS NULL LIMIT 1"
+                ),
+                &[&org_id, &data_subject_id],
+            )
+            .map_err(dbe)?
+            .is_some();
         // A label named in the request is erased (tombstoned) even if it holds no key yet.
         if let Some(l) = scope
             && labels.is_empty()
         {
             labels.push((l.to_owned(), false));
+        }
+        if held_by_record {
+            for (_, held) in &mut labels {
+                *held = true;
+            }
+        }
+        // A request for every label of a subject the library knows nothing about (no keys, no
+        // tombstones): nothing to erase, so the request is closed as cancelled and reported as
+        // not completed, rather than as an erasure that happened.
+        if scope.is_none() && labels.is_empty() {
+            let known = tx
+                .query_opt(
+                    &format!(
+                        "SELECT 1 FROM {k}.data_subject_tombstones WHERE org_id IS NOT DISTINCT FROM $1::text::uuid \
+                         AND data_subject_id = $2::text::uuid LIMIT 1"
+                    ),
+                    &[&org_id, &data_subject_id],
+                )
+                .map_err(dbe)?
+                .is_some();
+            if !known {
+                let (now, epoch) = Self::now();
+                tx.execute(
+                    &format!(
+                        "UPDATE {k}.data_subject_erasure_requests SET status = 'cancelled', record_version = record_version + 1, \
+                         last_updated_datetime = $1, last_updated_datetime_epoch = $2::bigint, last_updated_by_sm_memb_id = $3::text::uuid \
+                         WHERE request_id = $4::text::uuid"
+                    ),
+                    &[&now, &epoch, &actor.actor_id, &request_id],
+                )
+                .map_err(dbe)?;
+                self.event(
+                    tx,
+                    org_id,
+                    data_subject_id,
+                    None,
+                    "cancelled",
+                    UNKNOWN_SUBJECT,
+                    actor,
+                )?;
+                return Ok(ErasureDecision {
+                    request_id: request_id.to_owned(),
+                    erased: Vec::new(),
+                    deferred: Vec::new(),
+                    completed: false,
+                });
+            }
         }
         let rows = tx
             .query(
@@ -963,6 +1119,8 @@ impl PgErasureService {
         let k = &self.k;
         let mut conn = self.pool.get()?;
         let mut tx = conn.client()?.transaction().map_err(dbe)?;
+        // The chain head before the request (see lock_chain), as process_due does.
+        self.lock_chain(&mut tx)?;
         let row = tx
             .query_opt(
                 &format!(
@@ -1019,6 +1177,8 @@ impl PgErasureService {
         check_subject(org_id, data_subject_id)?;
         let mut conn = self.pool.get()?;
         let mut tx = conn.client()?.transaction().map_err(dbe)?;
+        // The chain head before the tombstones (see lock_chain), as process() does.
+        self.lock_chain(&mut tx)?;
         let (now, _) = Self::now();
         let n = tx
             .execute(
@@ -1050,15 +1210,28 @@ impl PgErasureService {
     /// again from the hold records: every key of a subject with an open hold is held, with the
     /// reason of its latest one, and a key held at the backup whose holds were all released
     /// since is released. The events and hold records live in `security_keys`, which is backed
-    /// up separately. Run [`Self::verify_event_chain`] first; the `Erasure` facade does.
-    pub fn replay_erasure_events(&self, since_epoch_ms: u64) -> ProvisioningResult<ReplayReport> {
-        let since = i64::try_from(since_epoch_ms).unwrap_or(i64::MAX);
+    /// up separately. This method does not verify the chain: run [`Self::verify_event_chain`]
+    /// first, as the `Erasure` facade does, and replay nothing if it fails.
+    ///
+    /// `since_epoch_ms` is Unix milliseconds, not later than now. A key created after the
+    /// erasure event (a new key for the same label) is kept. Every data subject whose keys
+    /// changed gets a `replayed` event in the chain, recorded under `actor`.
+    pub fn replay_erasure_events(
+        &self,
+        since_epoch_ms: u64,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<ReplayReport> {
+        check_actor(actor)?;
+        check_replay_since(since_epoch_ms, u64::try_from(Self::now().1).unwrap_or(0))?;
+        let since = i64::try_from(since_epoch_ms)
+            .map_err(|_| ProvisioningError::Invalid("since_epoch_ms"))?;
         let mut conn = self.pool.get()?;
         let client = conn.client()?;
         let events = client
             .query(
                 &format!(
-                    "SELECT org_id::text, data_subject_id::text, key_label FROM {}.data_subject_erasure_events \
+                    "SELECT org_id::text, data_subject_id::text, key_label, event_datetime_epoch \
+                     FROM {}.data_subject_erasure_events \
                      WHERE outcome = 'executed' AND event_datetime_epoch >= $1::bigint \
                      ORDER BY event_datetime_epoch, erasure_event_id",
                     self.k
@@ -1067,50 +1240,65 @@ impl PgErasureService {
             )
             .map_err(dbe)?;
         let mut deleted: u64 = 0;
+        // The data subjects whose keys the replay changed, in the order first changed.
+        let mut affected: Vec<(Option<String>, String)> = Vec::new();
+        let mut note = |org: Option<String>, subject: String| {
+            if !affected.iter().any(|(o, s)| *o == org && *s == subject) {
+                affected.push((org, subject));
+            }
+        };
         for r in &events {
             let (org, subject, label) = (opt_text(r, 0)?, text(r, 1)?, opt_text(r, 2)?);
+            let at = col::<i64>(r, 3)?;
             let n = client
                 .query_one(
                     &format!(
                         "WITH d AS (DELETE FROM {}.data_subject_keys WHERE org_id IS NOT DISTINCT FROM $1::text::uuid \
-                         AND data_subject_id = $2::text::uuid AND ($3::text IS NULL OR key_label = $3::text) RETURNING 1), \
+                         AND data_subject_id = $2::text::uuid AND ($3::text IS NULL OR key_label = $3::text) \
+                         AND created_datetime_epoch <= $5::bigint RETURNING 1), \
                          u AS ({}) SELECT COUNT(*) FROM d",
                         self.s,
                         erasure_counter(&self.k, "$4::text", "WHERE EXISTS (SELECT 1 FROM d)")
                     ),
-                    &[&org, &subject, &label, &self.uuid()?],
+                    &[&org, &subject, &label, &self.uuid()?, &at],
                 )
                 .map_err(dbe)
                 .and_then(|r| r.try_get::<_, i64>(0).map_err(dbe))
                 .map(|n| u64::try_from(n).unwrap_or(0))?;
+            if n > 0 {
+                note(org, subject);
+            }
             deleted = deleted.saturating_add(n);
         }
-        // Keys erased without an event (Engine::erase_data_subject writes only a tombstone):
-        // every key that still has a tombstone not reinstated is deleted again.
-        let n = client
-            .query_one(
+        // Keys erased without an event (Engine::erase_data_subject before 0.1.0-beta.14 wrote
+        // only a tombstone): every key that still has a tombstone not reinstated is deleted again.
+        let swept = client
+            .query(
                 &format!(
                     "WITH d AS (DELETE FROM {s}.data_subject_keys dk USING {k}.data_subject_tombstones t \
                      WHERE t.reinstated_datetime IS NULL AND dk.org_id IS NOT DISTINCT FROM t.org_id \
-                     AND dk.data_subject_id = t.data_subject_id AND dk.key_label = t.key_label RETURNING 1), \
-                     u AS ({head}) SELECT COUNT(*) FROM d",
+                     AND dk.data_subject_id = t.data_subject_id AND dk.key_label = t.key_label \
+                     RETURNING dk.org_id::text AS org_id, dk.data_subject_id::text AS data_subject_id), \
+                     u AS ({head}) SELECT org_id, data_subject_id, COUNT(*) FROM d GROUP BY org_id, data_subject_id \
+                     ORDER BY org_id, data_subject_id",
                     s = self.s,
                     k = self.k,
                     head = erasure_counter(&self.k, "$1::text", "WHERE EXISTS (SELECT 1 FROM d)")
                 ),
                 &[&self.uuid()?],
             )
-            .map_err(dbe)
-            .and_then(|r| r.try_get::<_, i64>(0).map_err(dbe))
-            .map(|n| u64::try_from(n).unwrap_or(0))?;
-        let deleted = deleted.saturating_add(n);
+            .map_err(dbe)?;
+        for r in &swept {
+            deleted = deleted.saturating_add(u64::try_from(col::<i64>(r, 2)?).unwrap_or(0));
+            note(opt_text(r, 0)?, text(r, 1)?);
+        }
         // The legal holds, in one transaction that locks the chain head first, as the hold
         // operations do: a hold placed or released meanwhile waits, so the flags match the records.
         let (k, s) = (&self.k, &self.s);
         let mut tx = client.transaction().map_err(dbe)?;
         self.lock_chain(&mut tx)?;
         let placed = tx
-            .execute(
+            .query(
                 &format!(
                     "WITH h AS (SELECT DISTINCT ON (org_id, data_subject_id) org_id, data_subject_id, hold_reason, \
                      placed_datetime, placed_datetime_epoch, placed_by_sm_memb_id FROM {k}.data_subject_legal_holds \
@@ -1119,13 +1307,14 @@ impl PgErasureService {
                      last_updated_datetime = h.placed_datetime, last_updated_datetime_epoch = h.placed_datetime_epoch, \
                      last_updated_by_sm_memb_id = h.placed_by_sm_memb_id FROM h \
                      WHERE dk.org_id IS NOT DISTINCT FROM h.org_id AND dk.data_subject_id = h.data_subject_id \
-                     AND (NOT dk.legal_hold OR dk.legal_hold_reason IS DISTINCT FROM h.hold_reason)"
+                     AND (NOT dk.legal_hold OR dk.legal_hold_reason IS DISTINCT FROM h.hold_reason) \
+                     RETURNING dk.org_id::text, dk.data_subject_id::text"
                 ),
                 &[],
             )
             .map_err(dbe)?;
         let released = tx
-            .execute(
+            .query(
                 &format!(
                     "WITH r AS (SELECT DISTINCT ON (org_id, data_subject_id) org_id, data_subject_id, \
                      actor_sm_memb_id, event_datetime, event_datetime_epoch FROM {k}.data_subject_erasure_events \
@@ -1137,61 +1326,112 @@ impl PgErasureService {
                      WHERE dk.org_id IS NOT DISTINCT FROM r.org_id AND dk.data_subject_id = r.data_subject_id \
                      AND dk.legal_hold AND NOT EXISTS (SELECT 1 FROM {k}.data_subject_legal_holds h \
                      WHERE h.released_datetime IS NULL AND h.org_id IS NOT DISTINCT FROM dk.org_id \
-                     AND h.data_subject_id = dk.data_subject_id)"
+                     AND h.data_subject_id = dk.data_subject_id) \
+                     RETURNING dk.org_id::text, dk.data_subject_id::text"
                 ),
                 &[&since],
             )
             .map_err(dbe)?;
+        let hold_changes =
+            u64::try_from(placed.len().saturating_add(released.len())).unwrap_or(u64::MAX);
+        for r in placed.iter().chain(released.iter()) {
+            note(opt_text(r, 0)?, text(r, 1)?);
+        }
+        // One `replayed` event per data subject whose keys changed (the chain format names a
+        // data subject on every event).
+        let reference = replay_reference(since_epoch_ms);
+        for (org, subject) in &affected {
+            self.event(
+                &mut tx,
+                org.as_deref(),
+                subject,
+                None,
+                "replayed",
+                &reference,
+                actor,
+            )?;
+        }
         tx.commit().map_err(dbe)?;
         Ok(ReplayReport {
             keys_deleted: deleted,
-            hold_changes: placed.saturating_add(released),
+            hold_changes,
         })
     }
 
     /// Verifies the erasure event chain (`ERASURE_EVENT:v1`, contracts Section 4.4): follows
     /// the links from the start, recomputes every `row_hash` from the stored fields, and requires
     /// the last event to match the chain head and every chained event to be reached. Events
-    /// written before the upgrade that added the chain have no hashes: they are counted, and one
-    /// written after the chain began fails, since the library writes none.
+    /// written before the upgrade that added the chain have no hashes: they are counted, and the
+    /// chain head records their number and the newest one's time when it is created; a different
+    /// number, or one dated later, fails (an older library writing after the chain began, or a
+    /// hash removed). Hashed events with no chain head fail too. Removing the newest events and
+    /// setting the head back to match is not visible here: compare the returned `last_row_hash`
+    /// and `events` with a copy kept outside the database.
     pub fn verify_event_chain(&self) -> ProvisioningResult<EventChainReport> {
         let tampered = |m: String| ProvisioningError::Store(StoreError::data(m));
         let k = &self.k;
         let mut conn = self.pool.get()?;
         let client = conn.client()?;
-        // No head row: no event yet, so the chain ends at its start.
-        let head = match client
+        // No head row: no event written by this library version yet, so the chain ends at its
+        // start; the head also records how many events had no hash when it was created.
+        let head_row = client
             .query_opt(
                 &format!(
-                    "SELECT last_row_hash::text FROM {k}.data_subject_erasure_chain_head WHERE chain_name = $1"
+                    "SELECT last_row_hash::text, last_erasure_event_id::text, unchained_event_count, \
+                     unchained_until_epoch FROM {k}.data_subject_erasure_chain_head WHERE chain_name = $1"
                 ),
                 &[&ERASURE_CHAIN],
             )
-            .map_err(dbe)?
-        {
-            Some(head) => unhex32(&text(&head, 0)?)?,
-            None => GENESIS,
+            .map_err(dbe)?;
+        let (head, last_id, recorded) = match &head_row {
+            Some(r) => (
+                unhex32(&text(r, 0)?)?,
+                opt_text(r, 1)?,
+                Some((col::<i64>(r, 2)?, col::<i64>(r, 3)?)),
+            ),
+            None => (GENESIS, None, None),
         };
         let counts = client
             .query_one(
                 &format!(
-                    "SELECT COUNT(row_hash), COUNT(*) - COUNT(row_hash), \
-                     (SELECT COUNT(*) FROM {k}.data_subject_erasure_events u WHERE u.row_hash IS NULL \
-                      AND u.event_datetime_epoch > (SELECT f.event_datetime_epoch FROM {k}.data_subject_erasure_events f \
-                      WHERE f.prev_row_hash = $1)) \
-                     FROM {k}.data_subject_erasure_events"
+                    "SELECT COUNT(row_hash), COUNT(*) - COUNT(row_hash) FROM {k}.data_subject_erasure_events"
                 ),
-                &[&hex(&GENESIS)],
+                &[],
             )
             .map_err(dbe)?;
         let count_of = |i: usize| -> ProvisioningResult<u64> {
             Ok(u64::try_from(col::<i64>(&counts, i)?).unwrap_or(0))
         };
-        let (chained, unchained, late) = (count_of(0)?, count_of(1)?, count_of(2)?);
-        if late > 0 {
-            return Err(tampered(format!(
-                "{late} erasure event(s) without a hash written after the chain began"
-            )));
+        let (chained, unchained) = (count_of(0)?, count_of(1)?);
+        match recorded {
+            None if chained > 0 => {
+                return Err(tampered(
+                    "erasure events with hashes but no chain head".to_owned(),
+                ));
+            }
+            Some((count, until)) => {
+                if i64::try_from(unchained).ok() != Some(count) {
+                    return Err(tampered(format!(
+                        "{unchained} erasure event(s) without a hash; the chain head recorded {count} when the chain began"
+                    )));
+                }
+                let after = client
+                    .query_one(
+                        &format!(
+                            "SELECT COUNT(*) FROM {k}.data_subject_erasure_events \
+                             WHERE row_hash IS NULL AND event_datetime_epoch > $1::bigint"
+                        ),
+                        &[&until],
+                    )
+                    .map_err(dbe)?;
+                let after = col::<i64>(&after, 0)?;
+                if after > 0 {
+                    return Err(tampered(format!(
+                        "{after} erasure event(s) without a hash dated after the chain began"
+                    )));
+                }
+            }
+            None => {}
         }
         let sql = format!(
             "SELECT erasure_event_id::text, org_id::text, data_subject_id::text, key_label, outcome, request_ref, \
@@ -1242,6 +1482,8 @@ impl PgErasureService {
         Ok(EventChainReport {
             events: count,
             unchained_before_upgrade: unchained,
+            last_row_hash: hex(&head),
+            last_erasure_event_id: last_id,
         })
     }
 }

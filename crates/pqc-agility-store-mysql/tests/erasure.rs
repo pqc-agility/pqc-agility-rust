@@ -26,7 +26,7 @@ use pqc_agility_provider_aws_lc::AwsLcProvider;
 use pqc_agility_store_mysql::dev::{DevProvisioner, DevSecretStore};
 use pqc_agility_store_mysql::erasure::{HoldRelease, MySqlErasureService};
 use pqc_agility_store_mysql::provisioning::{ActorContext, ProvisioningError};
-use pqc_agility_store_mysql::{MySqlConfig, MySqlStore};
+use pqc_agility_store_mysql::{MySqlConfig, MySqlPool, MySqlStore};
 
 const ACTOR: &str = "0190f1a2-0000-7000-8000-000000000001";
 
@@ -605,7 +605,9 @@ fn retention_aware_erasure() {
         .unwrap();
     assert_eq!(held(), ["not held"]);
 
-    let replayed = svc.replay_erasure_events(since).unwrap();
+    let replayed = svc
+        .replay_erasure_events(since, &actor("RESTORE-1"))
+        .unwrap();
     assert!(
         replayed.keys_deleted >= 1 && replayed.hold_changes >= 1,
         "{replayed:?}"
@@ -625,7 +627,12 @@ fn retention_aware_erasure() {
             (&erin,),
         )
         .unwrap();
-    assert!(svc.replay_erasure_events(since).unwrap().hold_changes >= 1);
+    assert!(
+        svc.replay_erasure_events(since, &actor("RESTORE-1"))
+            .unwrap()
+            .hold_changes
+            >= 1
+    );
     assert_eq!(held(), ["not held"]);
     assert_eq!(
         reason(engine().open_subject_field(&ctx("pan_number", &dave), &vd, &dave)),
@@ -647,7 +654,12 @@ fn retention_aware_erasure() {
             (uuid(), &org, &frank, ACTOR),
         )
         .unwrap();
-    assert!(svc.replay_erasure_events(now_ms()).unwrap().keys_deleted >= 1);
+    assert!(
+        svc.replay_erasure_events(now_ms(), &actor("RESTORE-2"))
+            .unwrap()
+            .keys_deleted
+            >= 1
+    );
     assert_eq!(
         reason(engine().open_subject_field(&ctx("pan_number", &frank), &vf, &frank)),
         Reason::KeyNotFound
@@ -683,4 +695,231 @@ fn retention_aware_erasure() {
     set_head(&saved);
     assert!(err.contains("does not end at the recorded head"), "{err}");
     assert_eq!(svc.verify_event_chain().unwrap(), report);
+    fixes_after_review(
+        &svc,
+        &erase_pool,
+        &org,
+        today,
+        &|subject: &str, label: &str| {
+            let column = if label == "kyc-pii" {
+                "pan_number"
+            } else {
+                "newsletter_email"
+            };
+            engine()
+                .protect_subject_field(&ctx(column, subject), b"value", subject, Some(&org))
+                .map(|_| ())
+                .unwrap();
+        },
+    );
+}
+
+fn exec<P: Into<mysql::Params>>(pool: &MySqlPool, sql: &str, params: P) -> u64 {
+    let mut c = pool.get_conn().unwrap();
+    c.exec_drop(sql, params).unwrap();
+    c.affected_rows()
+}
+
+fn query_text(pool: &MySqlPool, sql: &str, param: &str) -> Vec<Option<String>> {
+    pool.get_conn().unwrap().exec(sql, (param,)).unwrap()
+}
+
+/// The fixes from the beta.14 review: the chain head's report and start record, holds without
+/// a record, hold records in erasure, new keys under an open hold, the replay's `since` and
+/// `replayed` events, an unknown subject, and a repeated request.
+#[allow(clippy::too_many_lines)]
+fn fixes_after_review(
+    svc: &MySqlErasureService,
+    pool: &MySqlPool,
+    org: &str,
+    today: &str,
+    new_key: &dyn Fn(&str, &str),
+) {
+    let held = |subject: &str| {
+        query_text(
+            pool,
+            "SELECT CONCAT(key_label, ':', CASE WHEN legal_hold THEN legal_hold_reason ELSE 'not held' END) \
+             FROM security_subject_keys.data_subject_keys WHERE data_subject_id = ? ORDER BY key_label",
+            subject,
+        )
+    };
+    let open_holds = |subject: &str| {
+        query_text(
+            pool,
+            "SELECT CAST(COUNT(*) AS CHAR) FROM security_keys.data_subject_legal_holds \
+             WHERE data_subject_id = ? AND released_datetime IS NULL",
+            subject,
+        )
+    };
+    let some = |v: &[&str]| v.iter().map(|s| Some((*s).to_owned())).collect::<Vec<_>>();
+
+    // M1: the report names the head; a missing head, or a changed start record, fails.
+    let report = svc.verify_event_chain().unwrap();
+    assert_eq!(report.last_row_hash.len(), 64);
+    assert!(report.last_erasure_event_id.is_some(), "{report:?}");
+    let rename = |from: &str, to: &str| {
+        exec(
+            pool,
+            "UPDATE security_keys.data_subject_erasure_chain_head SET chain_name = ? WHERE chain_name = ?",
+            (to, from),
+        )
+    };
+    rename("data_subject_erasure_events", "moved-away");
+    let err = svc.verify_event_chain().unwrap_err().to_string();
+    rename("moved-away", "data_subject_erasure_events");
+    assert!(err.contains("no chain head"), "{err}");
+    let set_start = |n: i64| {
+        exec(
+            pool,
+            "UPDATE security_keys.data_subject_erasure_chain_head SET unchained_event_count = unchained_event_count + ? \
+             WHERE chain_name = 'data_subject_erasure_events'",
+            (n,),
+        )
+    };
+    set_start(1);
+    let err = svc.verify_event_chain().unwrap_err().to_string();
+    set_start(-1);
+    assert!(err.contains("without a hash"), "{err}");
+    assert_eq!(svc.verify_event_chain().unwrap(), report);
+
+    // M2: a key held with no hold record (held before beta.14) gets a record when another hold
+    // is placed, so releasing the new hold by its id keeps the old one.
+    let grace = uuid();
+    new_key(&grace, "kyc-pii");
+    exec(
+        pool,
+        "UPDATE security_subject_keys.data_subject_keys SET legal_hold = 1, legal_hold_reason = 'Old flag OF-1' \
+         WHERE data_subject_id = ?",
+        (&grace,),
+    );
+    let hold = svc
+        .set_legal_hold(Some(org), &grace, "Court order CO-9", &actor("CO-9"))
+        .unwrap();
+    assert_eq!(open_holds(&grace), some(&["2"]));
+    svc.release_legal_hold(Some(org), &grace, Some(&hold.legal_hold_id), &actor("CO-9"))
+        .unwrap();
+    assert_eq!(held(&grace), some(&["kyc-pii:Old flag OF-1"]));
+    svc.release_legal_hold(Some(org), &grace, None, &actor("OF-1"))
+        .unwrap();
+    assert_eq!(held(&grace), some(&["kyc-pii:not held"]));
+
+    // M3: a key created while a hold is open starts out held, and erasure defers on the open
+    // record even when the flags were cleared.
+    let henry = uuid();
+    new_key(&henry, "kyc-pii");
+    let hold = svc
+        .set_legal_hold(Some(org), &henry, "Litigation LT-3", &actor("LT-3"))
+        .unwrap();
+    new_key(&henry, "marketing-pii");
+    assert_eq!(
+        held(&henry),
+        some(&["kyc-pii:Litigation LT-3", "marketing-pii:Litigation LT-3"])
+    );
+    exec(
+        pool,
+        "UPDATE security_subject_keys.data_subject_keys SET legal_hold = 0, legal_hold_reason = NULL \
+         WHERE data_subject_id = ?",
+        (&henry,),
+    );
+    let d = svc
+        .request_erasure(Some(org), &henry, None, "DSR-H1", today, &actor("DSR-H1"))
+        .unwrap();
+    assert!(!d.completed && d.erased.is_empty(), "{d:?}");
+    assert!(d.deferred.iter().all(|x| x.legal_hold), "{d:?}");
+    svc.release_legal_hold(Some(org), &henry, Some(&hold.legal_hold_id), &actor("LT-3"))
+        .unwrap();
+    // N7: the same request again returns the existing one, processed again (now erasable).
+    let again = svc
+        .request_erasure(Some(org), &henry, None, "DSR-H1", today, &actor("DSR-H1"))
+        .unwrap();
+    assert_eq!(again.request_id, d.request_id);
+    assert!(again.completed, "{again:?}");
+    let third = svc
+        .request_erasure(Some(org), &henry, None, "DSR-H1", today, &actor("DSR-H1"))
+        .unwrap();
+    assert_eq!(third.request_id, d.request_id);
+    assert!(third.completed && third.erased.is_empty(), "{third:?}");
+    assert_eq!(
+        query_text(
+            pool,
+            "SELECT CAST(COUNT(*) AS CHAR) FROM security_keys.data_subject_erasure_requests WHERE data_subject_id = ?",
+            &henry,
+        ),
+        some(&["1"])
+    );
+    // N7: a subject the library knows nothing about: nothing erased, not completed.
+    let nobody = uuid();
+    let d = svc
+        .request_erasure(Some(org), &nobody, None, "DSR-N0", today, &actor("DSR-N0"))
+        .unwrap();
+    assert!(
+        !d.completed && d.erased.is_empty() && d.deferred.is_empty(),
+        "{d:?}"
+    );
+    assert_eq!(
+        query_text(
+            pool,
+            "SELECT status FROM security_keys.data_subject_erasure_requests WHERE data_subject_id = ?",
+            &nobody,
+        ),
+        some(&["cancelled"])
+    );
+
+    // L2: `since` must be milliseconds and not in the future.
+    for bad in [1_700_000_000, now_ms().saturating_add(3_600_000)] {
+        let err = svc
+            .replay_erasure_events(bad, &actor("RESTORE-3"))
+            .unwrap_err();
+        assert!(
+            matches!(err, ProvisioningError::Invalid("since_epoch_ms")),
+            "{err:?}"
+        );
+    }
+    // L2: a key created after its label was erased and reinstated is kept by the replay.
+    let ivy = uuid();
+    let since = now_ms();
+    new_key(&ivy, "kyc-pii");
+    svc.request_erasure(
+        Some(org),
+        &ivy,
+        Some("kyc-pii"),
+        "DSR-I1",
+        today,
+        &actor("DSR-I1"),
+    )
+    .unwrap();
+    svc.reinstate(Some(org), &ivy, "kyc-pii", &actor("RE-I1"))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    new_key(&ivy, "kyc-pii");
+    svc.replay_erasure_events(since, &actor("RESTORE-4"))
+        .unwrap();
+    assert_eq!(held(&ivy), some(&["kyc-pii:not held"]));
+    // L6: a replay that changes a subject's keys records `replayed` for that subject.
+    let jack = uuid();
+    new_key(&jack, "kyc-pii");
+    svc.set_legal_hold(Some(org), &jack, "Audit AU-5", &actor("AU-5"))
+        .unwrap();
+    exec(
+        pool,
+        "UPDATE security_subject_keys.data_subject_keys SET legal_hold = 0, legal_hold_reason = NULL \
+         WHERE data_subject_id = ?",
+        (&jack,),
+    );
+    let restore = actor("RESTORE-5");
+    let r = svc.replay_erasure_events(since, &restore).unwrap();
+    assert!(r.hold_changes >= 1, "{r:?}");
+    assert_eq!(
+        query_text(
+            pool,
+            "SELECT CONCAT(actor_sm_memb_id, ' ', request_ref) FROM security_keys.data_subject_erasure_events \
+             WHERE data_subject_id = ? AND outcome = 'replayed'",
+            &jack,
+        ),
+        some(&[&format!(
+            "{} replay after restore, since_epoch_ms {since}",
+            restore.actor_id
+        )])
+    );
+    assert!(svc.verify_event_chain().unwrap().events > report.events);
 }

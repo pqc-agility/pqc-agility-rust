@@ -146,14 +146,17 @@ impl MySqlConfig {
     fn from_lookup(prefix: &str, get: impl Fn(&str) -> Option<String>) -> StoreResult<Self> {
         let var = |name: &str| get(&format!("{prefix}_{name}")).filter(|v| !v.is_empty());
         let need = |name: &'static str| {
-            var(name).ok_or(StoreError::invalid_input(format!("{name} is required")))
+            var(name).ok_or(StoreError::invalid_input(format!(
+                "{prefix}_{name} is required"
+            )))
         };
         let password = match var("PASSWORD_FILE") {
             Some(path) => {
-                let raw = Zeroizing::new(
-                    std::fs::read_to_string(path)
-                        .map_err(|_| StoreError::invalid_input("PASSWORD_FILE unreadable"))?,
-                );
+                let raw = Zeroizing::new(std::fs::read_to_string(&path).map_err(|_| {
+                    StoreError::invalid_input(format!(
+                        "{prefix}_PASSWORD_FILE cannot be read: {path}"
+                    ))
+                })?);
                 raw.trim_end_matches(['\r', '\n']).to_owned()
             }
             // Optional here: dynamic credentials may supply them (checked when the pool opens).
@@ -166,7 +169,9 @@ impl MySqlConfig {
             need("ACTOR_ID")?,
         );
         if let Some(p) = var("PORT") {
-            c.port = p.parse().map_err(|_| StoreError::invalid_input("PORT"))?;
+            c.port = p.parse().map_err(|_| {
+                StoreError::invalid_input(format!("{prefix}_PORT must be a port number"))
+            })?;
         }
         let raw = |name: &str| get(&format!("{prefix}_{name}"));
         c.app_schema = schema_setting(prefix, "APP_SCHEMA", raw("APP_SCHEMA"))?;
@@ -182,9 +187,9 @@ impl MySqlConfig {
             (None, None) => None,
             (Some(cert), Some(key)) => Some((PathBuf::from(cert), PathBuf::from(key))),
             _ => {
-                return Err(StoreError::invalid_input(
-                    "CLIENT_CERT_FILE and CLIENT_KEY_FILE are set together",
-                ));
+                return Err(StoreError::invalid_input(format!(
+                    "{prefix}_CLIENT_CERT_FILE and {prefix}_CLIENT_KEY_FILE are set together"
+                )));
             }
         };
         c.tls13_only = match var("TLS_MIN_VERSION").as_deref() {
@@ -192,21 +197,20 @@ impl MySqlConfig {
             Some("1.3") => Some(true),
             Some("1.2") => Some(false),
             Some(_) => {
-                return Err(StoreError::invalid_input(
-                    "TLS_MIN_VERSION must be 1.2 or 1.3",
-                ));
+                return Err(StoreError::invalid_input(format!(
+                    "{prefix}_TLS_MIN_VERSION must be 1.2 or 1.3"
+                )));
             }
         };
         if let Some(n) = var("POOL_MAX") {
-            c.pool_max = n
-                .parse()
-                .map_err(|_| StoreError::invalid_input("POOL_MAX"))?;
+            c.pool_max = n.parse().map_err(|_| {
+                StoreError::invalid_input(format!("{prefix}_POOL_MAX must be a number"))
+            })?;
         }
         if let Some(ms) = var("TIMEOUT_MS") {
-            c.timeout = Duration::from_millis(
-                ms.parse()
-                    .map_err(|_| StoreError::invalid_input("TIMEOUT_MS"))?,
-            );
+            c.timeout = Duration::from_millis(ms.parse().map_err(|_| {
+                StoreError::invalid_input(format!("{prefix}_TIMEOUT_MS must be a number"))
+            })?);
         }
         Ok(c)
     }
@@ -286,16 +290,27 @@ fn check_client_identity(cert: &std::path::Path, key: &std::path::Path) -> Store
     use rustls::pki_types::pem::PemObject as _;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     let chain = CertificateDer::pem_file_iter(cert)
-        .map_err(|_| StoreError::invalid_input("CLIENT_CERT_FILE unreadable"))?
+        .map_err(|_| {
+            StoreError::invalid_input(format!(
+                "CLIENT_CERT_FILE cannot be read: {}",
+                cert.display()
+            ))
+        })?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| StoreError::invalid_input("CLIENT_CERT_FILE is not PEM"))?;
+        .map_err(|_| {
+            StoreError::invalid_input(format!("CLIENT_CERT_FILE is not PEM: {}", cert.display()))
+        })?;
     if chain.is_empty() {
-        return Err(StoreError::invalid_input(
-            "CLIENT_CERT_FILE holds no certificate",
-        ));
+        return Err(StoreError::invalid_input(format!(
+            "CLIENT_CERT_FILE holds no certificate: {}",
+            cert.display()
+        )));
     }
     PrivateKeyDer::from_pem_file(key).map_err(|_| {
-        StoreError::invalid_input("CLIENT_KEY_FILE unreadable or not a PEM private key")
+        StoreError::invalid_input(format!(
+            "CLIENT_KEY_FILE cannot be read or is not a PEM private key: {}",
+            key.display()
+        ))
     })?;
     Ok(())
 }
@@ -542,9 +557,16 @@ impl Sql {
             dsk_for_subject: format!(
                 "SELECT {dsk_cols} FROM {s}.data_subject_keys WHERE org_id <=> ? AND data_subject_id = ?"
             ),
+            // A key created while a legal hold record is open starts out held, with the reason of
+            // the latest open hold.
             dsk_insert: format!(
                 "INSERT INTO {s}.data_subject_keys ({dsk_cols}, created_datetime, created_datetime_epoch, \
-                 created_by_sm_memb_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                 created_by_sm_memb_id) VALUES (?, ?, ?, ?, ?, ?, ?, \
+                 (? OR EXISTS (SELECT 1 FROM {k}.data_subject_legal_holds WHERE org_id <=> ? AND data_subject_id = ? \
+                 AND released_datetime IS NULL)), \
+                 COALESCE(?, (SELECT hold_reason FROM {k}.data_subject_legal_holds WHERE org_id <=> ? AND data_subject_id = ? \
+                 AND released_datetime IS NULL ORDER BY placed_datetime_epoch DESC, legal_hold_id DESC LIMIT 1)), \
+                 ?, ?, ?, ?)"
             ),
             dsk_rewrap: format!(
                 "UPDATE {s}.data_subject_keys SET wrapping_key_version = ?, wrapped_key = ?, \
@@ -591,9 +613,13 @@ impl Sql {
                 "UPDATE {k}.data_subject_tombstones SET reinstated_datetime = ?, reinstated_by_sm_memb_id = ? \
                  WHERE org_id <=> ? AND data_subject_id = ? AND key_label = ? AND reinstated_datetime IS NULL"
             ),
+            // Held keys, and keys of a subject with an open legal hold record, are never deleted
+            // here; the flag is checked again on the locked row.
             dsk_delete: format!(
                 "DELETE FROM {s}.data_subject_keys WHERE org_id <=> ? AND data_subject_id = ? \
-                 AND (? IS NULL OR key_label = ?)"
+                 AND (? IS NULL OR key_label = ?) AND NOT legal_hold \
+                 AND NOT EXISTS (SELECT 1 FROM {k}.data_subject_legal_holds h WHERE h.org_id <=> ? \
+                 AND h.data_subject_id = ? AND h.released_datetime IS NULL)"
             ),
         }
     }
@@ -1264,7 +1290,11 @@ impl DataSubjectKeyRepository for MySqlStore {
             k.wrap_algorithm.as_str().into(),
             B64.encode(&k.wrapped_key).into(),
             k.legal_hold.into(),
+            k.org_id.as_deref().into(),
+            k.data_subject_id.as_str().into(),
             k.legal_hold_reason.as_deref().into(),
+            k.org_id.as_deref().into(),
+            k.data_subject_id.as_str().into(),
             if k.erasure_deferred {
                 "erasure_deferred"
             } else {
@@ -1376,7 +1406,14 @@ impl DataSubjectKeyRepository for MySqlStore {
         let mut tx = c.start_transaction(mysql::TxOpts::default()).map_err(db)?;
         tx.exec_drop(
             &self.sql.dsk_delete,
-            (org_id, data_subject_id, key_label, key_label),
+            (
+                org_id,
+                data_subject_id,
+                key_label,
+                key_label,
+                org_id,
+                data_subject_id,
+            ),
         )
         .map_err(db)?;
         let deleted = tx.affected_rows();
@@ -1538,7 +1575,7 @@ mod schema_setting_tests {
             let e = read(cert, key).err().unwrap();
             assert_eq!(
                 e.message(),
-                "CLIENT_CERT_FILE and CLIENT_KEY_FILE are set together"
+                "P_CLIENT_CERT_FILE and P_CLIENT_KEY_FILE are set together"
             );
         }
         assert!(read(None, None).unwrap().client_cert.is_none());

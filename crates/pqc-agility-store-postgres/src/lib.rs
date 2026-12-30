@@ -340,9 +340,17 @@ impl Sql {
             dsk_for_subject: format!(
                 "SELECT {dsk_cols} FROM {s}.data_subject_keys WHERE org_id IS NOT DISTINCT FROM $1 AND data_subject_id = $2"
             ),
+            // A key created while a legal hold record is open starts out held, with the reason of
+            // the latest open hold.
             dsk_insert: format!(
                 "INSERT INTO {s}.data_subject_keys ({dsk_cols}, created_datetime, created_datetime_epoch, \
-                 created_by_sm_memb_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING"
+                 created_by_sm_memb_id) VALUES ($1, $2, $3, $4, $5, $6, $7, \
+                 ($8 OR EXISTS (SELECT 1 FROM {k}.data_subject_legal_holds WHERE org_id IS NOT DISTINCT FROM $2 \
+                 AND data_subject_id = $3 AND released_datetime IS NULL)), \
+                 COALESCE($9, (SELECT hold_reason FROM {k}.data_subject_legal_holds WHERE org_id IS NOT DISTINCT FROM $2 \
+                 AND data_subject_id = $3 AND released_datetime IS NULL \
+                 ORDER BY placed_datetime_epoch DESC, legal_hold_id DESC LIMIT 1)), \
+                 $10, $11, $12, $13) ON CONFLICT DO NOTHING"
             ),
             dsk_rewrap: format!(
                 "UPDATE {s}.data_subject_keys SET wrapping_key_version = $1, wrapped_key = $2, \
@@ -365,7 +373,9 @@ impl Sql {
             ),
             dsk_delete: format!(
                 "WITH d AS (DELETE FROM {s}.data_subject_keys WHERE org_id IS NOT DISTINCT FROM $1 AND data_subject_id = $2 \
-                 AND ($3::varchar IS NULL OR key_label = $3) RETURNING 1), \
+                 AND ($3::varchar IS NULL OR key_label = $3) AND NOT legal_hold \
+                 AND NOT EXISTS (SELECT 1 FROM {k}.data_subject_legal_holds h WHERE h.org_id IS NOT DISTINCT FROM $1 \
+                 AND h.data_subject_id = $2 AND h.released_datetime IS NULL) RETURNING 1), \
                  u AS ({counter} WHERE EXISTS (SELECT 1 FROM d) {counter_conflict}) SELECT COUNT(*) FROM d",
                 counter = erasure_counter_insert(k, "$4"),
                 counter_conflict = ERASURE_COUNTER_CONFLICT

@@ -143,6 +143,55 @@ impl Reason {
             Self::SubjectValueUncommitted => "subject_value_uncommitted",
         }
     }
+
+    /// What the reason means, in a few words, for a message to a developer. The same for every
+    /// failure with this reason, so it says nothing about the data or the keys.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::SignatureInvalid => "the signature does not verify",
+            Self::MacInvalid => "the value's authentication tag does not verify",
+            Self::DecryptionFailed => "the value cannot be decrypted",
+            Self::KeyStatusNotUsable => "the key version's status does not allow this operation",
+            Self::BindingMismatch => "the value belongs to another row, column or binding",
+            Self::AlgorithmMismatch => "the value names an algorithm other than its key's",
+            Self::ValueMalformed => "the stored value is not in a format the library reads",
+            Self::ProviderUnavailable => {
+                "no configured cryptographic provider offers the algorithm"
+            }
+            Self::InvalidInput => "the input is not valid for this operation",
+            Self::ProviderFailure => "the cryptographic provider failed",
+            Self::EnvelopeMalformed => "the message envelope is not in a format the library reads",
+            Self::ContextMismatch => {
+                "the message was sealed for another channel, receiver or endpoint"
+            }
+            Self::StaleTimestamp => "the message is outside the accepted time window",
+            Self::SequenceNotIncreasing => {
+                "the message's sequence number is not above the last one"
+            }
+            Self::ReplayDetected => "the message was already accepted once",
+            Self::KeyNotFound => {
+                "no key for this label, version, counterparty or data subject (never created, \
+                 erased, or not visible to this database user)"
+            }
+            Self::StoreUnavailable => "the database cannot be reached",
+            Self::StoreConflict => "another writer changed the same row; retry",
+            Self::StoreBusy => "the database is busy; retry with backoff",
+            Self::StoreRefused => "the database user lacks a permission",
+            Self::StoreDataInvalid => "a stored row cannot be read",
+            Self::FingerprintMismatch => "the key does not match its recorded fingerprint",
+            Self::PolicyNotFound => "no field or channel policy for this table, column or channel",
+            Self::PolicyNotSupported => "the policy asks for something this library does not do",
+            Self::IoFailed => "reading or writing a stream failed",
+            Self::SubjectErased => "the data subject's key for this label was erased",
+            Self::SubjectKeyMismatch => "the value was written with another subject key",
+            Self::DecryptionKeyMissing => {
+                "this key set can write values but holds no key to read them"
+            }
+            Self::SubjectValueUncommitted => {
+                "the value predates the subject key commitment, which this deployment requires"
+            }
+        }
+    }
 }
 
 /// One of the application's own tables that the library uses inside a cryptographic operation,

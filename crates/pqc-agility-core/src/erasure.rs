@@ -46,12 +46,19 @@ pub struct ErasureDecision {
 }
 
 /// Result of verifying the erasure event chain (`ERASURE_EVENT:v1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventChainReport {
     /// Events in the chain, all checked.
     pub events: u64,
-    /// Events written before the upgrade that added the chain: counted, not checked.
+    /// Events written before the upgrade that added the chain: counted, not checked. The
+    /// chain head records this number when it is created, and verification requires it to stay.
     pub unchained_before_upgrade: u64,
+    /// The chain's last hash (64 lowercase hex digits; 64 zeros while the chain is empty). Keep
+    /// it, with `events`, outside the database: a later verification that reports an older hash
+    /// or a smaller count means events were removed and the head was set back.
+    pub last_row_hash: String,
+    /// The last event in the chain, if any.
+    pub last_erasure_event_id: Option<String>,
 }
 
 /// A legal hold placed through the erasure service.
@@ -84,12 +91,32 @@ pub struct ReplayReport {
 /// Name of the erasure event chain in `data_subject_erasure_chain_head`.
 pub const ERASURE_CHAIN: &str = "data_subject_erasure_events";
 
+/// The reference of the `cancelled` event that closes a request for every label of a data
+/// subject the library knows nothing about (no subject keys, no tombstones).
+pub const UNKNOWN_SUBJECT: &str = "no subject keys and no tombstones for this data subject";
+
 /// The subject (and tenant, if any) must be canonical UUIDs.
 pub fn check_subject(org_id: Option<&str>, data_subject_id: &str) -> ProvisioningResult<()> {
     if !is_canonical_uuid(data_subject_id) || org_id.is_some_and(|o| !is_canonical_uuid(o)) {
         return Err(ProvisioningError::Invalid("org_id or data_subject_id"));
     }
     Ok(())
+}
+
+/// Checks the `since_epoch_ms` of a replay: Unix milliseconds (10^11 or more, which a time in
+/// seconds is not), and not later than `now_ms`. Refusing both keeps a unit mistake from
+/// replaying nothing or everything.
+pub fn check_replay_since(since_epoch_ms: u64, now_ms: u64) -> ProvisioningResult<()> {
+    if since_epoch_ms < 100_000_000_000 || since_epoch_ms > now_ms {
+        return Err(ProvisioningError::Invalid("since_epoch_ms"));
+    }
+    Ok(())
+}
+
+/// The reference of the `replayed` event: the replay and the backup time it started from.
+#[must_use]
+pub fn replay_reference(since_epoch_ms: u64) -> String {
+    format!("replay after restore, since_epoch_ms {since_epoch_ms}")
 }
 
 /// A reference (basis, request, reason) is 1 to 200 characters.

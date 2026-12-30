@@ -743,7 +743,8 @@ impl DataSubjectKeyRepository for MemoryStore {
         let before = i.subject_keys.len();
         i.subject_keys.retain(|_, k| {
             !(subject_matches(k, org_id, data_subject_id)
-                && key_label.is_none_or(|l| k.key_label == l))
+                && key_label.is_none_or(|l| k.key_label == l)
+                && !k.legal_hold)
         });
         let deleted =
             u64::try_from(before.saturating_sub(i.subject_keys.len())).unwrap_or(u64::MAX);

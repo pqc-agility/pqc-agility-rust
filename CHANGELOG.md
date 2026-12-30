@@ -40,6 +40,28 @@ What to check when updating:
 - Rust: `Engine::set_legal_hold` and `Engine::release_legal_hold` (and their `AsyncEngine` forms)
   are deprecated; they record no erasure event. Use `pqc_agility::Erasure::set_legal_hold` and
   `release_legal_hold`. They are removed before 1.0.
+- Rust: `Engine::erase_data_subject` and `Engine::reinstate_data_subject` (and their
+  `AsyncEngine` forms) are deprecated too: they record no erasure event, and the erasure applies
+  no retention constraint. Use `pqc_agility::Erasure::request_erasure` and `reinstate`. Until they
+  are removed, the engine's erasure keeps held keys and keys of a subject with an open hold
+  record, and tombstones only the labels it really deleted.
+- Update every service that writes erasure data (the erasure service, and engines that erase)
+  together, before the first erasure event of this version is written. An older library writing
+  afterwards adds an event without a hash, and `verify_event_chain` (and so the replay) then fails
+  until the schema owner, having checked the event, records it in the chain head:
+  `UPDATE data_subject_erasure_chain_head SET unchained_event_count = <events without a hash>,
+  unchained_until_epoch = <newest one's event_datetime_epoch> WHERE chain_name =
+  'data_subject_erasure_events'`. An older library also does not move the erasure counter, whose
+  row the schema no longer seeds, so engines of this version notice its erasures only when their
+  key cache expires.
+- Rust, Python, PHP, Node.js, Java, C library: `replay_erasure_events` takes an actor (C library:
+  the `actor` field) and records a `replayed` erasure event for each data subject whose keys it
+  changed. `since_epoch_ms` must be Unix milliseconds (10^11 or more) and not later than now;
+  anything else is refused with `invalid_request`.
+- Rust: `EventChainReport` gains `last_row_hash` and `last_erasure_event_id` and is no longer
+  `Copy`.
+- Node.js: methods that take an options object refuse a plain value in its place, an unknown
+  option name, and an identifier option that is not a string (`invalid_request`).
 
 ### Added
 
@@ -64,8 +86,12 @@ What to check when updating:
   `erasure-chain-001`), as the key lifecycle audit log does: each event's `row_hash` covers the
   previous one, and `data_subject_erasure_chain_head` records the last. `verify_event_chain`
   (Rust `Erasure`, C library erasure handle) recomputes the chain and fails if an event was
-  changed, removed, or inserted outside the library. Copy the head outside the database to also
-  detect a chain rebuilt by someone who can write to it.
+  changed or inserted outside the library, if a chained event or the head is missing, or if the
+  events written before the chain began changed: the head records their number
+  (`unchained_event_count`) and the newest one's time (`unchained_until_epoch`) when the library
+  creates it. The result includes `last_row_hash` and `last_erasure_event_id`: keep them, with the
+  event count, outside the database, and compare them at the next verification to detect events
+  removed with the head set back, or a chain rebuilt by someone who can write to the database.
 
 - Legal holds are recorded one per hold, with an identifier (`data_subject_legal_holds`): a data
   subject can have several, and the keys stay held until every one is released, with the reason
@@ -81,6 +107,30 @@ What to check when updating:
 
 - Rust: `Engine::set_legal_hold` and `Engine::release_legal_hold`, and the `AsyncEngine` forms
   (see What to check).
+
+### Changed
+
+- An erasure request (and the scheduled job) defers every label of a data subject while any of
+  its legal hold records is open, even where a key's flag was cleared. A subject key created
+  while a hold is open starts out held, with the reason of the latest open hold.
+- Placing a legal hold on a subject whose keys are held without a record (held before this
+  version) first records that hold, with its own `hold_placed` event, so releasing the new hold
+  by its identifier no longer releases the old one as well.
+- `request_erasure` with the same tenant, subject, label scope and `request_ref` as an earlier
+  pending or completed request returns that request (processed again while pending) instead of
+  creating a second one. A request for every label of a subject with no subject keys and no
+  tombstones erases nothing, is closed as cancelled with a `cancelled` event, and reports
+  `completed: false`.
+- `replay_erasure_events` keeps a key created after its erasure event (a new key after
+  reinstatement).
+- `cancel_request` and `reinstate` lock the erasure chain head first, as the other erasure
+  transactions do.
+- Error messages: an engine that cannot read the database at open reports the database's own
+  reason (`store_unavailable`, `store_refused`, ...) with a hint to check the connection settings;
+  only a missing table or column points to the schema upgrade. Missing or invalid settings name
+  the variable with its prefix (`PQCA_DB_ACTOR_ID is required`), unreadable files give their
+  path, and a cryptographic failure says what its reason means (`key_not_found: no key for this
+  label, version, counterparty or data subject ...`) instead of repeating the reason.
 
 ### Fixed
 

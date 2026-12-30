@@ -127,14 +127,17 @@ impl PgConfig {
     fn from_lookup(prefix: &str, get: impl Fn(&str) -> Option<String>) -> StoreResult<Self> {
         let var = |name: &str| get(&format!("{prefix}_{name}")).filter(|v| !v.is_empty());
         let need = |name: &'static str| {
-            var(name).ok_or(StoreError::invalid_input(format!("{name} is required")))
+            var(name).ok_or(StoreError::invalid_input(format!(
+                "{prefix}_{name} is required"
+            )))
         };
         let password = match var("PASSWORD_FILE") {
             Some(path) => {
-                let raw = Zeroizing::new(
-                    std::fs::read_to_string(path)
-                        .map_err(|_| StoreError::invalid_input("PASSWORD_FILE unreadable"))?,
-                );
+                let raw = Zeroizing::new(std::fs::read_to_string(&path).map_err(|_| {
+                    StoreError::invalid_input(format!(
+                        "{prefix}_PASSWORD_FILE cannot be read: {path}"
+                    ))
+                })?);
                 raw.trim_end_matches(['\r', '\n']).to_owned()
             }
             // Optional here: dynamic credentials may supply them (checked when the pool opens).
@@ -147,7 +150,9 @@ impl PgConfig {
             need("ACTOR_ID")?,
         );
         if let Some(p) = var("PORT") {
-            c.port = p.parse().map_err(|_| StoreError::invalid_input("PORT"))?;
+            c.port = p.parse().map_err(|_| {
+                StoreError::invalid_input(format!("{prefix}_PORT must be a port number"))
+            })?;
         }
         if let Some(d) = var("DATABASE") {
             c.database = d;
@@ -167,9 +172,9 @@ impl PgConfig {
             (None, None) => None,
             (Some(cert), Some(key)) => Some((PathBuf::from(cert), PathBuf::from(key))),
             _ => {
-                return Err(StoreError::invalid_input(
-                    "CLIENT_CERT_FILE and CLIENT_KEY_FILE are set together",
-                ));
+                return Err(StoreError::invalid_input(format!(
+                    "{prefix}_CLIENT_CERT_FILE and {prefix}_CLIENT_KEY_FILE are set together"
+                )));
             }
         };
         c.tls13_only = match var("TLS_MIN_VERSION").as_deref() {
@@ -177,21 +182,20 @@ impl PgConfig {
             Some("1.3") => Some(true),
             Some("1.2") => Some(false),
             Some(_) => {
-                return Err(StoreError::invalid_input(
-                    "TLS_MIN_VERSION must be 1.2 or 1.3",
-                ));
+                return Err(StoreError::invalid_input(format!(
+                    "{prefix}_TLS_MIN_VERSION must be 1.2 or 1.3"
+                )));
             }
         };
         if let Some(n) = var("POOL_MAX") {
-            c.pool_max = n
-                .parse()
-                .map_err(|_| StoreError::invalid_input("POOL_MAX"))?;
+            c.pool_max = n.parse().map_err(|_| {
+                StoreError::invalid_input(format!("{prefix}_POOL_MAX must be a number"))
+            })?;
         }
         if let Some(ms) = var("TIMEOUT_MS") {
-            c.timeout = Duration::from_millis(
-                ms.parse()
-                    .map_err(|_| StoreError::invalid_input("TIMEOUT_MS"))?,
-            );
+            c.timeout = Duration::from_millis(ms.parse().map_err(|_| {
+                StoreError::invalid_input(format!("{prefix}_TIMEOUT_MS must be a number"))
+            })?);
         }
         Ok(c)
     }
@@ -272,10 +276,12 @@ impl PgConfig {
         let mut roots = RootCertStore::empty();
         match &self.ca_file {
             Some(path) => {
-                for cert in CertificateDer::pem_file_iter(path)
-                    .map_err(|_| StoreError::invalid_input("CA_FILE unreadable"))?
-                {
-                    let cert = cert.map_err(|_| StoreError::invalid_input("CA_FILE is not PEM"))?;
+                for cert in CertificateDer::pem_file_iter(path).map_err(|_| {
+                    StoreError::invalid_input(format!("CA_FILE cannot be read: {}", path.display()))
+                })? {
+                    let cert = cert.map_err(|_| {
+                        StoreError::invalid_input(format!("CA_FILE is not PEM: {}", path.display()))
+                    })?;
                     roots
                         .add(cert)
                         .map_err(|_| StoreError::invalid_input("CA_FILE certificate rejected"))?;
@@ -320,16 +326,27 @@ fn client_identity(
     key: &std::path::Path,
 ) -> StoreResult<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
     let chain = CertificateDer::pem_file_iter(cert)
-        .map_err(|_| StoreError::invalid_input("CLIENT_CERT_FILE unreadable"))?
+        .map_err(|_| {
+            StoreError::invalid_input(format!(
+                "CLIENT_CERT_FILE cannot be read: {}",
+                cert.display()
+            ))
+        })?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| StoreError::invalid_input("CLIENT_CERT_FILE is not PEM"))?;
+        .map_err(|_| {
+            StoreError::invalid_input(format!("CLIENT_CERT_FILE is not PEM: {}", cert.display()))
+        })?;
     if chain.is_empty() {
-        return Err(StoreError::invalid_input(
-            "CLIENT_CERT_FILE holds no certificate",
-        ));
+        return Err(StoreError::invalid_input(format!(
+            "CLIENT_CERT_FILE holds no certificate: {}",
+            cert.display()
+        )));
     }
     let key = PrivateKeyDer::from_pem_file(key).map_err(|_| {
-        StoreError::invalid_input("CLIENT_KEY_FILE unreadable or not a PEM private key")
+        StoreError::invalid_input(format!(
+            "CLIENT_KEY_FILE cannot be read or is not a PEM private key: {}",
+            key.display()
+        ))
     })?;
     Ok((chain, key))
 }
@@ -745,7 +762,7 @@ mod schema_setting_tests {
             let e = read(cert, key).err().unwrap();
             assert_eq!(
                 e.message(),
-                "CLIENT_CERT_FILE and CLIENT_KEY_FILE are set together"
+                "P_CLIENT_CERT_FILE and P_CLIENT_KEY_FILE are set together"
             );
         }
         assert!(read(None, None).unwrap().client_cert.is_none());
