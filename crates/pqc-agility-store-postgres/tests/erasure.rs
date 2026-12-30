@@ -1056,6 +1056,41 @@ fn fixes_after_review(
     close(true);
     let err = svc.verify_event_chain().unwrap_err().to_string();
     close(false);
-    assert!(err.contains("without a hold_released event"), "{err}");
+    assert!(
+        err.contains("without a matching hold_released event"),
+        "{err}"
+    );
     assert_eq!(svc.verify_event_chain().unwrap(), now);
+    // S1: after a release through the library, changing who released the hold, or re-opening it
+    // directly, fails verification.
+    svc.release_legal_hold(Some(org), &jack, Some(&jack_hold), &actor("AU-5"))
+        .unwrap();
+    svc.verify_event_chain().unwrap();
+    let released = query_text(
+        pool,
+        "SELECT released_by_sm_memb_id::text || '|' || release_ref \
+         FROM security_keys.data_subject_legal_holds WHERE legal_hold_id = $1::text::uuid",
+        &jack_hold,
+    );
+    let released = released[0].clone().unwrap();
+    let (by, reference) = released.split_once('|').unwrap();
+    let set = |by: Option<&str>, reference: Option<&str>| {
+        exec(
+            pool,
+            "UPDATE security_keys.data_subject_legal_holds SET \
+             released_datetime = CASE WHEN $2::text IS NULL THEN NULL ELSE now() END, \
+             released_datetime_epoch = CASE WHEN $2::text IS NULL THEN NULL ELSE 1 END, \
+             released_by_sm_memb_id = $2::text::uuid, release_ref = $3 \
+             WHERE legal_hold_id = $1::text::uuid",
+            &[&jack_hold, &by, &reference],
+        )
+    };
+    set(Some(by), Some("changed reference"));
+    let err = svc.verify_event_chain().unwrap_err().to_string();
+    assert!(err.contains("matching hold_released event"), "{err}");
+    set(None, None);
+    let err = svc.verify_event_chain().unwrap_err().to_string();
+    assert!(err.contains("re-opened"), "{err}");
+    set(Some(by), Some(reference));
+    svc.verify_event_chain().unwrap();
 }

@@ -110,8 +110,11 @@ What to check when updating:
   `previous_events` and `previous_last_row_hash`): checks the chain against a report kept from an
   earlier verification. Its last hash must still be the hash of event number `events`, so events
   removed and the head set back to match fail. Verification also fails when a legal hold record
-  has no `hold_placed` event, or a closed one no `hold_released` event (a record inserted or
-  closed outside the library).
+  has no `hold_placed` event for its tenant and data subject, a closed one no `hold_released`
+  event with its releasing actor and reference, or an open one a `hold_released` event (a record
+  inserted, closed, re-opened or changed outside the library). Events after the saved position
+  can still be removed without trace, and a matching well-formed event appended by someone with
+  write access passes until signed checkpoints cover the erasure chain.
 - `replay_erasure_events` on the `Erasure` facade (Rust) and the C library's erasure handle:
   verifies the erasure event chain first and replays nothing if it fails; then deletes again
   every key erased since the backup, and every key with a tombstone, and sets legal holds again

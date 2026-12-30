@@ -1540,21 +1540,31 @@ impl PgErasureService {
             )));
         }
         // Every hold record was placed, and every closed one released, through the library: each
-        // has its erasure event (a record inserted or closed directly has none).
+        // has its erasure event, for the same tenant and data subject, and a closed one the
+        // releasing actor and reference of its event (a record inserted, closed or changed directly
+        // has none); and no open record has a release event (a released hold re-opened).
         let holds = client
             .query_one(
                 &format!(
                     "SELECT (SELECT COUNT(*) FROM {k}.data_subject_legal_holds h WHERE NOT EXISTS \
                      (SELECT 1 FROM {k}.data_subject_erasure_events e WHERE e.outcome = 'hold_placed' \
-                     AND e.legal_hold_id = h.legal_hold_id)), \
+                     AND e.legal_hold_id = h.legal_hold_id AND e.data_subject_id = h.data_subject_id AND e.org_id IS NOT DISTINCT FROM h.org_id)), \
                      (SELECT COUNT(*) FROM {k}.data_subject_legal_holds h WHERE h.released_datetime IS NOT NULL \
                      AND NOT EXISTS (SELECT 1 FROM {k}.data_subject_erasure_events e \
+                     WHERE e.outcome = 'hold_released' AND e.legal_hold_id = h.legal_hold_id AND e.data_subject_id = h.data_subject_id AND e.org_id IS NOT DISTINCT FROM h.org_id \
+                     AND e.actor_sm_memb_id = h.released_by_sm_memb_id AND e.request_ref = h.release_ref)), \
+                     (SELECT COUNT(*) FROM {k}.data_subject_legal_holds h WHERE h.released_datetime IS NULL \
+                     AND EXISTS (SELECT 1 FROM {k}.data_subject_erasure_events e \
                      WHERE e.outcome = 'hold_released' AND e.legal_hold_id = h.legal_hold_id))"
                 ),
                 &[],
             )
             .map_err(dbe)?;
-        let (unplaced, unreleased) = (col::<i64>(&holds, 0)?, col::<i64>(&holds, 1)?);
+        let (unplaced, unreleased, reopened) = (
+            col::<i64>(&holds, 0)?,
+            col::<i64>(&holds, 1)?,
+            col::<i64>(&holds, 2)?,
+        );
         if unplaced > 0 {
             return Err(tampered(format!(
                 "{unplaced} legal hold record(s) without a hold_placed event"
@@ -1562,7 +1572,12 @@ impl PgErasureService {
         }
         if unreleased > 0 {
             return Err(tampered(format!(
-                "{unreleased} closed legal hold record(s) without a hold_released event"
+                "{unreleased} closed legal hold record(s) without a matching hold_released event (same releasing actor and reference)"
+            )));
+        }
+        if reopened > 0 {
+            return Err(tampered(format!(
+                "{reopened} open legal hold record(s) with a hold_released event: a released hold was re-opened"
             )));
         }
         // The head names the last event as well as its hash; both must be the walk's.

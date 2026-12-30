@@ -1011,6 +1011,40 @@ fn fixes_after_review(
     close(true);
     let err = svc.verify_event_chain().unwrap_err().to_string();
     close(false);
-    assert!(err.contains("without a hold_released event"), "{err}");
+    assert!(
+        err.contains("without a matching hold_released event"),
+        "{err}"
+    );
     assert_eq!(svc.verify_event_chain().unwrap(), now);
+    // S1: after a release through the library, changing who released the hold, or re-opening it
+    // directly, fails verification.
+    svc.release_legal_hold(Some(org), &jack, Some(&jack_hold), &actor("AU-5"))
+        .unwrap();
+    svc.verify_event_chain().unwrap();
+    let released = query_text(
+        pool,
+        "SELECT CONCAT(released_by_sm_memb_id, '|', release_ref) \
+         FROM security_keys.data_subject_legal_holds WHERE legal_hold_id = ?",
+        &jack_hold,
+    );
+    let released = released[0].clone().unwrap();
+    let (by, reference) = released.split_once('|').unwrap();
+    let set = |by: Option<&str>, reference: Option<&str>| {
+        exec(
+            pool,
+            "UPDATE security_keys.data_subject_legal_holds SET \
+             released_datetime = IF(? IS NULL, NULL, UTC_TIMESTAMP(6)), \
+             released_datetime_epoch = IF(? IS NULL, NULL, 1), \
+             released_by_sm_memb_id = ?, release_ref = ? WHERE legal_hold_id = ?",
+            (by, by, by, reference, &jack_hold),
+        )
+    };
+    set(Some(by), Some("changed reference"));
+    let err = svc.verify_event_chain().unwrap_err().to_string();
+    assert!(err.contains("matching hold_released event"), "{err}");
+    set(None, None);
+    let err = svc.verify_event_chain().unwrap_err().to_string();
+    assert!(err.contains("re-opened"), "{err}");
+    set(Some(by), Some(reference));
+    svc.verify_event_chain().unwrap();
 }
