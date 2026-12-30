@@ -131,6 +131,9 @@ What to check when updating:
   the variable with its prefix (`PQCA_DB_ACTOR_ID is required`), unreadable files give their
   path, and a cryptographic failure says what its reason means (`key_not_found: no key for this
   label, version, counterparty or data subject ...`) instead of repeating the reason.
+  The conformance vectors `core-operations-v1` carry the new messages (81 error entries; only
+  the message text changed, not the reasons, responses or randomness). Match errors on their
+  reason; the message text may still change before 1.0.
 
 ### Fixed
 
