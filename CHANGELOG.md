@@ -7,6 +7,25 @@ says what to check when you update.
 
 ## [Unreleased]
 
+What to check when updating:
+
+- Run the schema upgrade `upgrades/2026-12-hold-placed.sql` (MySQL, MariaDB or PostgreSQL) before
+  updating the services that place legal holds: they now record the outcome `hold_placed`, which
+  older databases refuse.
+
+### Added
+
+- Placing a legal hold through the erasure service records an erasure event, `hold_placed`, with
+  the hold reason as its reference (no personal data, as before). Releasing one already recorded
+  `hold_released`.
+
+### Fixed
+
+- `replay_erasure_events` (PostgreSQL, MySQL, MariaDB) now places and releases legal holds again,
+  in the order they happened, as well as deleting erased keys again. Before, a hold placed after
+  a backup was lost when that backup was restored, and a later erasure request could then run
+  despite it.
+
 ## [0.1.0-beta.13] - 2026-12-30
 
 What to check when updating:

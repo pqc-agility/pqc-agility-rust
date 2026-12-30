@@ -390,6 +390,20 @@ fn retention_aware_erasure() {
         reason(engine().open_subject_field(&ctx("pan_number", &bob), &vb, &bob)),
         Reason::KeyNotFound
     );
+    // Placing the hold is recorded with its reason, releasing it with the request reference.
+    let trail: Vec<String> = erase_pool
+        .get_conn()
+        .unwrap()
+        .exec(
+            "SELECT CONCAT(outcome, ':', request_ref) FROM security_keys.data_subject_erasure_events \
+             WHERE data_subject_id = ? AND outcome LIKE 'hold%' ORDER BY erasure_event_id",
+            (&bob,),
+        )
+        .unwrap();
+    assert_eq!(
+        trail,
+        ["hold_placed:Litigation hold LH-12", "hold_released:LH-12"]
+    );
 
     // ---- Carol: a cancelled request is never executed.
     let carol = uuid();
@@ -482,7 +496,38 @@ fn retention_aware_erasure() {
             .is_ok(),
         "restored from backup"
     );
+    // ---- Erin: a legal hold placed after the backup; the restore brings her keys back unheld.
+    let erin = uuid();
+    engine()
+        .protect_subject_field(&ctx("pan_number", &erin), b"ERIN", &erin, Some(&org))
+        .unwrap();
+    svc.set_legal_hold(Some(&org), &erin, "Regulator hold RH-7", &actor("RH-7"))
+        .unwrap();
+    let held = || -> Vec<String> {
+        erase_pool
+            .get_conn()
+            .unwrap()
+            .exec(
+                "SELECT CASE WHEN legal_hold THEN legal_hold_reason ELSE 'not held' END \
+                 FROM security_subject_keys.data_subject_keys WHERE data_subject_id = ?",
+                (&erin,),
+            )
+            .unwrap()
+    };
+    erase_pool
+        .get_conn()
+        .unwrap()
+        .exec_drop(
+            "UPDATE security_subject_keys.data_subject_keys SET legal_hold = FALSE, legal_hold_reason = NULL \
+             WHERE data_subject_id = ?",
+            (&erin,),
+        )
+        .unwrap();
+    assert_eq!(held(), ["not held"]);
+
     assert!(svc.replay_erasure_events(since).unwrap() >= 1);
+    // The replay placed Erin's hold again.
+    assert_eq!(held(), ["Regulator hold RH-7"]);
     assert_eq!(
         reason(engine().open_subject_field(&ctx("pan_number", &dave), &vd, &dave)),
         Reason::KeyNotFound

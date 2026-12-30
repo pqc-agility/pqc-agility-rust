@@ -10,7 +10,8 @@
 //!   the remaining labels are deferred and the request records when to look again;
 //! * [`MySqlErasureService::process_due`] (a scheduled job) completes deferred requests when due;
 //! * a tombstone keeps the surrogate identifier and blocks new subject keys until reinstated;
-//! * [`MySqlErasureService::replay_erasure_events`] re-applies executed erasures after a restore.
+//! * [`MySqlErasureService::replay_erasure_events`] re-applies executed erasures and legal holds
+//!   after a restore.
 //!
 //! The application clears the subject's blind indexes in its own stores and erases its own
 //! mapping data (e.g., email to identifier).
@@ -362,14 +363,23 @@ impl MySqlErasureService {
         .map_err(dbe)?;
         // Every matched row changes (the update time), so this is the number of keys.
         let n = tx.affected_rows();
-        if reason.is_none() && n > 0 {
+        if n > 0 {
+            // Placing a hold records its reason (no personal data), so that a replay after a
+            // restore of the subject keys can place it again.
+            let (outcome, reference) = match reason {
+                Some(r) => ("hold_placed", r),
+                None => (
+                    "hold_released",
+                    Self::reference(actor, "legal hold released"),
+                ),
+            };
             self.event(
                 &mut tx,
                 org_id,
                 data_subject_id,
                 None,
-                "hold_released",
-                Self::reference(actor, "legal hold released"),
+                outcome,
+                reference,
                 actor,
             )?;
         }
@@ -770,23 +780,60 @@ impl MySqlErasureService {
         Ok(n)
     }
 
-    /// After a restore of `security_subject_keys`, deletes again every subject key erased by an
-    /// event at or after `since_epoch_ms` (a backup's time); returns the number of keys deleted.
-    /// The events live in `security_keys`, which is backed up separately.
+    /// After a restore of `security_subject_keys`, replays the events at or after
+    /// `since_epoch_ms` (a backup's time), in the order they happened: every subject key erased
+    /// is deleted again, and every legal hold placed or released is placed or released again.
+    /// Returns the number of keys deleted. The events live in `security_keys`, which is backed up
+    /// separately.
     pub fn replay_erasure_events(&self, since_epoch_ms: u64) -> ProvisioningResult<u64> {
         let mut conn = self.pool.get_conn().map_err(dbe)?;
-        let events: Vec<(Option<String>, String, Option<String>)> = conn
+        #[allow(clippy::type_complexity)]
+        let events: Vec<(
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            i64,
+        )> = conn
             .exec(
                 format!(
-                    "SELECT org_id, data_subject_id, key_label FROM {}.data_subject_erasure_events \
-                     WHERE outcome = 'executed' AND event_datetime_epoch >= ? ORDER BY erasure_event_id",
+                    "SELECT org_id, data_subject_id, key_label, outcome, request_ref, actor_sm_memb_id, \
+                     event_datetime_epoch FROM {}.data_subject_erasure_events \
+                     WHERE outcome IN ('executed', 'hold_placed', 'hold_released') \
+                     AND event_datetime_epoch >= ? ORDER BY erasure_event_id",
                     self.k
                 ),
                 (i64::try_from(since_epoch_ms).unwrap_or(i64::MAX),),
             )
             .map_err(dbe)?;
         let mut deleted: u64 = 0;
-        for (org, subject, label) in events {
+        for (org, subject, label, outcome, reference, actor, epoch) in events {
+            if outcome != "executed" {
+                // A hold placed or released after the backup: the same change again, dated and
+                // attributed as the event was.
+                let reason = (outcome == "hold_placed").then_some(reference.as_str());
+                conn.exec_drop(
+                    format!(
+                        "UPDATE {}.data_subject_keys SET legal_hold = ?, legal_hold_reason = ?, \
+                         last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? \
+                         WHERE org_id <=> ? AND data_subject_id = ?",
+                        self.s
+                    ),
+                    (
+                        reason.is_some(),
+                        reason,
+                        time::datetime(u64::try_from(epoch).unwrap_or(0)),
+                        epoch,
+                        &actor,
+                        org.as_deref(),
+                        &subject,
+                    ),
+                )
+                .map_err(dbe)?;
+                continue;
+            }
             let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
             tx.exec_drop(
                 format!(

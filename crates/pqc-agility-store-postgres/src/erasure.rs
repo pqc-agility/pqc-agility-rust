@@ -11,7 +11,8 @@
 //!   the remaining labels are deferred and the request records when to look again;
 //! * [`PgErasureService::process_due`] (a scheduled job) completes deferred requests when due;
 //! * a tombstone keeps the surrogate identifier and blocks new subject keys until reinstated;
-//! * [`PgErasureService::replay_erasure_events`] re-applies executed erasures after a restore.
+//! * [`PgErasureService::replay_erasure_events`] re-applies executed erasures and legal holds
+//!   after a restore.
 //!
 //! The application clears the subject's blind indexes in its own stores and erases its own
 //! mapping data (e.g., email to identifier).
@@ -377,14 +378,23 @@ impl PgErasureService {
                 ],
             )
             .map_err(dbe)?;
-        if reason.is_none() && n > 0 {
+        if n > 0 {
+            // Placing a hold records its reason (no personal data), so that a replay after a
+            // restore of the subject keys can place it again.
+            let (outcome, reference) = match reason {
+                Some(r) => ("hold_placed", r),
+                None => (
+                    "hold_released",
+                    Self::reference(actor, "legal hold released"),
+                ),
+            };
             self.event(
                 &mut tx,
                 org_id,
                 data_subject_id,
                 None,
-                "hold_released",
-                Self::reference(actor, "legal hold released"),
+                outcome,
+                reference,
                 actor,
             )?;
         }
@@ -824,17 +834,22 @@ impl PgErasureService {
         Ok(n)
     }
 
-    /// After a restore of `security_subject_keys`, deletes again every subject key erased by an
-    /// event at or after `since_epoch_ms` (a backup's time); returns the number of keys deleted.
-    /// The events live in `security_keys`, which is backed up separately.
+    /// After a restore of `security_subject_keys`, replays the events at or after
+    /// `since_epoch_ms` (a backup's time), in the order they happened: every subject key erased
+    /// is deleted again, and every legal hold placed or released is placed or released again.
+    /// Returns the number of keys deleted. The events live in `security_keys`, which is backed up
+    /// separately.
     pub fn replay_erasure_events(&self, since_epoch_ms: u64) -> ProvisioningResult<u64> {
         let mut conn = self.pool.get()?;
         let client = conn.client()?;
         let events = client
             .query(
                 &format!(
-                    "SELECT org_id::text, data_subject_id::text, key_label FROM {}.data_subject_erasure_events \
-                     WHERE outcome = 'executed' AND event_datetime_epoch >= $1::bigint ORDER BY erasure_event_id",
+                    "SELECT org_id::text, data_subject_id::text, key_label, outcome, request_ref, \
+                     actor_sm_memb_id::text, event_datetime, event_datetime_epoch \
+                     FROM {}.data_subject_erasure_events \
+                     WHERE outcome IN ('executed', 'hold_placed', 'hold_released') \
+                     AND event_datetime_epoch >= $1::bigint ORDER BY erasure_event_id",
                     self.k
                 ),
                 &[&i64::try_from(since_epoch_ms).unwrap_or(i64::MAX)],
@@ -843,6 +858,28 @@ impl PgErasureService {
         let mut deleted: u64 = 0;
         for r in &events {
             let (org, subject, label) = (opt_text(r, 0)?, text(r, 1)?, opt_text(r, 2)?);
+            let outcome = text(r, 3)?;
+            if outcome != "executed" {
+                // A hold placed or released after the backup: the same change again, dated and
+                // attributed as the event was.
+                let reason = (outcome == "hold_placed").then(|| text(r, 4)).transpose()?;
+                let actor = text(r, 5)?;
+                let at: std::time::SystemTime = r.try_get(6).map_err(dbe)?;
+                let epoch: i64 = r.try_get(7).map_err(dbe)?;
+                client
+                    .execute(
+                        &format!(
+                            "UPDATE {}.data_subject_keys SET legal_hold = $1, legal_hold_reason = $2, \
+                             last_updated_datetime = $3, last_updated_datetime_epoch = $4::bigint, \
+                             last_updated_by_sm_memb_id = $5::text::uuid \
+                             WHERE org_id IS NOT DISTINCT FROM $6::text::uuid AND data_subject_id = $7::text::uuid",
+                            self.s
+                        ),
+                        &[&reason.is_some(), &reason, &at, &epoch, &actor, &org, &subject],
+                    )
+                    .map_err(dbe)?;
+                continue;
+            }
             let n = client
                 .query_one(
                     &format!(
