@@ -60,6 +60,11 @@ What to check when updating:
   anything else is refused with `invalid_request`.
 - Rust: `EventChainReport` gains `last_row_hash` and `last_erasure_event_id` and is no longer
   `Copy`.
+- The schema upgrades `2026-12-erasure-chain.sql` and `2026-12-legal-holds.sql` give
+  `pqca_erasure_operator` UPDATE only on the columns the library changes: on
+  `data_subject_erasure_chain_head` the last event, last hash and update time, and on
+  `data_subject_legal_holds` the release columns. A role of your own that runs erasures needs the
+  same column grants, and no table-wide UPDATE on these two tables.
 - Node.js: methods that take an options object refuse a plain value in its place, an unknown
   option name, and an identifier option that is not a string (`invalid_request`).
 
@@ -98,6 +103,12 @@ What to check when updating:
   of the latest open hold. `release_legal_hold` takes an optional `legal_hold_id` to release one
   hold; without it, every open hold of the subject. `ERASURE_EVENT:v1` includes the hold
   identifier, so the chain covers which hold each event placed or released.
+- `verify_event_chain_with(previous)` (Rust `Erasure`; C library: `verify_event_chain` with
+  `previous_events` and `previous_last_row_hash`): checks the chain against a report kept from an
+  earlier verification. Its last hash must still be the hash of event number `events`, so events
+  removed and the head set back to match fail. Verification also fails when a legal hold record
+  has no `hold_placed` event, or a closed one no `hold_released` event (a record inserted or
+  closed outside the library).
 - `replay_erasure_events` on the `Erasure` facade (Rust) and the C library's erasure handle:
   verifies the erasure event chain first and replays nothing if it fails; then deletes again
   every key erased since the backup, and every key with a tombstone, and sets legal holds again

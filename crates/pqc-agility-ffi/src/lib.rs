@@ -563,7 +563,10 @@ pub mod operations {
             "reinstate",
             &["actor", "org_id", "data_subject_id", "key_label"],
         ),
-        ("verify_event_chain", &[]),
+        (
+            "verify_event_chain",
+            &["previous_events", "previous_last_row_hash"],
+        ),
         ("replay_erasure_events", &["actor", "since_epoch_ms"]),
     ];
     pub(crate) const CORE_FIELDS: &[(&str, &[&str])] = &[

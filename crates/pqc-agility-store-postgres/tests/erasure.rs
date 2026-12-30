@@ -741,6 +741,9 @@ fn retention_aware_erasure() {
     fixes_after_review(
         &svc,
         &erase_pool,
+        &config(&host, port, "pqca_tamper", "tamper-test-only")
+            .pool()
+            .unwrap(),
         &org,
         today,
         &|subject: &str, label: &str| {
@@ -773,6 +776,7 @@ fn exec(pool: &PgPool, sql: &str, params: &[&(dyn postgres::types::ToSql + Sync)
 fn fixes_after_review(
     svc: &PgErasureService,
     pool: &PgPool,
+    tamper: &PgPool,
     org: &str,
     today: &str,
     new_key: &dyn Fn(&str, &str),
@@ -795,13 +799,25 @@ fn fixes_after_review(
     };
     let some = |v: &[&str]| v.iter().map(|s| Some((*s).to_owned())).collect::<Vec<_>>();
 
+    // The erasure operator may not change where the chain began (column grants).
+    assert!(
+        pool.get()
+            .unwrap()
+            .client()
+            .unwrap()
+            .execute(
+                "UPDATE security_keys.data_subject_erasure_chain_head SET unchained_event_count = 5",
+                &[],
+            )
+            .is_err()
+    );
     // M1: the report names the head; a missing head, or a changed start record, fails.
     let report = svc.verify_event_chain().unwrap();
     assert_eq!(report.last_row_hash.len(), 64);
     assert!(report.last_erasure_event_id.is_some(), "{report:?}");
     let rename = |from: &str, to: &str| {
         exec(
-            pool,
+            tamper,
             "UPDATE security_keys.data_subject_erasure_chain_head SET chain_name = $2 WHERE chain_name = $1",
             &[&from, &to],
         )
@@ -812,7 +828,7 @@ fn fixes_after_review(
     assert!(err.contains("no chain head"), "{err}");
     let set_start = |n: i64| {
         exec(
-            pool,
+            tamper,
             "UPDATE security_keys.data_subject_erasure_chain_head SET unchained_event_count = unchained_event_count + $1 \
              WHERE chain_name = 'data_subject_erasure_events'",
             &[&n],
@@ -825,7 +841,7 @@ fn fixes_after_review(
     // The head's last event identifier must be the chain's last event.
     let set_last = |id: &str| {
         exec(
-            pool,
+            tamper,
             "UPDATE security_keys.data_subject_erasure_chain_head SET last_erasure_event_id = $1::text::uuid \
              WHERE chain_name = 'data_subject_erasure_events'",
             &[&id],
@@ -992,4 +1008,54 @@ fn fixes_after_review(
         )])
     );
     assert!(svc.verify_event_chain().unwrap().events > report.events);
+    // R1: a report saved earlier still matches: its hash is the hash of its event number.
+    let now = svc.verify_event_chain_with(&report).unwrap();
+    assert!(now.events > report.events);
+    let moved = |events: u64, last_row_hash: &str| pqc_agility_core::erasure::EventChainReport {
+        events,
+        unchained_before_upgrade: 0,
+        last_row_hash: last_row_hash.to_owned(),
+        last_erasure_event_id: None,
+    };
+    // A saved hash no longer at its position, or more events saved than the chain has: removed.
+    let err = svc
+        .verify_event_chain_with(&moved(report.events, &now.last_row_hash))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("saved hash"), "{err}");
+    let err = svc
+        .verify_event_chain_with(&moved(now.events.saturating_add(1), &now.last_row_hash))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("fewer than"), "{err}");
+    let err = svc
+        .verify_event_chain_with(&moved(1, "not hex"))
+        .unwrap_err();
+    assert!(
+        matches!(err, ProvisioningError::Invalid("last_row_hash")),
+        "{err:?}"
+    );
+    // R7: a hold record closed directly, with no hold_released event, fails verification.
+    let jack_hold = query_text(
+        pool,
+        "SELECT legal_hold_id::text FROM security_keys.data_subject_legal_holds WHERE data_subject_id = $1::text::uuid",
+        &jack,
+    );
+    let jack_hold = jack_hold[0].clone().unwrap();
+    let close = |closed: bool| {
+        exec(
+            pool,
+            "UPDATE security_keys.data_subject_legal_holds SET \
+             released_datetime = CASE WHEN $2 THEN now() END, \
+             released_datetime_epoch = CASE WHEN $2 THEN 1 END, \
+             released_by_sm_memb_id = CASE WHEN $2 THEN placed_by_sm_memb_id END \
+             WHERE legal_hold_id = $1::text::uuid",
+            &[&jack_hold, &closed],
+        )
+    };
+    close(true);
+    let err = svc.verify_event_chain().unwrap_err().to_string();
+    close(false);
+    assert!(err.contains("without a hold_released event"), "{err}");
+    assert_eq!(svc.verify_event_chain().unwrap(), now);
 }

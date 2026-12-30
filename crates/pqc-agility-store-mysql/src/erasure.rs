@@ -112,21 +112,27 @@ impl MySqlErasureService {
             )
             .map_err(dbe)?;
         if exists.is_none() {
-            // A concurrent first writer may insert it too: the unique name keeps one row. The row
-            // records where the chain begins: the events written before it (no hashes) are
+            // A concurrent first writer may insert it too: the unique name keeps one row, and
+            // the second insert fails as a duplicate, which means the row is there. (No
+            // ON DUPLICATE KEY UPDATE: MariaDB would require UPDATE on every inserted column,
+            // and the erasure operator may update only the columns the library changes.) The
+            // row records where the chain begins: the events written before it (no hashes) are
             // counted, with the newest one's time, and verification requires both to stay.
-            conn.exec_drop(
+            let created = conn.exec_drop(
                 format!(
                     "INSERT INTO {k}.data_subject_erasure_chain_head (data_subject_erasure_chain_head_id, chain_name, \
                      last_erasure_event_id, last_row_hash, updated_datetime, unchained_event_count, unchained_until_epoch) \
                      SELECT ?, ?, NULL, ?, UTC_TIMESTAMP(6), COUNT(*), COALESCE(MAX(event_datetime_epoch), 0) \
-                     FROM {k}.data_subject_erasure_events WHERE row_hash IS NULL \
-                     ON DUPLICATE KEY UPDATE {k}.data_subject_erasure_chain_head.chain_name = {k}.data_subject_erasure_chain_head.chain_name",
+                     FROM {k}.data_subject_erasure_events WHERE row_hash IS NULL",
                     k = self.k
                 ),
                 (self.uuid()?, ERASURE_CHAIN, hex(&GENESIS)),
-            )
-            .map_err(dbe)?;
+            );
+            match created {
+                Ok(()) => {}
+                Err(e) if crate::is_duplicate(&e) => {}
+                Err(e) => return Err(dbe(e)),
+            }
         }
         conn.start_transaction(TxOpts::default()).map_err(dbe)
     }
@@ -1382,6 +1388,23 @@ impl MySqlErasureService {
     /// and `events` with a copy kept outside the database. The head's last event identifier
     /// must be the last event the walk reaches, and the whole check reads one snapshot.
     pub fn verify_event_chain(&self) -> ProvisioningResult<EventChainReport> {
+        self.verify(None)
+    }
+
+    /// [`Self::verify_event_chain`], and also checks the chain against a report saved from an
+    /// earlier verification and kept outside the database: its `last_row_hash` must still be the
+    /// hash of event number `events`. Events removed and the head set back to match, which the
+    /// database alone cannot show, fail here. Only `events` and `last_row_hash` of `previous`
+    /// are used.
+    pub fn verify_event_chain_with(
+        &self,
+        previous: &EventChainReport,
+    ) -> ProvisioningResult<EventChainReport> {
+        self.verify(Some(previous))
+    }
+
+    fn verify(&self, previous: Option<&EventChainReport>) -> ProvisioningResult<EventChainReport> {
+        let saved = saved_position(previous)?;
         let tampered = |m: String| ProvisioningError::Store(StoreError::data(m));
         type Row = (
             String,
@@ -1497,6 +1520,14 @@ impl MySqlErasureService {
             prev = computed;
             walked_id = Some(id);
             count = count.saturating_add(1);
+            if let Some((n, hash)) = saved
+                && count == n
+                && prev != hash
+            {
+                return Err(tampered(format!(
+                    "the saved hash is not the hash of event {n} of the chain: events were removed or the chain was rebuilt"
+                )));
+            }
         }
         if prev != head {
             return Err(tampered(
@@ -1505,6 +1536,39 @@ impl MySqlErasureService {
         }
         if count != chained {
             return Err(tampered("erasure events outside the chain".to_owned()));
+        }
+        if let Some((n, _)) = saved
+            && count < n
+        {
+            return Err(tampered(format!(
+                "the chain has {count} event(s), fewer than the {n} saved: events were removed"
+            )));
+        }
+        // Every hold record was placed, and every closed one released, through the library: each
+        // has its erasure event (a record inserted or closed directly has none).
+        let holds: Option<(i64, i64)> = conn
+            .exec_first(
+                format!(
+                    "SELECT (SELECT COUNT(*) FROM {k}.data_subject_legal_holds h WHERE NOT EXISTS \
+                     (SELECT 1 FROM {k}.data_subject_erasure_events e WHERE e.outcome = 'hold_placed' \
+                     AND e.legal_hold_id = h.legal_hold_id)), \
+                     (SELECT COUNT(*) FROM {k}.data_subject_legal_holds h WHERE h.released_datetime IS NOT NULL \
+                     AND NOT EXISTS (SELECT 1 FROM {k}.data_subject_erasure_events e \
+                     WHERE e.outcome = 'hold_released' AND e.legal_hold_id = h.legal_hold_id))"
+                ),
+                (),
+            )
+            .map_err(dbe)?;
+        let (unplaced, unreleased) = holds.unwrap_or_default();
+        if unplaced > 0 {
+            return Err(tampered(format!(
+                "{unplaced} legal hold record(s) without a hold_placed event"
+            )));
+        }
+        if unreleased > 0 {
+            return Err(tampered(format!(
+                "{unreleased} closed legal hold record(s) without a hold_released event"
+            )));
         }
         // The head names the last event as well as its hash; both must be the walk's.
         if last_id != walked_id {
@@ -1520,4 +1584,19 @@ impl MySqlErasureService {
             last_erasure_event_id: walked_id,
         })
     }
+}
+
+/// The position a saved report names: its event count and last hash (32 zero bytes for none).
+fn saved_position(
+    previous: Option<&EventChainReport>,
+) -> ProvisioningResult<Option<(u64, [u8; 32])>> {
+    let Some(p) = previous else {
+        return Ok(None);
+    };
+    let hash =
+        unhex32(&p.last_row_hash).map_err(|_| ProvisioningError::Invalid("last_row_hash"))?;
+    if (p.events == 0) != (hash == GENESIS) {
+        return Err(ProvisioningError::Invalid("last_row_hash"));
+    }
+    Ok(Some((p.events, hash)))
 }

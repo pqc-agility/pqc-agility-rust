@@ -209,10 +209,24 @@ impl Erasure {
     /// chain began (no hashes; counted, not checked) changed in number or gained a later one.
     /// The hash is not keyed: removing the newest events and setting the head back, or adding
     /// an event at the end, by someone who can write to the database is not visible from the
-    /// database alone. Keep the returned `last_row_hash` and `events` elsewhere: at the next
-    /// verification the saved hash must still be in the chain as the hash of event `events`.
+    /// database alone. Keep the returned report elsewhere and pass it to
+    /// [`Self::verify_event_chain_with`] next time. Also fails if a legal hold record has no
+    /// `hold_placed` event, or a closed one no `hold_released` event (written or closed directly).
     pub fn verify_event_chain(&self) -> ProvisioningResult<EventChainReport> {
         both!(self, s => s.verify_event_chain())
+    }
+
+    /// [`Self::verify_event_chain`], and also checks the chain against a report saved from an
+    /// earlier verification and kept outside the database: its `last_row_hash` must still be the
+    /// hash of event number `events` (only those two fields are used). Fails if events were
+    /// removed and the head set back to match, which the database alone cannot show. An event
+    /// added at the end with a valid hash by someone who can write to the database still passes:
+    /// only signed checkpoints would show that.
+    pub fn verify_event_chain_with(
+        &self,
+        previous: &EventChainReport,
+    ) -> ProvisioningResult<EventChainReport> {
+        both!(self, s => s.verify_event_chain_with(previous))
     }
 
     /// After a restore of the subject keys (`security_subject_keys`) from a backup taken at

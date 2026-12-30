@@ -1,7 +1,7 @@
 //! The erasure handle: retention-aware erasure (Blueprint Section 9.8) under the erasure
 //! operator's own database user (`pqca_erasure_operator`).
 
-use pqca::erasure::{Deferral, ErasedLabel, Erasure, RetentionRule};
+use pqca::erasure::{Deferral, ErasedLabel, Erasure, EventChainReport, RetentionRule};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -165,7 +165,23 @@ impl ErasureHandle {
                 json!({ "reinstated": n }).to_string()
             }
             "verify_event_chain" => {
-                let r = e.verify_event_chain()?;
+                // A report saved from an earlier verification: both fields or neither.
+                let events = crate::core_form::opt_u64_any(&req, "previous_events")?;
+                let hash = opt_str(&req, "previous_last_row_hash")?;
+                let r = match (events, hash) {
+                    (None, None) => e.verify_event_chain()?,
+                    (Some(events), Some(hash)) => e.verify_event_chain_with(&EventChainReport {
+                        events,
+                        unchained_before_upgrade: 0,
+                        last_row_hash: hash.to_owned(),
+                        last_erasure_event_id: None,
+                    })?,
+                    _ => {
+                        return Err(FfiError::request(
+                            "previous_events and previous_last_row_hash are given together",
+                        ));
+                    }
+                };
                 json!({
                     "events": r.events,
                     "unchained_before_upgrade": r.unchained_before_upgrade,
