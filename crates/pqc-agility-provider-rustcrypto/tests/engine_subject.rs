@@ -3,7 +3,9 @@
 
 // Tests may panic: a failed assertion or unwrap is a test failure. Library code may not
 // (workspace lints in Cargo.toml).
+// The engine's own hold calls are deprecated (they record no erasure event); still covered here.
 #![allow(
+    deprecated,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,

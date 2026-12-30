@@ -20,11 +20,15 @@ use std::sync::Arc;
 
 use mysql::prelude::Queryable;
 use mysql::{Transaction, TxOpts};
+use pqc_agility_core::audit::{ErasureEvent, GENESIS};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::engine::StoreError;
 use pqc_agility_core::erasure::{
-    check_optional_label, check_ref, check_subject, deferral_outcome, retention_rule_columns,
+    ERASURE_CHAIN, check_optional_label, check_ref, check_subject, deferral_outcome,
+    retention_rule_columns,
 };
+use pqc_agility_core::ids::is_canonical_uuid;
+use pqc_agility_core::provisioning::{hex, unhex32};
 use pqc_agility_core::retention::{
     LabelDecision, RetentionConstraint, RetentionRule, decide, is_date,
 };
@@ -33,7 +37,9 @@ use crate::provisioning::{ActorContext, ProvisioningError, ProvisioningResult};
 
 // The result types are shared with the other store adapters.
 use crate::{ident, time};
-pub use pqc_agility_core::erasure::{Deferral, ErasedLabel, ErasureDecision};
+pub use pqc_agility_core::erasure::{
+    Deferral, ErasedLabel, ErasureDecision, EventChainReport, HoldRelease, LegalHold, ReplayReport,
+};
 
 fn dbe(e: mysql::Error) -> ProvisioningError {
     ProvisioningError::Store(crate::db(e))
@@ -91,6 +97,56 @@ impl MySqlErasureService {
             .ok_or(ProvisioningError::Store(StoreError::unavailable("random")))
     }
 
+    /// Starts a transaction, after making sure the erasure event chain head exists. The first
+    /// use creates the row, with an identifier the library generates, in a statement of its own:
+    /// inside the transaction, the locking read of a missing row would take a gap lock, and two
+    /// first writers would then deadlock on their inserts.
+    fn begin<'c>(&self, conn: &'c mut crate::PooledConn) -> ProvisioningResult<Transaction<'c>> {
+        let exists: Option<u8> = conn
+            .exec_first(
+                format!(
+                    "SELECT 1 FROM {}.data_subject_erasure_chain_head WHERE chain_name = ?",
+                    self.k
+                ),
+                (ERASURE_CHAIN,),
+            )
+            .map_err(dbe)?;
+        if exists.is_none() {
+            // A concurrent first writer may insert it too: the unique name keeps one row.
+            conn.exec_drop(
+                format!(
+                    "INSERT INTO {}.data_subject_erasure_chain_head (data_subject_erasure_chain_head_id, chain_name, \
+                     last_erasure_event_id, last_row_hash, updated_datetime) VALUES (?, ?, NULL, ?, UTC_TIMESTAMP(6)) \
+                     ON DUPLICATE KEY UPDATE chain_name = chain_name",
+                    self.k
+                ),
+                (self.uuid()?, ERASURE_CHAIN, hex(&GENESIS)),
+            )
+            .map_err(dbe)?;
+        }
+        conn.start_transaction(TxOpts::default()).map_err(dbe)
+    }
+
+    /// Locks the erasure event chain head and returns its last hash. A transaction that writes
+    /// an event and also moves the erasure counter takes this lock first, so two such
+    /// transactions always lock in the same order. The transaction comes from [`Self::begin`],
+    /// which creates the head at first use.
+    fn lock_chain(&self, tx: &mut Transaction<'_>) -> ProvisioningResult<[u8; 32]> {
+        let head: Option<String> = tx
+            .exec_first(
+                format!(
+                    "SELECT last_row_hash FROM {}.data_subject_erasure_chain_head WHERE chain_name = ? FOR UPDATE",
+                    self.k
+                ),
+                (ERASURE_CHAIN,),
+            )
+            .map_err(dbe)?;
+        unhex32(&head.ok_or(ProvisioningError::NotFound(
+            "data_subject_erasure_chain_head",
+        ))?)
+    }
+
+    /// Appends an event to `data_subject_erasure_events` and to its hash chain.
     #[allow(clippy::too_many_arguments)]
     fn event(
         &self,
@@ -102,25 +158,79 @@ impl MySqlErasureService {
         request_ref: &str,
         actor: &ActorContext,
     ) -> ProvisioningResult<()> {
+        self.event_with_hold(
+            tx,
+            org_id,
+            data_subject_id,
+            key_label,
+            None,
+            outcome,
+            request_ref,
+            actor,
+        )
+    }
+
+    /// [`Self::event`], naming a legal hold (`hold_placed`, `hold_released`).
+    #[allow(clippy::too_many_arguments)]
+    fn event_with_hold(
+        &self,
+        tx: &mut Transaction<'_>,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: Option<&str>,
+        legal_hold_id: Option<&str>,
+        outcome: &str,
+        request_ref: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        let prev = self.lock_chain(tx)?;
         let ms = time::now_ms();
+        let id = self.uuid()?;
+        let reference: String = request_ref.chars().take(200).collect();
+        let row_hash = hex(&ErasureEvent {
+            erasure_event_id: &id,
+            org_id,
+            data_subject_id,
+            key_label,
+            legal_hold_id,
+            outcome,
+            request_ref: &reference,
+            actor: &actor.actor_id,
+            event_datetime_epoch: ms,
+        }
+        .row_hash(&prev)
+        .map_err(|_| ProvisioningError::Invalid("erasure event field"))?);
         let params: Vec<mysql::Value> = vec![
-            self.uuid()?.into(),
+            id.as_str().into(),
             org_id.into(),
             data_subject_id.into(),
             key_label.into(),
             outcome.into(),
-            request_ref.chars().take(200).collect::<String>().into(),
+            reference.into(),
             actor.actor_id.as_str().into(),
             time::datetime(ms).into(),
             i64::try_from(ms).unwrap_or(i64::MAX).into(),
+            hex(&prev).into(),
+            row_hash.as_str().into(),
+            legal_hold_id.into(),
         ];
         tx.exec_drop(
             format!(
                 "INSERT INTO {}.data_subject_erasure_events (erasure_event_id, org_id, data_subject_id, key_label, outcome, \
-                 request_ref, actor_sm_memb_id, event_datetime, event_datetime_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 request_ref, actor_sm_memb_id, event_datetime, event_datetime_epoch, prev_row_hash, row_hash, \
+                 legal_hold_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 self.k
             ),
             params,
+        )
+        .map_err(dbe)?;
+        tx.exec_drop(
+            format!(
+                "UPDATE {}.data_subject_erasure_chain_head SET last_erasure_event_id = ?, last_row_hash = ?, \
+                 updated_datetime = ? WHERE chain_name = ?",
+                self.k
+            ),
+            (&id, &row_hash, time::datetime(ms), ERASURE_CHAIN),
         )
         .map_err(dbe)
     }
@@ -149,7 +259,7 @@ impl MySqlErasureService {
         let (until, trigger, days) = retention_rule_columns(rule)?;
         let k = &self.k;
         let mut conn = self.pool.get_conn().map_err(dbe)?;
-        let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
+        let mut tx = self.begin(&mut conn)?;
         let ms = time::now_ms();
         let (now, epoch) = (time::datetime(ms), i64::try_from(ms).unwrap_or(i64::MAX));
         let existing: Option<String> = tx
@@ -239,7 +349,7 @@ impl MySqlErasureService {
             return Err(ProvisioningError::Invalid("trigger_name or occurred_on"));
         }
         let mut conn = self.pool.get_conn().map_err(dbe)?;
-        let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
+        let mut tx = self.begin(&mut conn)?;
         let ms = time::now_ms();
         tx.exec_drop(
             format!(
@@ -278,7 +388,7 @@ impl MySqlErasureService {
         check_actor(actor)?;
         check_subject(org_id, data_subject_id)?;
         let mut conn = self.pool.get_conn().map_err(dbe)?;
-        let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
+        let mut tx = self.begin(&mut conn)?;
         let ms = time::now_ms();
         tx.exec_drop(
             format!(
@@ -306,55 +416,55 @@ impl MySqlErasureService {
 
     // ------------------------------------------------------------------------- legal holds
 
-    /// Places a legal hold on every key of a data subject (e.g., litigation); erasure of those
-    /// keys is deferred until the hold is released. The reason (1 to 200 characters) must not
-    /// contain personal data. Returns the number of keys held.
+    /// Places a legal hold on a data subject (e.g., litigation): records the hold, with a new
+    /// identifier, flags every key of the subject as held, and records `hold_placed` with the
+    /// reason as its reference. Erasure of those keys is deferred until every hold on the subject
+    /// is released. The reason (1 to 200 characters) must not contain personal data.
     pub fn set_legal_hold(
         &self,
         org_id: Option<&str>,
         data_subject_id: &str,
         reason: &str,
         actor: &ActorContext,
-    ) -> ProvisioningResult<u64> {
-        check_ref(reason, "reason")?;
-        self.hold(org_id, data_subject_id, Some(reason), actor)
-    }
-
-    /// Releases a data subject's legal hold and records `hold_released`; a deferred erasure then
-    /// runs at the next [`Self::process_due`]. Returns the number of keys released.
-    pub fn release_legal_hold(
-        &self,
-        org_id: Option<&str>,
-        data_subject_id: &str,
-        actor: &ActorContext,
-    ) -> ProvisioningResult<u64> {
-        self.hold(org_id, data_subject_id, None, actor)
-    }
-
-    fn hold(
-        &self,
-        org_id: Option<&str>,
-        data_subject_id: &str,
-        reason: Option<&str>,
-        actor: &ActorContext,
-    ) -> ProvisioningResult<u64> {
+    ) -> ProvisioningResult<LegalHold> {
         check_actor(actor)?;
         check_subject(org_id, data_subject_id)?;
+        check_ref(reason, "reason")?;
+        let id = self.uuid()?;
         let mut conn = self.pool.get_conn().map_err(dbe)?;
-        let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
+        let mut tx = self.begin(&mut conn)?;
+        // The chain head before the subject keys (see lock_chain).
+        self.lock_chain(&mut tx)?;
         let ms = time::now_ms();
+        let epoch = i64::try_from(ms).unwrap_or(i64::MAX);
         tx.exec_drop(
             format!(
-                "UPDATE {}.data_subject_keys SET legal_hold = ?, legal_hold_reason = ?, \
+                "INSERT INTO {}.data_subject_legal_holds (legal_hold_id, org_id, data_subject_id, hold_reason, \
+                 placed_datetime, placed_datetime_epoch, placed_by_sm_memb_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                self.k
+            ),
+            (
+                &id,
+                org_id,
+                data_subject_id,
+                reason,
+                time::datetime(ms),
+                epoch,
+                &actor.actor_id,
+            ),
+        )
+        .map_err(dbe)?;
+        tx.exec_drop(
+            format!(
+                "UPDATE {}.data_subject_keys SET legal_hold = 1, legal_hold_reason = ?, \
                  last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? \
                  WHERE org_id <=> ? AND data_subject_id = ?",
                 self.s
             ),
             (
-                reason.is_some(),
                 reason,
                 time::datetime(ms),
-                i64::try_from(ms).unwrap_or(i64::MAX),
+                epoch,
                 &actor.actor_id,
                 org_id,
                 data_subject_id,
@@ -362,29 +472,140 @@ impl MySqlErasureService {
         )
         .map_err(dbe)?;
         // Every matched row changes (the update time), so this is the number of keys.
-        let n = tx.affected_rows();
-        if n > 0 {
-            // Placing a hold records its reason (no personal data), so that a replay after a
-            // restore of the subject keys can place it again.
-            let (outcome, reference) = match reason {
-                Some(r) => ("hold_placed", r),
-                None => (
-                    "hold_released",
-                    Self::reference(actor, "legal hold released"),
+        let keys = tx.affected_rows();
+        // The reason is the reference (no personal data), so that a replay after a restore of
+        // the subject keys can place the hold again.
+        self.event_with_hold(
+            &mut tx,
+            org_id,
+            data_subject_id,
+            None,
+            Some(&id),
+            "hold_placed",
+            reason,
+            actor,
+        )?;
+        tx.commit().map_err(dbe)?;
+        Ok(LegalHold {
+            legal_hold_id: id,
+            keys,
+        })
+    }
+
+    /// Releases legal holds on a data subject: the hold `legal_hold_id`, or every open hold when
+    /// `None`; records `hold_released` for each. While another hold stays open, the keys stay
+    /// held, with that hold's reason. Otherwise they are released, and a deferred erasure runs at
+    /// the next [`Self::process_due`]. Releasing every hold also releases keys held with no hold
+    /// record (placed by the deprecated `Engine::set_legal_hold`, or before 0.1.0-beta.14), with
+    /// one `hold_released` event that names no hold. A `legal_hold_id` that is not an open hold
+    /// of this subject is not found.
+    pub fn release_legal_hold(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        legal_hold_id: Option<&str>,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<HoldRelease> {
+        check_actor(actor)?;
+        check_subject(org_id, data_subject_id)?;
+        if legal_hold_id.is_some_and(|id| !is_canonical_uuid(id)) {
+            return Err(ProvisioningError::Invalid("legal_hold_id"));
+        }
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut tx = self.begin(&mut conn)?;
+        // The chain head before the subject keys (see lock_chain).
+        self.lock_chain(&mut tx)?;
+        let ms = time::now_ms();
+        let epoch = i64::try_from(ms).unwrap_or(i64::MAX);
+        let release_ref = Self::reference(actor, "legal hold released");
+        let closed: Vec<String> = tx
+            .exec(
+                format!(
+                    "SELECT legal_hold_id FROM {}.data_subject_legal_holds WHERE org_id <=> ? \
+                     AND data_subject_id = ? AND released_datetime IS NULL AND (? IS NULL OR legal_hold_id = ?) \
+                     ORDER BY legal_hold_id FOR UPDATE",
+                    self.k
                 ),
-            };
+                (org_id, data_subject_id, legal_hold_id, legal_hold_id),
+            )
+            .map_err(dbe)?;
+        if legal_hold_id.is_some() && closed.is_empty() {
+            return Err(ProvisioningError::NotFound("open legal hold"));
+        }
+        for id in &closed {
+            tx.exec_drop(
+                format!(
+                    "UPDATE {}.data_subject_legal_holds SET released_datetime = ?, released_datetime_epoch = ?, \
+                     released_by_sm_memb_id = ?, release_ref = ? WHERE legal_hold_id = ?",
+                    self.k
+                ),
+                (time::datetime(ms), epoch, &actor.actor_id, release_ref, id),
+            )
+            .map_err(dbe)?;
+        }
+        // The latest hold still open, if any, keeps the keys held.
+        let open: Option<String> = tx
+            .exec_first(
+                format!(
+                    "SELECT hold_reason FROM {}.data_subject_legal_holds WHERE org_id <=> ? \
+                     AND data_subject_id = ? AND released_datetime IS NULL ORDER BY placed_datetime_epoch DESC, legal_hold_id DESC LIMIT 1",
+                    self.k
+                ),
+                (org_id, data_subject_id),
+            )
+            .map_err(dbe)?;
+        tx.exec_drop(
+            format!(
+                "UPDATE {}.data_subject_keys SET legal_hold = ?, legal_hold_reason = ?, \
+                 last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? \
+                 WHERE org_id <=> ? AND data_subject_id = ? AND legal_hold = 1",
+                self.s
+            ),
+            (
+                open.is_some(),
+                &open,
+                time::datetime(ms),
+                epoch,
+                &actor.actor_id,
+                org_id,
+                data_subject_id,
+            ),
+        )
+        .map_err(dbe)?;
+        let keys_released = if open.is_some() {
+            0
+        } else {
+            tx.affected_rows()
+        };
+        for id in &closed {
+            self.event_with_hold(
+                &mut tx,
+                org_id,
+                data_subject_id,
+                None,
+                Some(id),
+                "hold_released",
+                release_ref,
+                actor,
+            )?;
+        }
+        if closed.is_empty() && keys_released > 0 {
+            // Keys held with no hold record.
             self.event(
                 &mut tx,
                 org_id,
                 data_subject_id,
                 None,
-                outcome,
-                reference,
+                "hold_released",
+                release_ref,
                 actor,
             )?;
         }
         tx.commit().map_err(dbe)?;
-        Ok(n)
+        Ok(HoldRelease {
+            holds_released: u64::try_from(closed.len()).unwrap_or(u64::MAX),
+            keys_released,
+        })
     }
 
     // ------------------------------------------------------------------------- requests
@@ -408,7 +629,7 @@ impl MySqlErasureService {
         }
         let id = self.uuid()?;
         let mut conn = self.pool.get_conn().map_err(dbe)?;
-        let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
+        let mut tx = self.begin(&mut conn)?;
         let ms = time::now_ms();
         let params: Vec<mysql::Value> = vec![
             id.as_str().into(),
@@ -480,7 +701,9 @@ impl MySqlErasureService {
             .map_err(dbe)?;
         let mut erased: Vec<ErasedLabel> = Vec::new();
         for request_id in due {
-            let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
+            let mut tx = self.begin(&mut conn)?;
+            // The chain head before the erasure counter (see lock_chain).
+            self.lock_chain(&mut tx)?;
             // Lock the request; a concurrent run may have completed or cancelled it.
             let row: Option<(Option<String>, String, Option<String>, String)> = tx
                 .exec_first(
@@ -594,7 +817,8 @@ impl MySqlErasureService {
                     )
                     .map_err(dbe)?;
                     // Engines drop their cached subject keys at their next operation.
-                    tx.exec_drop(erasure_head_update(k), ()).map_err(dbe)?;
+                    tx.exec_drop(crate::erasure_counter_upsert(k), (self.uuid()?,))
+                        .map_err(dbe)?;
                     let tombstoned: Option<u8> = tx
                         .exec_first(
                             format!(
@@ -707,7 +931,7 @@ impl MySqlErasureService {
         check_ref(reason, "reason")?;
         let k = &self.k;
         let mut conn = self.pool.get_conn().map_err(dbe)?;
-        let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
+        let mut tx = self.begin(&mut conn)?;
         let row: Option<(Option<String>, String, Option<String>, String)> = tx
             .exec_first(
                 format!(
@@ -756,7 +980,7 @@ impl MySqlErasureService {
         check_actor(actor)?;
         check_subject(org_id, data_subject_id)?;
         let mut conn = self.pool.get_conn().map_err(dbe)?;
-        let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
+        let mut tx = self.begin(&mut conn)?;
         tx.exec_drop(
             format!(
                 "UPDATE {}.data_subject_tombstones SET reinstated_datetime = ?, reinstated_by_sm_memb_id = ? \
@@ -780,61 +1004,30 @@ impl MySqlErasureService {
         Ok(n)
     }
 
-    /// After a restore of `security_subject_keys`, replays the events at or after
+    /// After a restore of `security_subject_keys`, replays the erasure events at or after
     /// `since_epoch_ms` (a backup's time), in the order they happened: every subject key erased
-    /// is deleted again, and every legal hold placed or released is placed or released again.
-    /// Returns the number of keys deleted. The events live in `security_keys`, which is backed up
-    /// separately.
-    pub fn replay_erasure_events(&self, since_epoch_ms: u64) -> ProvisioningResult<u64> {
+    /// is deleted again, and so is every key that still has a tombstone. Legal holds are then set
+    /// again from the hold records: every key of a subject with an open hold is held, with the
+    /// reason of its latest one, and a key held at the backup whose holds were all released
+    /// since is released. The events and hold records live in `security_keys`, which is backed
+    /// up separately. Run [`Self::verify_event_chain`] first; the `Erasure` facade does.
+    pub fn replay_erasure_events(&self, since_epoch_ms: u64) -> ProvisioningResult<ReplayReport> {
+        let since = i64::try_from(since_epoch_ms).unwrap_or(i64::MAX);
         let mut conn = self.pool.get_conn().map_err(dbe)?;
-        #[allow(clippy::type_complexity)]
-        let events: Vec<(
-            Option<String>,
-            String,
-            Option<String>,
-            String,
-            String,
-            String,
-            i64,
-        )> = conn
+        let events: Vec<(Option<String>, String, Option<String>)> = conn
             .exec(
                 format!(
-                    "SELECT org_id, data_subject_id, key_label, outcome, request_ref, actor_sm_memb_id, \
-                     event_datetime_epoch FROM {}.data_subject_erasure_events \
-                     WHERE outcome IN ('executed', 'hold_placed', 'hold_released') \
-                     AND event_datetime_epoch >= ? ORDER BY erasure_event_id",
+                    "SELECT org_id, data_subject_id, key_label FROM {}.data_subject_erasure_events \
+                     WHERE outcome = 'executed' AND event_datetime_epoch >= ? \
+                     ORDER BY event_datetime_epoch, erasure_event_id",
                     self.k
                 ),
-                (i64::try_from(since_epoch_ms).unwrap_or(i64::MAX),),
+                (since,),
             )
             .map_err(dbe)?;
         let mut deleted: u64 = 0;
-        for (org, subject, label, outcome, reference, actor, epoch) in events {
-            if outcome != "executed" {
-                // A hold placed or released after the backup: the same change again, dated and
-                // attributed as the event was.
-                let reason = (outcome == "hold_placed").then_some(reference.as_str());
-                conn.exec_drop(
-                    format!(
-                        "UPDATE {}.data_subject_keys SET legal_hold = ?, legal_hold_reason = ?, \
-                         last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? \
-                         WHERE org_id <=> ? AND data_subject_id = ?",
-                        self.s
-                    ),
-                    (
-                        reason.is_some(),
-                        reason,
-                        time::datetime(u64::try_from(epoch).unwrap_or(0)),
-                        epoch,
-                        &actor,
-                        org.as_deref(),
-                        &subject,
-                    ),
-                )
-                .map_err(dbe)?;
-                continue;
-            }
-            let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
+        for (org, subject, label) in events {
+            let mut tx = self.begin(&mut conn)?;
             tx.exec_drop(
                 format!(
                     "DELETE FROM {}.data_subject_keys WHERE org_id <=> ? AND data_subject_id = ? AND (? IS NULL OR key_label = ?)",
@@ -845,21 +1038,177 @@ impl MySqlErasureService {
             .map_err(dbe)?;
             let n = tx.affected_rows();
             if n > 0 {
-                tx.exec_drop(erasure_head_update(&self.k), ())
+                tx.exec_drop(crate::erasure_counter_upsert(&self.k), (self.uuid()?,))
                     .map_err(dbe)?;
             }
             tx.commit().map_err(dbe)?;
             deleted = deleted.saturating_add(n);
         }
-        Ok(deleted)
+        // Keys erased without an event (Engine::erase_data_subject writes only a tombstone):
+        // every key that still has a tombstone not reinstated is deleted again.
+        let mut tx = self.begin(&mut conn)?;
+        tx.exec_drop(
+            format!(
+                "DELETE FROM {s}.data_subject_keys WHERE EXISTS (SELECT 1 FROM {k}.data_subject_tombstones t \
+                 WHERE t.reinstated_datetime IS NULL AND t.org_id <=> {s}.data_subject_keys.org_id \
+                 AND t.data_subject_id = {s}.data_subject_keys.data_subject_id \
+                 AND t.key_label = {s}.data_subject_keys.key_label)",
+                s = self.s,
+                k = self.k
+            ),
+            (),
+        )
+        .map_err(dbe)?;
+        let n = tx.affected_rows();
+        if n > 0 {
+            tx.exec_drop(crate::erasure_counter_upsert(&self.k), (self.uuid()?,))
+                .map_err(dbe)?;
+        }
+        tx.commit().map_err(dbe)?;
+        let deleted = deleted.saturating_add(n);
+        // The legal holds, in one transaction that locks the chain head first, as the hold
+        // operations do: a hold placed or released meanwhile waits, so the flags match the records.
+        let (k, s) = (&self.k, &self.s);
+        let mut tx = self.begin(&mut conn)?;
+        self.lock_chain(&mut tx)?;
+        tx.exec_drop(
+            format!(
+            "UPDATE {s}.data_subject_keys dk JOIN (SELECT org_id, data_subject_id, hold_reason, placed_datetime, \
+             placed_datetime_epoch, placed_by_sm_memb_id FROM (SELECT h.org_id, h.data_subject_id, h.hold_reason, \
+             h.placed_datetime, h.placed_datetime_epoch, h.placed_by_sm_memb_id, ROW_NUMBER() OVER \
+             (PARTITION BY h.org_id, h.data_subject_id ORDER BY h.placed_datetime_epoch DESC, h.legal_hold_id DESC) AS n \
+             FROM {k}.data_subject_legal_holds h WHERE h.released_datetime IS NULL) x WHERE x.n = 1) o \
+             ON dk.org_id <=> o.org_id AND dk.data_subject_id = o.data_subject_id \
+             SET dk.legal_hold = 1, dk.legal_hold_reason = o.hold_reason, dk.last_updated_datetime = o.placed_datetime, \
+             dk.last_updated_datetime_epoch = o.placed_datetime_epoch, dk.last_updated_by_sm_memb_id = o.placed_by_sm_memb_id \
+             WHERE NOT (dk.legal_hold = 1 AND dk.legal_hold_reason <=> o.hold_reason)"
+            ),
+            (),
+        )
+        .map_err(dbe)?;
+        let placed = tx.affected_rows();
+        tx.exec_drop(
+            format!(
+                "UPDATE {s}.data_subject_keys dk JOIN (SELECT org_id, data_subject_id, actor_sm_memb_id, event_datetime, \
+                 event_datetime_epoch FROM (SELECT e.org_id, e.data_subject_id, e.actor_sm_memb_id, e.event_datetime, \
+                 e.event_datetime_epoch, ROW_NUMBER() OVER (PARTITION BY e.org_id, e.data_subject_id \
+                 ORDER BY e.event_datetime_epoch DESC, e.erasure_event_id DESC) AS n FROM {k}.data_subject_erasure_events e \
+                 WHERE e.outcome = 'hold_released' AND e.event_datetime_epoch >= ?) x WHERE x.n = 1) r \
+                 ON dk.org_id <=> r.org_id AND dk.data_subject_id = r.data_subject_id \
+                 SET dk.legal_hold = 0, dk.legal_hold_reason = NULL, dk.last_updated_datetime = r.event_datetime, \
+                 dk.last_updated_datetime_epoch = r.event_datetime_epoch, dk.last_updated_by_sm_memb_id = r.actor_sm_memb_id \
+                 WHERE dk.legal_hold = 1 AND NOT EXISTS (SELECT 1 FROM {k}.data_subject_legal_holds h \
+                 WHERE h.released_datetime IS NULL AND h.org_id <=> dk.org_id AND h.data_subject_id = dk.data_subject_id)"
+            ),
+            (since,),
+        )
+        .map_err(dbe)?;
+        let released = tx.affected_rows();
+        tx.commit().map_err(dbe)?;
+        Ok(ReplayReport {
+            keys_deleted: deleted,
+            hold_changes: placed.saturating_add(released),
+        })
     }
-}
 
-/// Moves the erasure counter read by the engines' key change check (one statement of the
-/// transaction that deletes subject keys).
-fn erasure_head_update(k: &str) -> String {
-    format!(
-        "UPDATE {k}.data_subject_erasure_head SET erasure_count = erasure_count + 1, \
-         updated_datetime = UTC_TIMESTAMP(6) WHERE head_name = 'data_subject_keys'"
-    )
+    /// Verifies the erasure event chain (`ERASURE_EVENT:v1`, contracts Section 4.4): follows
+    /// the links from the start, recomputes every `row_hash` from the stored fields, and requires
+    /// the last event to match the chain head and every chained event to be reached. Events
+    /// written before the upgrade that added the chain have no hashes: they are counted, and one
+    /// written after the chain began fails, since the library writes none.
+    pub fn verify_event_chain(&self) -> ProvisioningResult<EventChainReport> {
+        let tampered = |m: String| ProvisioningError::Store(StoreError::data(m));
+        type Row = (
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+        );
+        let k = &self.k;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let head: Option<String> = conn
+            .exec_first(
+                format!(
+                    "SELECT last_row_hash FROM {k}.data_subject_erasure_chain_head WHERE chain_name = ?"
+                ),
+                (ERASURE_CHAIN,),
+            )
+            .map_err(dbe)?;
+        // No head row: no event yet, so the chain ends at its start.
+        let head = match head {
+            Some(head) => unhex32(&head)?,
+            None => GENESIS,
+        };
+        let counts: Option<(u64, u64, u64)> = conn
+            .exec_first(
+                format!(
+                    "SELECT COUNT(row_hash), COUNT(*) - COUNT(row_hash), \
+                     (SELECT COUNT(*) FROM {k}.data_subject_erasure_events u WHERE u.row_hash IS NULL \
+                      AND u.event_datetime_epoch > (SELECT f.event_datetime_epoch FROM {k}.data_subject_erasure_events f \
+                      WHERE f.prev_row_hash = ?)) \
+                     FROM {k}.data_subject_erasure_events"
+                ),
+                (hex(&GENESIS),),
+            )
+            .map_err(dbe)?;
+        let (chained, unchained, late) = counts.unwrap_or_default();
+        if late > 0 {
+            return Err(tampered(format!(
+                "{late} erasure event(s) without a hash written after the chain began"
+            )));
+        }
+        let sql = format!(
+            "SELECT erasure_event_id, org_id, data_subject_id, key_label, outcome, request_ref, actor_sm_memb_id, \
+             event_datetime_epoch, row_hash, legal_hold_id FROM {k}.data_subject_erasure_events WHERE prev_row_hash = ?"
+        );
+        let mut prev = GENESIS;
+        let mut count: u64 = 0;
+        // The unique key on prev_row_hash keeps the walk linear; a cycle needs a hash collision,
+        // but the walk stops after the number of chained events anyway.
+        while count <= chained {
+            let Some(r): Option<Row> = conn.exec_first(&sql, (hex(&prev),)).map_err(dbe)? else {
+                break;
+            };
+            let (id, org_id, subject, key_label, outcome, request_ref, actor, epoch, stored, hold) =
+                r;
+            let epoch = u64::try_from(epoch)
+                .map_err(|_| tampered(format!("erasure event {id} was altered")))?;
+            let computed = ErasureEvent {
+                erasure_event_id: &id,
+                org_id: org_id.as_deref(),
+                data_subject_id: &subject,
+                key_label: key_label.as_deref(),
+                legal_hold_id: hold.as_deref(),
+                outcome: &outcome,
+                request_ref: &request_ref,
+                actor: &actor,
+                event_datetime_epoch: epoch,
+            }
+            .row_hash(&prev)
+            .map_err(|_| tampered(format!("erasure event {id} was altered")))?;
+            if stored.as_deref() != Some(hex(&computed).as_str()) {
+                return Err(tampered(format!("erasure event {id} was altered")));
+            }
+            prev = computed;
+            count = count.saturating_add(1);
+        }
+        if prev != head {
+            return Err(tampered(
+                "the erasure event chain does not end at the recorded head".to_owned(),
+            ));
+        }
+        if count != chained {
+            return Err(tampered("erasure events outside the chain".to_owned()));
+        }
+        Ok(EventChainReport {
+            events: count,
+            unchained_before_upgrade: unchained,
+        })
+    }
 }

@@ -45,6 +45,45 @@ pub struct ErasureDecision {
     pub completed: bool,
 }
 
+/// Result of verifying the erasure event chain (`ERASURE_EVENT:v1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventChainReport {
+    /// Events in the chain, all checked.
+    pub events: u64,
+    /// Events written before the upgrade that added the chain: counted, not checked.
+    pub unchained_before_upgrade: u64,
+}
+
+/// A legal hold placed through the erasure service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegalHold {
+    /// The hold's identifier (UUIDv7); give it to `release_legal_hold` to release this hold only.
+    pub legal_hold_id: String,
+    /// The subject's keys now flagged as held.
+    pub keys: u64,
+}
+
+/// Result of releasing legal holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldRelease {
+    /// Hold records closed.
+    pub holds_released: u64,
+    /// Keys no longer held: 0 while another hold on the subject stays open.
+    pub keys_released: u64,
+}
+
+/// Result of replaying erasure events after a restore of the subject keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayReport {
+    /// Subject keys deleted again.
+    pub keys_deleted: u64,
+    /// Subject keys whose legal hold flag or reason was set again from the hold records.
+    pub hold_changes: u64,
+}
+
+/// Name of the erasure event chain in `data_subject_erasure_chain_head`.
+pub const ERASURE_CHAIN: &str = "data_subject_erasure_events";
+
 /// The subject (and tenant, if any) must be canonical UUIDs.
 pub fn check_subject(org_id: Option<&str>, data_subject_id: &str) -> ProvisioningResult<()> {
     if !is_canonical_uuid(data_subject_id) || org_id.is_some_and(|o| !is_canonical_uuid(o)) {

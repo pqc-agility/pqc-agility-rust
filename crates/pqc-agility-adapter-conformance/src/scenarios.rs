@@ -598,14 +598,21 @@ fn ds_07(cx: &Ctx<'_>, s: SubjectRoles<'_>) -> Outcome {
             "insert",
         )?;
     }
-    let one = st(s.erasure.delete(Some(&org), &subject, Some(&l1)), "delete")?;
+    let one = st(
+        s.erasure
+            .delete(Some(&org), &subject, Some(&l1), &cx.uuid()?),
+        "delete",
+    )?;
     ensure(
         one == 1
             && st(s.runtime.find(Some(&org), &subject, &l1), "find")?.is_none()
             && st(s.runtime.find(Some(&org), &subject, &l2), "find")?.is_some(),
         || "deleting one label".into(),
     )?;
-    let rest = st(s.erasure.delete(Some(&org), &subject, None), "delete")?;
+    let rest = st(
+        s.erasure.delete(Some(&org), &subject, None, &cx.uuid()?),
+        "delete",
+    )?;
     ensure(
         rest == 1
             && st(

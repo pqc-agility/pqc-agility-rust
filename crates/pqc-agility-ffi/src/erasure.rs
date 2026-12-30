@@ -65,7 +65,8 @@ impl ErasureHandle {
 
     /// Runs an operation: `set_retention`, `record_trigger`, `release_retention`,
     /// `set_legal_hold`, `release_legal_hold`, `request_erasure`, `process_due`,
-    /// `cancel_request`, `reinstate`. Returns the response JSON.
+    /// `cancel_request`, `reinstate`, `verify_event_chain`, `replay_erasure_events`. Returns the
+    /// response JSON.
     pub fn call(&self, operation: &str, request_json: &str) -> FfiResult<Zeroizing<String>> {
         if let Some(out) = crate::operations::gate(crate::operations::ERASURE, operation)? {
             return Ok(out);
@@ -133,13 +134,18 @@ impl ErasureHandle {
                 json!({ "erased": erased.iter().map(erased_json).collect::<Vec<_>>() }).to_string()
             }
             "set_legal_hold" => {
-                let n =
+                let h =
                     e.set_legal_hold(org, subject()?, str_field(&req, "reason")?, &actor(&req)?)?;
-                json!({ "keys": n }).to_string()
+                json!({ "legal_hold_id": h.legal_hold_id, "keys": h.keys }).to_string()
             }
             "release_legal_hold" => {
-                let n = e.release_legal_hold(org, subject()?, &actor(&req)?)?;
-                json!({ "keys": n }).to_string()
+                let r = e.release_legal_hold(
+                    org,
+                    subject()?,
+                    opt_str(&req, "legal_hold_id")?,
+                    &actor(&req)?,
+                )?;
+                json!({ "holds_released": r.holds_released, "keys": r.keys_released }).to_string()
             }
             "cancel_request" => {
                 e.cancel_request(
@@ -157,6 +163,18 @@ impl ErasureHandle {
                     &actor(&req)?,
                 )?;
                 json!({ "reinstated": n }).to_string()
+            }
+            "verify_event_chain" => {
+                let r = e.verify_event_chain()?;
+                json!({ "events": r.events, "unchained_before_upgrade": r.unchained_before_upgrade })
+                    .to_string()
+            }
+            "replay_erasure_events" => {
+                let since = crate::core_form::opt_u64_any(&req, "since_epoch_ms")?
+                    .ok_or_else(|| FfiError::request("since_epoch_ms is required"))?;
+                let r = e.replay_erasure_events(since)?;
+                json!({ "keys_deleted": r.keys_deleted, "hold_changes": r.hold_changes })
+                    .to_string()
             }
             other => return Err(crate::unknown_operation(other)),
         };

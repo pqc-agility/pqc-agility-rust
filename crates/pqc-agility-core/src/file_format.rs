@@ -19,7 +19,7 @@ pub const MAGIC: &[u8; 4] = b"PQCF";
 /// `FILE_HEADER:v1` fields.
 #[derive(Debug, Clone, Copy)]
 pub struct FileHeader<'a> {
-    /// File identifier (UUIDv7 or UUIDv8).
+    /// File identifier (a canonical UUID; the library creates UUIDv7).
     pub file_id: &'a str,
     /// Tenant identifier; `None` for application-scope keys.
     pub org_id: Option<&'a str>,

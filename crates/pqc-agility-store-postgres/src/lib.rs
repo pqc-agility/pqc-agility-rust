@@ -149,6 +149,20 @@ pub(crate) fn version(row: &Row, i: usize) -> StoreResult<u32> {
         .map_err(|_| StoreError::invalid_input("key version out of range"))
 }
 
+/// The start of an upsert that moves the erasure counter read by the engines' key change check,
+/// creating its row (with the identifier bound at `id_param`) at the first deletion. Followed by a
+/// `WHERE` and [`ERASURE_COUNTER_CONFLICT`].
+pub(crate) fn erasure_counter_insert(k: &str, id_param: &str) -> String {
+    format!(
+        "INSERT INTO {k}.data_subject_erasure_head AS h (data_subject_erasure_head_id, head_name, erasure_count, \
+         updated_datetime) SELECT {id_param}::uuid, 'data_subject_keys', 1, (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')"
+    )
+}
+
+/// The end of the counter upsert: an existing row counts one more.
+pub(crate) const ERASURE_COUNTER_CONFLICT: &str = "ON CONFLICT (head_name) DO UPDATE SET \
+     erasure_count = h.erasure_count + 1, updated_datetime = EXCLUDED.updated_datetime";
+
 pub(crate) fn epoch_ms(t: SystemTime) -> i64 {
     t.duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
@@ -352,9 +366,9 @@ impl Sql {
             dsk_delete: format!(
                 "WITH d AS (DELETE FROM {s}.data_subject_keys WHERE org_id IS NOT DISTINCT FROM $1 AND data_subject_id = $2 \
                  AND ($3::varchar IS NULL OR key_label = $3) RETURNING 1), \
-                 u AS (UPDATE {k}.data_subject_erasure_head SET erasure_count = erasure_count + 1, \
-                 updated_datetime = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') WHERE head_name = 'data_subject_keys' \
-                 AND EXISTS (SELECT 1 FROM d)) SELECT COUNT(*) FROM d"
+                 u AS ({counter} WHERE EXISTS (SELECT 1 FROM d) {counter_conflict}) SELECT COUNT(*) FROM d",
+                counter = erasure_counter_insert(k, "$4"),
+                counter_conflict = ERASURE_COUNTER_CONFLICT
             ),
             tomb_check: format!(
                 "SELECT 1 FROM {k}.data_subject_tombstones WHERE org_id IS NOT DISTINCT FROM $1 AND data_subject_id = $2 \
@@ -631,12 +645,10 @@ impl KeyMetadataRepository for PgStore {
         let row = self
             .query_opt(&self.sql.change_marks, &[])?
             .ok_or_else(|| StoreError::data("no change marks"))?;
-        let chain_head = col::<Option<String>>(&row, 0)?.ok_or_else(|| {
-            StoreError::data("audit_chain_head has no key_lifecycle_audit_log row")
-        })?;
-        let erasures = col::<Option<i64>>(&row, 1)?.ok_or_else(|| {
-            StoreError::data("data_subject_erasure_head has no data_subject_keys row")
-        })?;
+        // The library creates each head row at first use: no row is the start (no audit event,
+        // no erasure).
+        let chain_head = col::<Option<String>>(&row, 0)?.unwrap_or_else(|| "0".repeat(64));
+        let erasures = col::<Option<i64>>(&row, 1)?.unwrap_or(0);
         Ok(ChangeMarks {
             chain_head,
             erasures: u64::try_from(erasures).unwrap_or(0),
@@ -1046,12 +1058,18 @@ impl DataSubjectKeyRepository for PgStore {
         org_id: Option<&str>,
         data_subject_id: &str,
         key_label: Option<&str>,
+        counter_id: &str,
     ) -> StoreResult<u64> {
         // One statement: the erasure counter moves in the same transaction as the deletion.
         let row = self
             .query_opt(
                 &self.sql.dsk_delete,
-                &[&ouid(org_id)?, &uid(data_subject_id)?, &key_label],
+                &[
+                    &ouid(org_id)?,
+                    &uid(data_subject_id)?,
+                    &key_label,
+                    &uid(counter_id)?,
+                ],
             )?
             .ok_or_else(|| StoreError::data("no row from the subject key deletion"))?;
         Ok(u64::try_from(col::<i64>(&row, 0)?).unwrap_or(0))

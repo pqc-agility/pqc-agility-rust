@@ -487,10 +487,7 @@ impl Sql {
                  FROM {k}.key_lifecycle_audit_log l JOIN c ON l.prev_row_hash = c.row_hash WHERE c.n < ?) \
                  SELECT row_hash, org_id, key_label, target_table, target_id FROM c ORDER BY n"
             ),
-            erasure_head_update: format!(
-                "UPDATE {k}.data_subject_erasure_head SET erasure_count = erasure_count + 1, \
-                 updated_datetime = UTC_TIMESTAMP(6) WHERE head_name = 'data_subject_keys'"
-            ),
+            erasure_head_update: erasure_counter_upsert(k),
             current_version: format!(
                 "SELECT MAX(key_version) FROM {k}.message_encryption_keys \
                  WHERE key_owner = 'self' AND org_id <=> ? AND key_label = ? AND is_active_status = 'active'"
@@ -977,12 +974,10 @@ impl KeyMetadataRepository for MySqlStore {
             .exec_first(&self.sql.change_marks, ())
             .map_err(db)?;
         let (head, erasures) = row.ok_or_else(|| StoreError::data("no change marks"))?;
-        let chain_head = head.ok_or_else(|| {
-            StoreError::data("audit_chain_head has no key_lifecycle_audit_log row")
-        })?;
-        let erasures = erasures.ok_or_else(|| {
-            StoreError::data("data_subject_erasure_head has no data_subject_keys row")
-        })?;
+        // The library creates each head row at first use: no row is the start (no audit event,
+        // no erasure).
+        let chain_head = head.unwrap_or_else(|| "0".repeat(64));
+        let erasures = erasures.unwrap_or(0);
         Ok(ChangeMarks {
             chain_head,
             erasures: u64::try_from(erasures).unwrap_or(0),
@@ -1374,6 +1369,7 @@ impl DataSubjectKeyRepository for MySqlStore {
         org_id: Option<&str>,
         data_subject_id: &str,
         key_label: Option<&str>,
+        counter_id: &str,
     ) -> StoreResult<u64> {
         // The erasure counter moves in the same transaction as the deletion.
         let mut c = self.conn()?;
@@ -1385,7 +1381,7 @@ impl DataSubjectKeyRepository for MySqlStore {
         .map_err(db)?;
         let deleted = tx.affected_rows();
         if deleted > 0 {
-            tx.exec_drop(&self.sql.erasure_head_update, ())
+            tx.exec_drop(&self.sql.erasure_head_update, (counter_id,))
                 .map_err(db)?;
         }
         tx.commit().map_err(db)?;
@@ -1435,6 +1431,17 @@ impl DataSubjectKeyRepository for MySqlStore {
         .map_err(db)?;
         Ok(c.affected_rows())
     }
+}
+
+/// Moves the erasure counter read by the engines' key change check (one statement of the
+/// transaction that deletes subject keys), creating its row at the first deletion with the
+/// identifier bound to the one parameter.
+pub(crate) fn erasure_counter_upsert(k: &str) -> String {
+    format!(
+        "INSERT INTO {k}.data_subject_erasure_head (data_subject_erasure_head_id, head_name, erasure_count, \
+         updated_datetime) VALUES (?, 'data_subject_keys', 1, UTC_TIMESTAMP(6)) \
+         ON DUPLICATE KEY UPDATE erasure_count = erasure_count + 1, updated_datetime = UTC_TIMESTAMP(6)"
+    )
 }
 
 #[cfg(test)]

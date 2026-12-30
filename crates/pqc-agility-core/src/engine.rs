@@ -3588,6 +3588,13 @@ impl AsyncEngine {
 
     /// Places a legal hold on a data subject's keys (e.g., KYC or AML retention). The reason must
     /// not contain personal data.
+    ///
+    /// Deprecated: it records no erasure event, so the hold has no history and is not placed
+    /// again by the replay after a restore.
+    #[deprecated(
+        since = "0.1.0-beta.14",
+        note = "use pqc_agility::Erasure::set_legal_hold, which records the hold as an erasure event; removed before 1.0"
+    )]
     pub async fn set_legal_hold(
         &self,
         org_id: Option<&str>,
@@ -3611,6 +3618,12 @@ impl AsyncEngine {
 
     /// Releases a legal hold. A deferred erasure runs when
     /// [`erase_data_subject`](Self::erase_data_subject) is called again.
+    ///
+    /// Deprecated: it records no erasure event.
+    #[deprecated(
+        since = "0.1.0-beta.14",
+        note = "use pqc_agility::Erasure::release_legal_hold, which records the release as an erasure event; removed before 1.0"
+    )]
     pub async fn release_legal_hold(
         &self,
         org_id: Option<&str>,
@@ -3657,9 +3670,10 @@ impl AsyncEngine {
                     .map_err(store)?;
                 return Ok(ErasureOutcome::DeferredLegalHold);
             }
+            let counter_id = self.new_uuid_v7()?;
             let deleted = ports
                 .keys
-                .delete(org_id, data_subject_id, None)
+                .delete(org_id, data_subject_id, None, &counter_id)
                 .await
                 .map_err(store)?;
             for label in keys.iter().map(|k| k.key_label.as_str()) {
@@ -4147,6 +4161,11 @@ impl Engine {
     }
 
     /// See [`AsyncEngine::set_legal_hold`].
+    #[deprecated(
+        since = "0.1.0-beta.14",
+        note = "use pqc_agility::Erasure::set_legal_hold, which records the hold as an erasure event; removed before 1.0"
+    )]
+    #[allow(deprecated)] // the wrapper of a deprecated method
     pub fn set_legal_hold(
         &self,
         org_id: Option<&str>,
@@ -4157,6 +4176,11 @@ impl Engine {
     }
 
     /// See [`AsyncEngine::release_legal_hold`].
+    #[deprecated(
+        since = "0.1.0-beta.14",
+        note = "use pqc_agility::Erasure::release_legal_hold, which records the release as an erasure event; removed before 1.0"
+    )]
+    #[allow(deprecated)] // the wrapper of a deprecated method
     pub fn release_legal_hold(
         &self,
         org_id: Option<&str>,

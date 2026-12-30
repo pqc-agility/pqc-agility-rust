@@ -197,20 +197,34 @@ impl PgProvisioning {
     }
 
     /// Starts a transaction and locks the audit chain head (serializing provisioning writers).
+    /// The first audit event creates the head row, with an identifier the library generates.
     fn open<'c>(&self, client: &'c mut postgres::Client) -> ProvisioningResult<Tx<'c>> {
         let mut tx = client.transaction().map_err(dbe)?;
-        let head = tx
-            .query_opt(
-                &format!(
-                    "SELECT last_row_hash::text FROM {}.audit_chain_head WHERE chain_name = $1 FOR UPDATE",
-                    self.k
-                ),
-                &[&AUDIT_CHAIN],
-            )
-            .map_err(dbe)?
-            .ok_or(ProvisioningError::NotFound("audit_chain_head"))?;
-        let prev_hash = unhex32(&text(&head, 0)?)?;
         let now = SystemTime::now();
+        let lock = format!(
+            "SELECT last_row_hash::text FROM {}.audit_chain_head WHERE chain_name = $1 FOR UPDATE",
+            self.k
+        );
+        let head = match tx.query_opt(&lock, &[&AUDIT_CHAIN]).map_err(dbe)? {
+            Some(head) => head,
+            None => {
+                // A concurrent first writer may insert it too: the unique name keeps one row.
+                tx.execute(
+                    &format!(
+                        "INSERT INTO {}.audit_chain_head (audit_chain_head_id, chain_name, last_audit_event_id, \
+                         last_row_hash, updated_datetime) VALUES ($1::text::uuid, $2, NULL, $3, $4) \
+                         ON CONFLICT (chain_name) DO NOTHING",
+                        self.k
+                    ),
+                    &[&self.uuid()?, &AUDIT_CHAIN, &hex(&GENESIS), &now],
+                )
+                .map_err(dbe)?;
+                tx.query_opt(&lock, &[&AUDIT_CHAIN])
+                    .map_err(dbe)?
+                    .ok_or(ProvisioningError::NotFound("audit_chain_head"))?
+            }
+        };
+        let prev_hash = unhex32(&text(&head, 0)?)?;
         Ok(Tx {
             tx,
             prev_hash,
@@ -2311,7 +2325,8 @@ impl PgProvisioning {
         let k = &self.k;
         let mut conn = self.pool.get()?;
         let client = conn.client()?;
-        let head = client
+        // No head row: no audit event yet, so the chain ends at its start.
+        let head = match client
             .query_opt(
                 &format!(
                     "SELECT last_row_hash::text FROM {k}.audit_chain_head WHERE chain_name = $1"
@@ -2319,8 +2334,10 @@ impl PgProvisioning {
                 &[&AUDIT_CHAIN],
             )
             .map_err(dbe)?
-            .ok_or(ProvisioningError::NotFound("audit_chain_head"))?;
-        let head = unhex32(&text(&head, 0)?)?;
+        {
+            Some(head) => unhex32(&text(&head, 0)?)?,
+            None => GENESIS,
+        };
         let total = col::<i64>(
             &client
                 .query_one(

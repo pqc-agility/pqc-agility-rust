@@ -737,6 +737,7 @@ impl DataSubjectKeyRepository for MemoryStore {
         org_id: Option<&str>,
         data_subject_id: &str,
         key_label: Option<&str>,
+        _counter_id: &str,
     ) -> StoreResult<u64> {
         let mut i = self.inner();
         let before = i.subject_keys.len();

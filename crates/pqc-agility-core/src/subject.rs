@@ -86,12 +86,15 @@ pub trait DataSubjectKeyRepository: Send + Sync {
         org_id: Option<&str>,
         data_subject_id: &str,
     ) -> StoreResult<u64>;
-    /// Deletes a subject's keys (one label, or all).
+    /// Deletes a subject's keys (one label, or all) and, if any were deleted, moves the erasure
+    /// counter in the same transaction. `counter_id` is a new identifier (UUIDv7) for the
+    /// counter's row, used only if the store creates that row (the first deletion).
     fn delete(
         &self,
         org_id: Option<&str>,
         data_subject_id: &str,
         key_label: Option<&str>,
+        counter_id: &str,
     ) -> StoreResult<u64>;
     /// Whether the identifier was erased for a label and not reinstated.
     fn is_tombstoned(

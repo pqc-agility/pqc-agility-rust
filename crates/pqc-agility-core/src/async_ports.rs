@@ -230,6 +230,7 @@ pub trait AsyncDataSubjectKeyRepository: Send + Sync {
         org_id: Option<&'a str>,
         data_subject_id: &'a str,
         key_label: Option<&'a str>,
+        counter_id: &'a str,
     ) -> PortFuture<'a, u64>;
     /// See [`DataSubjectKeyRepository::is_tombstoned`].
     fn is_tombstoned<'a>(
@@ -517,8 +518,12 @@ impl<T: DataSubjectKeyRepository + ?Sized> AsyncDataSubjectKeyRepository for Inl
         org_id: Option<&'a str>,
         data_subject_id: &'a str,
         key_label: Option<&'a str>,
+        counter_id: &'a str,
     ) -> PortFuture<'a, u64> {
-        ready(self.0.delete(org_id, data_subject_id, key_label))
+        ready(
+            self.0
+                .delete(org_id, data_subject_id, key_label, counter_id),
+        )
     }
     fn is_tombstoned<'a>(
         &'a self,
@@ -878,9 +883,11 @@ impl<T: DataSubjectKeyRepository + ?Sized + 'static> AsyncDataSubjectKeyReposito
         org_id: Option<&'a str>,
         data_subject_id: &'a str,
         key_label: Option<&'a str>,
+        counter_id: &'a str,
     ) -> PortFuture<'a, u64> {
         let (o, d, l) = (own(org_id), data_subject_id.to_owned(), own(key_label));
-        self.run(move |s| s.delete(o.as_deref(), &d, l.as_deref()))
+        let c = counter_id.to_owned();
+        self.run(move |s| s.delete(o.as_deref(), &d, l.as_deref(), &c))
     }
     fn is_tombstoned<'a>(
         &'a self,

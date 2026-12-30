@@ -183,7 +183,32 @@ impl MySqlProvisioning {
     }
 
     /// Starts a transaction and locks the audit chain head (serializing provisioning writers).
+    /// The first audit event creates the head row, with an identifier the library generates, in
+    /// a statement of its own before the transaction: inside it, the locking read of a missing row
+    /// would take a gap lock, and two first writers would then deadlock on their inserts.
     fn open<'c>(&self, conn: &'c mut crate::PooledConn) -> ProvisioningResult<Tx<'c>> {
+        let exists: Option<u8> = conn
+            .exec_first(
+                format!(
+                    "SELECT 1 FROM {}.audit_chain_head WHERE chain_name = ?",
+                    self.k
+                ),
+                (CHAIN,),
+            )
+            .map_err(dbe)?;
+        if exists.is_none() {
+            // A concurrent first writer may insert it too: the unique name keeps one row.
+            conn.exec_drop(
+                format!(
+                    "INSERT INTO {}.audit_chain_head (audit_chain_head_id, chain_name, last_audit_event_id, \
+                     last_row_hash, updated_datetime) VALUES (?, ?, NULL, ?, UTC_TIMESTAMP(6)) \
+                     ON DUPLICATE KEY UPDATE chain_name = chain_name",
+                    self.k
+                ),
+                (self.uuid()?, CHAIN, hex(&GENESIS)),
+            )
+            .map_err(dbe)?;
+        }
         let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
         let head: Option<String> = tx
             .exec_first(
@@ -2273,7 +2298,11 @@ impl MySqlProvisioning {
                 (CHAIN,),
             )
             .map_err(dbe)?;
-        let head = unhex32(&head.ok_or(ProvisioningError::NotFound("audit_chain_head"))?)?;
+        // No head row: no audit event yet, so the chain ends at its start.
+        let head = match head {
+            Some(head) => unhex32(&head)?,
+            None => GENESIS,
+        };
         let total: Option<u64> = conn
             .exec_first(
                 format!("SELECT COUNT(*) FROM {k}.key_lifecycle_audit_log"),

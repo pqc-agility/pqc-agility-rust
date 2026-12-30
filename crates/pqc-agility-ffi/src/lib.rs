@@ -209,6 +209,8 @@ pub mod operations {
         "process_due",
         "cancel_request",
         "reinstate",
+        "verify_event_chain",
+        "replay_erasure_events",
     ];
     /// The core handle.
     pub const CORE: &[&str] = &[
@@ -542,7 +544,7 @@ pub mod operations {
         ),
         (
             "release_legal_hold",
-            &["actor", "org_id", "data_subject_id"],
+            &["actor", "org_id", "data_subject_id", "legal_hold_id"],
         ),
         (
             "request_erasure",
@@ -561,6 +563,8 @@ pub mod operations {
             "reinstate",
             &["actor", "org_id", "data_subject_id", "key_label"],
         ),
+        ("verify_event_chain", &[]),
+        ("replay_erasure_events", &["since_epoch_ms"]),
     ];
     pub(crate) const CORE_FIELDS: &[(&str, &[&str])] = &[
         (

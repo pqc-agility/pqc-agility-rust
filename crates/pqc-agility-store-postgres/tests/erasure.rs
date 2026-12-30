@@ -3,7 +3,9 @@
 
 // Tests may panic: a failed assertion or unwrap is a test failure. Library code may not
 // (workspace lints in Cargo.toml).
+// The engine's own hold calls are deprecated (they record no erasure event); still covered here.
 #![allow(
+    deprecated,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
@@ -24,7 +26,7 @@ use pqc_agility_core::retention::{RetentionRule, add_days};
 use pqc_agility_core::subject::LocalKeyWrapper;
 use pqc_agility_provider_aws_lc::AwsLcProvider;
 use pqc_agility_store_postgres::dev::{DevProvisioner, DevSecretStore};
-use pqc_agility_store_postgres::erasure::PgErasureService;
+use pqc_agility_store_postgres::erasure::{HoldRelease, PgErasureService};
 use pqc_agility_store_postgres::provisioning::{ActorContext, ProvisioningError};
 use pqc_agility_store_postgres::{PgConfig, PgPool, PgStore};
 
@@ -380,11 +382,15 @@ fn retention_aware_erasure() {
         svc.set_legal_hold(Some(&org), &bob, " ", &actor("LH-12")),
         Err(ProvisioningError::Invalid(_))
     ));
-    assert_eq!(
-        svc.set_legal_hold(Some(&org), &bob, "Litigation hold LH-12", &actor("LH-12"))
-            .unwrap(),
-        1
-    );
+    let hold = svc
+        .set_legal_hold(Some(&org), &bob, "Litigation hold LH-12", &actor("LH-12"))
+        .unwrap();
+    assert_eq!(hold.keys, 1);
+    // A second hold on the same subject: both must be released before the erasure can run.
+    let hold2 = svc
+        .set_legal_hold(Some(&org), &bob, "Regulator hold RH-3", &actor("RH-3"))
+        .unwrap();
+    assert_ne!(hold.legal_hold_id, hold2.legal_hold_id);
     let d = svc
         .request_erasure(
             Some(&org),
@@ -402,10 +408,38 @@ fn retention_aware_erasure() {
             .iter()
             .any(|e| e.data_subject_id == bob)
     );
+    // Releasing the first hold keeps the keys held (by the second); releasing it again finds no
+    // open hold.
     assert_eq!(
-        svc.release_legal_hold(Some(&org), &bob, &actor("LH-12"))
+        svc.release_legal_hold(Some(&org), &bob, Some(&hold.legal_hold_id), &actor("LH-12"))
             .unwrap(),
-        1
+        HoldRelease {
+            holds_released: 1,
+            keys_released: 0
+        }
+    );
+    assert!(matches!(
+        svc.release_legal_hold(Some(&org), &bob, Some(&hold.legal_hold_id), &actor("LH-12")),
+        Err(ProvisioningError::NotFound(_))
+    ));
+    assert!(matches!(
+        svc.release_legal_hold(Some(&org), &bob, Some("not-a-uuid"), &actor("LH-12")),
+        Err(ProvisioningError::Invalid(_))
+    ));
+    assert!(
+        !svc.process_due(today, 100, &actor("JOB"))
+            .unwrap()
+            .iter()
+            .any(|e| e.data_subject_id == bob)
+    );
+    // Releasing every hold releases the second one and the keys.
+    assert_eq!(
+        svc.release_legal_hold(Some(&org), &bob, None, &actor("RH-3"))
+            .unwrap(),
+        HoldRelease {
+            holds_released: 1,
+            keys_released: 1
+        }
     );
     assert!(
         svc.process_due(today, 100, &actor("JOB"))
@@ -417,19 +451,71 @@ fn retention_aware_erasure() {
         reason(engine().open_subject_field(&ctx("pan_number", &bob), &vb, &bob)),
         Reason::KeyNotFound
     );
-    // Placing the hold is recorded with its reason, releasing it with the request reference.
+    // Placing a hold is recorded with its reason, releasing it with the request reference; each
+    // event names its hold.
     let trail: Vec<String> = query_text(
         &erase_pool,
-        "SELECT outcome || ':' || request_ref FROM security_keys.data_subject_erasure_events \
-         WHERE data_subject_id = $1::text::uuid AND outcome LIKE 'hold%' ORDER BY erasure_event_id",
+        "SELECT outcome || ':' || request_ref || ':' || legal_hold_id::text \
+         FROM security_keys.data_subject_erasure_events WHERE data_subject_id = $1::text::uuid \
+         AND outcome LIKE 'hold%' ORDER BY event_datetime_epoch, erasure_event_id",
         &bob,
     )
     .into_iter()
     .flatten()
     .collect();
+    let (h1, h2) = (&hold.legal_hold_id, &hold2.legal_hold_id);
     assert_eq!(
         trail,
-        ["hold_placed:Litigation hold LH-12", "hold_released:LH-12"]
+        [
+            format!("hold_placed:Litigation hold LH-12:{h1}"),
+            format!("hold_placed:Regulator hold RH-3:{h2}"),
+            format!("hold_released:LH-12:{h1}"),
+            format!("hold_released:RH-3:{h2}"),
+        ]
+    );
+    assert_eq!(
+        query_text(
+            &erase_pool,
+            "SELECT COUNT(*)::text FROM security_keys.data_subject_legal_holds \
+             WHERE data_subject_id = $1::text::uuid AND released_datetime IS NULL",
+            &bob,
+        ),
+        [Some("0".to_owned())]
+    );
+
+    // ---- Hank: a hold with no record (placed before 0.1.0-beta.14, or by the deprecated engine
+    // method) is released by releasing every hold, with one event that names no hold.
+    let hank = uuid();
+    engine()
+        .protect_subject_field(&ctx("pan_number", &hank), b"HANK", &hank, Some(&org))
+        .unwrap();
+    erase_pool
+        .get()
+        .unwrap()
+        .client()
+        .unwrap()
+        .execute(
+            "UPDATE security_subject_keys.data_subject_keys SET legal_hold = TRUE, \
+             legal_hold_reason = 'Old hold' WHERE data_subject_id = $1::text::uuid",
+            &[&hank],
+        )
+        .unwrap();
+    assert_eq!(
+        svc.release_legal_hold(Some(&org), &hank, None, &actor("OLD-1"))
+            .unwrap(),
+        HoldRelease {
+            holds_released: 0,
+            keys_released: 1
+        }
+    );
+    assert_eq!(
+        query_text(
+            &erase_pool,
+            "SELECT outcome || ':' || COALESCE(legal_hold_id::text, 'none') \
+             FROM security_keys.data_subject_erasure_events WHERE data_subject_id = $1::text::uuid",
+            &hank,
+        ),
+        [Some("hold_released:none".to_owned())]
     );
 
     // ---- Carol: a cancelled request is never executed.
@@ -550,11 +636,94 @@ fn retention_aware_erasure() {
         .unwrap();
     assert_eq!(held(), [Some("not held".to_owned())]);
 
-    assert!(svc.replay_erasure_events(since).unwrap() >= 1);
-    // The replay placed Erin's hold again.
+    let replayed = svc.replay_erasure_events(since).unwrap();
+    assert!(
+        replayed.keys_deleted >= 1 && replayed.hold_changes >= 1,
+        "{replayed:?}"
+    );
+    // The replay placed Erin's hold again, from its record.
     assert_eq!(held(), [Some("Regulator hold RH-7".to_owned())]);
+    // A hold released after the backup: the restore brings the key back held, and the replay
+    // releases it.
+    svc.release_legal_hold(Some(&org), &erin, None, &actor("RH-7"))
+        .unwrap();
+    erase_pool
+        .get()
+        .unwrap()
+        .client()
+        .unwrap()
+        .execute(
+            "UPDATE security_subject_keys.data_subject_keys SET legal_hold = TRUE, \
+             legal_hold_reason = 'Regulator hold RH-7' WHERE data_subject_id = $1::text::uuid",
+            &[&erin],
+        )
+        .unwrap();
+    assert!(svc.replay_erasure_events(since).unwrap().hold_changes >= 1);
+    assert_eq!(held(), [Some("not held".to_owned())]);
     assert_eq!(
         reason(engine().open_subject_field(&ctx("pan_number", &dave), &vd, &dave)),
         Reason::KeyNotFound
     );
+
+    // ---- Frank: erased by the engine (a tombstone, no event), then his key came back with a
+    // restore. The replay deletes any key that still has a tombstone.
+    let frank = uuid();
+    let vf = engine()
+        .protect_subject_field(&ctx("pan_number", &frank), b"FRANK", &frank, Some(&org))
+        .unwrap();
+    erase_pool
+        .get()
+        .unwrap()
+        .client()
+        .unwrap()
+        .execute(
+            "INSERT INTO security_keys.data_subject_tombstones (tombstone_id, org_id, data_subject_id, key_label, \
+             erased_datetime, created_by_sm_memb_id) VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, 'kyc-pii', \
+             CURRENT_TIMESTAMP AT TIME ZONE 'UTC', $4::text::uuid)",
+            &[&uuid(), &org, &frank, &ACTOR],
+        )
+        .unwrap();
+    assert!(svc.replay_erasure_events(now_ms()).unwrap().keys_deleted >= 1);
+    assert_eq!(
+        reason(engine().open_subject_field(&ctx("pan_number", &frank), &vf, &frank)),
+        Reason::KeyNotFound
+    );
+
+    // ---- The erasure event chain: every event this test wrote is chained and checks out.
+    let report = svc.verify_event_chain().unwrap();
+    assert!(report.events >= 10, "{report:?}");
+    assert_eq!(report.unchained_before_upgrade, 0);
+    // A head that does not match the last event fails verification.
+    let head = |sql: &str| {
+        erase_pool
+            .get()
+            .unwrap()
+            .client()
+            .unwrap()
+            .query_one(sql, &[])
+            .unwrap()
+            .get::<_, String>(0)
+    };
+    let saved = head(
+        "SELECT last_row_hash::text FROM security_keys.data_subject_erasure_chain_head \
+         WHERE chain_name = 'data_subject_erasure_events'",
+    );
+    let set_head = |h: &str| {
+        erase_pool
+            .get()
+            .unwrap()
+            .client()
+            .unwrap()
+            .execute(
+                "UPDATE security_keys.data_subject_erasure_chain_head SET last_row_hash = $1 \
+                 WHERE chain_name = 'data_subject_erasure_events'",
+                &[&h],
+            )
+            .unwrap();
+    };
+    set_head(&"0".repeat(64));
+    let err = svc.verify_event_chain().unwrap_err().to_string();
+    set_head(&saved);
+    assert!(err.contains("does not end at the recorded head"), "{err}");
+    assert_eq!(svc.verify_event_chain().unwrap(), report);
 }

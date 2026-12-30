@@ -12,6 +12,34 @@ What to check when updating:
 - Run the schema upgrade `upgrades/2026-12-hold-placed.sql` (MySQL, MariaDB or PostgreSQL) before
   updating the services that place legal holds: they now record the outcome `hold_placed`, which
   older databases refuse.
+- Run the schema upgrades `upgrades/2026-12-erasure-chain.sql` and then
+  `upgrades/2026-12-head-ids.sql` before updating the services that run erasures or write audit
+  events. The first adds the erasure event hash chain; events written before it stay outside the
+  chain, and `verify_event_chain` counts them. The second gives the head tables
+  (`audit_chain_head`, `data_subject_erasure_head`, `data_subject_erasure_chain_head`) a UUID
+  primary key: the library now creates each head row itself, with a UUIDv7 it generates, at first
+  use, so a new database has no seeded rows. A role of your own that writes audit events needs
+  `INSERT` and `UPDATE` on `audit_chain_head`; one that runs erasures needs `SELECT`, `INSERT` and
+  `UPDATE` on `data_subject_erasure_head` and `data_subject_erasure_chain_head`.
+- Rust, own store adapters: `DataSubjectKeyRepository::delete` (and its async form) takes a
+  fourth argument, `counter_id`, a new UUIDv7 for the erasure counter's row, used only when the
+  store creates that row at the first deletion.
+- Run `upgrades/2026-12-legal-holds.sql` before updating the services that place or release
+  legal holds: each hold now has a record of its own (`data_subject_legal_holds`), and erasure
+  events name the hold. A role of your own that runs erasures needs `SELECT`, `INSERT` and
+  `UPDATE` on `data_subject_legal_holds`.
+- Legal hold history starts with this version: holds placed before it have no record and no
+  `hold_placed` event, so a replay after a restore does not place them again, and releasing one
+  hold by its identifier cannot name them. Releasing every hold of the subject (no identifier)
+  releases them. Check the holds that matter after the upgrade, and place them again through the
+  erasure service if needed, so that each gets a record.
+- Rust, Python, PHP, Node.js, Java: `set_legal_hold` returns the hold (its identifier and the
+  keys held) instead of a number, and `release_legal_hold` returns the holds and keys released
+  instead of a number. The C library's responses only gain fields (`legal_hold_id`,
+  `holds_released`).
+- Rust: `Engine::set_legal_hold` and `Engine::release_legal_hold` (and their `AsyncEngine` forms)
+  are deprecated; they record no erasure event. Use `pqc_agility::Erasure::set_legal_hold` and
+  `release_legal_hold`. They are removed before 1.0.
 
 ### Added
 
@@ -32,13 +60,38 @@ What to check when updating:
 - Placing a legal hold through the erasure service records an erasure event, `hold_placed`, with
   the hold reason as its reference (no personal data, as before). Releasing one already recorded
   `hold_released`.
+- Erasure events form a hash chain, `ERASURE_EVENT:v1` (contracts Section 4.4, vector
+  `erasure-chain-001`), as the key lifecycle audit log does: each event's `row_hash` covers the
+  previous one, and `data_subject_erasure_chain_head` records the last. `verify_event_chain`
+  (Rust `Erasure`, C library erasure handle) recomputes the chain and fails if an event was
+  changed, removed, or inserted outside the library. Copy the head outside the database to also
+  detect a chain rebuilt by someone who can write to it.
+
+- Legal holds are recorded one per hold, with an identifier (`data_subject_legal_holds`): a data
+  subject can have several, and the keys stay held until every one is released, with the reason
+  of the latest open hold. `release_legal_hold` takes an optional `legal_hold_id` to release one
+  hold; without it, every open hold of the subject. `ERASURE_EVENT:v1` includes the hold
+  identifier, so the chain covers which hold each event placed or released.
+- `replay_erasure_events` on the `Erasure` facade (Rust) and the C library's erasure handle:
+  verifies the erasure event chain first and replays nothing if it fails; then deletes again
+  every key erased since the backup, and every key with a tombstone, and sets legal holds again
+  from the hold records. Returns the keys deleted and the hold changes.
+
+### Deprecated
+
+- Rust: `Engine::set_legal_hold` and `Engine::release_legal_hold`, and the `AsyncEngine` forms
+  (see What to check).
 
 ### Fixed
 
-- `replay_erasure_events` (PostgreSQL, MySQL, MariaDB) now places and releases legal holds again,
-  in the order they happened, as well as deleting erased keys again. Before, a hold placed after
-  a backup was lost when that backup was restored, and a later erasure request could then run
-  despite it.
+- `replay_erasure_events` (PostgreSQL, MySQL, MariaDB) now sets legal holds again from the hold
+  records, as well as deleting erased keys again. Before, a hold placed after a backup was lost
+  when that backup was restored, and a later erasure request could then run despite it.
+- The legal hold transactions lock the erasure event chain head before the subject keys, as
+  every other erasure transaction does, so two of them can no longer deadlock.
+- `replay_erasure_events` also deletes every subject key that still has a tombstone (one not
+  reinstated). Before, a key erased through `Engine::erase_data_subject`, which writes a tombstone
+  but no erasure event, came back with a restore and stayed.
 
 ## [0.1.0-beta.13] - 2026-12-30
 

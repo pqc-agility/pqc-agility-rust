@@ -1,4 +1,5 @@
-//! `AUDIT_EVENT:v1` hash chain of the key lifecycle audit log (interface contracts, Section 4.4).
+//! `AUDIT_EVENT:v1` hash chain of the key lifecycle audit log, and `ERASURE_EVENT:v1` hash chain of
+//! the data-subject erasure events (interface contracts, Section 4.4).
 //!
 //! `row_hash = SHA-256(prev_row_hash || canonical event)`; the first event's `prev_row_hash` is 32
 //! zero bytes. The chain links define the order of the log.
@@ -58,6 +59,56 @@ impl AuditEvent<'_> {
             Field::opt_utf8(self.new_value),
             Field::opt_utf8(self.request_ref),
             Field::opt_utf8(self.details_json),
+            Field::Uuid(self.actor),
+            Field::U64(self.event_datetime_epoch),
+        ])
+    }
+
+    /// Computes this event's `row_hash` given the previous row's hash.
+    pub fn row_hash(&self, prev_row_hash: &[u8; 32]) -> Result<[u8; 32], Error> {
+        let mut h = Sha256::new();
+        h.update(prev_row_hash);
+        h.update(self.canonical()?);
+        Ok(h.finalize().into())
+    }
+}
+
+/// One erasure event, as stored in `data_subject_erasure_events` (from 0.1.0-beta.14).
+#[derive(Debug, Clone, Copy)]
+pub struct ErasureEvent<'a> {
+    /// Event identifier (UUIDv7).
+    pub erasure_event_id: &'a str,
+    /// Tenant identifier, if any.
+    pub org_id: Option<&'a str>,
+    /// Data subject identifier.
+    pub data_subject_id: &'a str,
+    /// Key label, or `None` for all of the subject's keys.
+    pub key_label: Option<&'a str>,
+    /// For `hold_placed` and `hold_released`: the legal hold (`None` for a release of hold flags
+    /// with no hold record, and for every other outcome).
+    pub legal_hold_id: Option<&'a str>,
+    /// Outcome, e.g., `executed` or `hold_placed`.
+    pub outcome: &'a str,
+    /// Authorizing request reference (for `hold_placed`, the hold reason), as stored.
+    pub request_ref: &'a str,
+    /// Actor identifier.
+    pub actor: &'a str,
+    /// Event time in milliseconds since the Unix epoch.
+    pub event_datetime_epoch: u64,
+}
+
+impl ErasureEvent<'_> {
+    /// Builds the canonical event encoding.
+    pub fn canonical(&self) -> Result<Vec<u8>, Error> {
+        canonical(&[
+            Field::Utf8("ERASURE_EVENT:v1"),
+            Field::Uuid(self.erasure_event_id),
+            Field::opt_uuid(self.org_id),
+            Field::Uuid(self.data_subject_id),
+            Field::opt_utf8(self.key_label),
+            Field::opt_uuid(self.legal_hold_id),
+            Field::Utf8(self.outcome),
+            Field::Utf8(self.request_ref),
             Field::Uuid(self.actor),
             Field::U64(self.event_datetime_epoch),
         ])

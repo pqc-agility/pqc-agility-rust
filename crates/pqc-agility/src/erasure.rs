@@ -6,7 +6,9 @@
 
 use pqc_agility_core::provisioning::{ActorContext, ProvisioningResult};
 
-pub use pqc_agility_core::erasure::{Deferral, ErasedLabel, ErasureDecision};
+pub use pqc_agility_core::erasure::{
+    Deferral, ErasedLabel, ErasureDecision, EventChainReport, HoldRelease, LegalHold, ReplayReport,
+};
 pub use pqc_agility_core::retention::RetentionRule;
 
 use crate::{DatabaseKind, Deployment, Result};
@@ -160,28 +162,33 @@ impl Erasure {
         both!(self, s => s.cancel_request(request_id, reason, actor))
     }
 
-    /// Places a legal hold on every key of a data subject; erasure of those keys is deferred
-    /// until the hold is released. The reason must not contain personal data. Returns the number
-    /// of keys held.
+    /// Places a legal hold on a data subject: records the hold (one record per hold, with its
+    /// own identifier) and flags every key of the subject as held; erasure of those keys is
+    /// deferred until every hold on the subject is released. The reason (1 to 200 characters)
+    /// must not contain personal data.
     pub fn set_legal_hold(
         &self,
         org_id: Option<&str>,
         data_subject_id: &str,
         reason: &str,
         actor: &ActorContext,
-    ) -> ProvisioningResult<u64> {
+    ) -> ProvisioningResult<LegalHold> {
         both!(self, s => s.set_legal_hold(org_id, data_subject_id, reason, actor))
     }
 
-    /// Releases a data subject's legal hold; a deferred erasure then runs at the next
-    /// [`Self::process_due`]. Returns the number of keys released.
+    /// Releases the legal hold `legal_hold_id` of a data subject, or every open hold of the
+    /// subject when `None`. The keys stay held while another hold is open; otherwise a deferred
+    /// erasure runs at the next [`Self::process_due`]. Releasing every hold also releases keys
+    /// held with no hold record (placed by the deprecated `Engine::set_legal_hold`, or before
+    /// 0.1.0-beta.14).
     pub fn release_legal_hold(
         &self,
         org_id: Option<&str>,
         data_subject_id: &str,
+        legal_hold_id: Option<&str>,
         actor: &ActorContext,
-    ) -> ProvisioningResult<u64> {
-        both!(self, s => s.release_legal_hold(org_id, data_subject_id, actor))
+    ) -> ProvisioningResult<HoldRelease> {
+        both!(self, s => s.release_legal_hold(org_id, data_subject_id, legal_hold_id, actor))
     }
 
     /// Lifts the tombstone of an erased label (the application decided the identifier may be
@@ -194,5 +201,24 @@ impl Erasure {
         actor: &ActorContext,
     ) -> ProvisioningResult<u64> {
         both!(self, s => s.reinstate(org_id, data_subject_id, key_label, actor))
+    }
+
+    /// Verifies the erasure event chain (`ERASURE_EVENT:v1`): fails if an event was changed,
+    /// removed, or inserted outside the library. Events written before the upgrade that added
+    /// the chain are counted, not checked.
+    pub fn verify_event_chain(&self) -> ProvisioningResult<EventChainReport> {
+        both!(self, s => s.verify_event_chain())
+    }
+
+    /// After a restore of the subject keys (`security_subject_keys`) from a backup taken at
+    /// `since_epoch_ms`, applies again what happened since: every key erased since is deleted
+    /// again, every key with a tombstone is deleted, and legal holds are set from the hold
+    /// records. Verifies the erasure event chain first ([`Self::verify_event_chain`]) and
+    /// replays nothing if it fails: the events must be the library's. The events and hold
+    /// records live in `security_keys`, which is backed up separately; restore it first if it
+    /// was lost too. Safe to repeat.
+    pub fn replay_erasure_events(&self, since_epoch_ms: u64) -> ProvisioningResult<ReplayReport> {
+        self.verify_event_chain()?;
+        both!(self, s => s.replay_erasure_events(since_epoch_ms))
     }
 }

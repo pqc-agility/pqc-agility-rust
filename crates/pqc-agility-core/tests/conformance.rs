@@ -17,7 +17,7 @@
 use std::path::PathBuf;
 
 use hmac::{Hmac, Mac};
-use pqc_agility_core::audit::{AuditEvent, GENESIS};
+use pqc_agility_core::audit::{AuditEvent, ErasureEvent, GENESIS};
 use pqc_agility_core::encoding::{Field, canonical};
 use pqc_agility_core::file_format::{self, FileHeader};
 use pqc_agility_core::ids::{
@@ -280,6 +280,7 @@ fn canonical_suite_generic_runner() {
             "audit_checkpoint_v1" => check_audit_checkpoint(v),
             "file_object_v1" => check_file_object(&doc, v),
             "audit_chain_v1" => check_audit_chain(v),
+            "erasure_chain_v1" => check_erasure_chain(v),
             "jcs_details_v1" => check_jcs(v),
             other => panic!("{id}: unknown operation {other}"),
         }
@@ -381,6 +382,36 @@ fn check_audit_chain(v: &Value) {
             new_value: s(f, "new_value"),
             request_ref: s(f, "request_ref"),
             details_json: s(f, "details_json"),
+            actor: s(f, "actor_sm_memb_id").unwrap(),
+            event_datetime_epoch: u64_of(f, "event_datetime_epoch").unwrap(),
+        };
+        // The typed builder and the generic encoding must agree byte for byte.
+        assert_eq!(event.canonical().unwrap(), encode(f));
+        prev = event.row_hash(&prev).unwrap();
+        assert_eq!(
+            hex::encode(prev),
+            e["expected"]["row_hash"].as_str().unwrap(),
+            "row_hash"
+        );
+    }
+}
+
+fn check_erasure_chain(v: &Value) {
+    let mut prev = GENESIS;
+    for e in v["events"].as_array().unwrap() {
+        let f = &e["fields"];
+        assert_eq!(
+            hex::encode(prev),
+            e["expected"]["prev_row_hash"].as_str().unwrap()
+        );
+        let event = ErasureEvent {
+            erasure_event_id: s(f, "erasure_event_id").unwrap(),
+            org_id: s(f, "org_id"),
+            data_subject_id: s(f, "data_subject_id").unwrap(),
+            key_label: s(f, "key_label"),
+            legal_hold_id: s(f, "legal_hold_id"),
+            outcome: s(f, "outcome").unwrap(),
+            request_ref: s(f, "request_ref").unwrap(),
             actor: s(f, "actor_sm_memb_id").unwrap(),
             event_datetime_epoch: u64_of(f, "event_datetime_epoch").unwrap(),
         };
