@@ -203,12 +203,14 @@ impl Erasure {
         both!(self, s => s.reinstate(org_id, data_subject_id, key_label, actor))
     }
 
-    /// Verifies the erasure event chain (`ERASURE_EVENT:v1`): fails if an event was changed or
-    /// inserted outside the library, if an event in the chain or the head is missing, or if the
-    /// events written before the chain began (no hashes; counted, not checked) changed in number
-    /// or gained a later one. Removing the newest events and setting the head back to match is
-    /// not visible from the database alone: keep the returned `last_row_hash` and `events`
-    /// elsewhere and compare them at the next verification.
+    /// Verifies the erasure event chain (`ERASURE_EVENT:v1`): fails if an event was changed
+    /// outside the library or inserted between two others, if an event in the chain or the head
+    /// is missing, if the head names another last event, or if the events written before the
+    /// chain began (no hashes; counted, not checked) changed in number or gained a later one.
+    /// The hash is not keyed: removing the newest events and setting the head back, or adding
+    /// an event at the end, by someone who can write to the database is not visible from the
+    /// database alone. Keep the returned `last_row_hash` and `events` elsewhere: at the next
+    /// verification the saved hash must still be in the chain as the hash of event `events`.
     pub fn verify_event_chain(&self) -> ProvisioningResult<EventChainReport> {
         both!(self, s => s.verify_event_chain())
     }

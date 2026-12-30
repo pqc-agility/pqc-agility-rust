@@ -249,6 +249,8 @@ impl PgErasureService {
         let k = &self.k;
         let mut conn = self.pool.get()?;
         let mut tx = conn.client()?.transaction().map_err(dbe)?;
+        // The chain head first, as every transaction that writes an erasure event (lock_chain).
+        self.lock_chain(&mut tx)?;
         let (now, epoch) = Self::now();
         let existing = tx
             .query_opt(
@@ -332,6 +334,8 @@ impl PgErasureService {
         }
         let mut conn = self.pool.get()?;
         let mut tx = conn.client()?.transaction().map_err(dbe)?;
+        // The chain head first, as every transaction that writes an erasure event (lock_chain).
+        self.lock_chain(&mut tx)?;
         let (now, epoch) = Self::now();
         let n = tx
             .execute(
@@ -380,6 +384,8 @@ impl PgErasureService {
         check_subject(org_id, data_subject_id)?;
         let mut conn = self.pool.get()?;
         let mut tx = conn.client()?.transaction().map_err(dbe)?;
+        // The chain head first, as every transaction that writes an erasure event (lock_chain).
+        self.lock_chain(&mut tx)?;
         let (now, epoch) = Self::now();
         let n = tx
             .execute(
@@ -690,15 +696,21 @@ impl PgErasureService {
         // The chain head before the request and the subject keys (see lock_chain).
         self.lock_chain(&mut tx)?;
         // The same request again (same subject, scope and reference): the existing request is
-        // returned, and processed again while it is pending, instead of a second one.
+        // returned, and processed again while it is pending, instead of a second one. A completed
+        // one counts only while the subject has no keys in scope: after a reinstatement and new
+        // keys, the same reference is a new request.
         let existing = tx
             .query_opt(
                 &format!(
-                    "SELECT request_id::text, status FROM {}.data_subject_erasure_requests \
-                     WHERE org_id IS NOT DISTINCT FROM $1::text::uuid AND data_subject_id = $2::text::uuid \
-                     AND key_label IS NOT DISTINCT FROM $3::text AND request_ref = $4 \
-                     AND status IN ('pending', 'completed') ORDER BY created_datetime_epoch DESC LIMIT 1 FOR UPDATE",
-                    self.k
+                    "SELECT r.request_id::text, r.status FROM {k}.data_subject_erasure_requests r \
+                     WHERE r.org_id IS NOT DISTINCT FROM $1::text::uuid AND r.data_subject_id = $2::text::uuid \
+                     AND r.key_label IS NOT DISTINCT FROM $3::text AND r.request_ref = $4 \
+                     AND (r.status = 'pending' OR (r.status = 'completed' AND NOT EXISTS (SELECT 1 FROM {s}.data_subject_keys dk \
+                     WHERE dk.org_id IS NOT DISTINCT FROM $1::text::uuid AND dk.data_subject_id = $2::text::uuid \
+                     AND ($3::text IS NULL OR dk.key_label = $3::text)))) \
+                     ORDER BY r.created_datetime_epoch DESC LIMIT 1 FOR UPDATE OF r",
+                    k = self.k,
+                    s = self.s
                 ),
                 &[&org_id, &data_subject_id, &key_label, &request_ref],
             )
@@ -1214,8 +1226,11 @@ impl PgErasureService {
     /// first, as the `Erasure` facade does, and replay nothing if it fails.
     ///
     /// `since_epoch_ms` is Unix milliseconds, not later than now. A key created after the
-    /// erasure event (a new key for the same label) is kept. Every data subject whose keys
-    /// changed gets a `replayed` event in the chain, recorded under `actor`.
+    /// erasure event (a new key for the same label) is kept; its creation time comes from the
+    /// application server's clock and the event's from the erasure service's, so keep the
+    /// clocks synchronized. Every data subject whose keys changed gets a `replayed` event in the
+    /// chain, recorded under `actor`. Everything runs in one transaction that locks the chain
+    /// head first.
     pub fn replay_erasure_events(
         &self,
         since_epoch_ms: u64,
@@ -1225,9 +1240,14 @@ impl PgErasureService {
         check_replay_since(since_epoch_ms, u64::try_from(Self::now().1).unwrap_or(0))?;
         let since = i64::try_from(since_epoch_ms)
             .map_err(|_| ProvisioningError::Invalid("since_epoch_ms"))?;
+        let (k, s) = (&self.k, &self.s);
         let mut conn = self.pool.get()?;
-        let client = conn.client()?;
-        let events = client
+        // One transaction that locks the chain head first, as every erasure transaction does:
+        // the deletions, the holds and the `replayed` events commit together, so a failure
+        // leaves nothing half done and a repeat finds the same work.
+        let mut tx = conn.client()?.transaction().map_err(dbe)?;
+        self.lock_chain(&mut tx)?;
+        let events = tx
             .query(
                 &format!(
                     "SELECT org_id::text, data_subject_id::text, key_label, event_datetime_epoch \
@@ -1250,7 +1270,7 @@ impl PgErasureService {
         for r in &events {
             let (org, subject, label) = (opt_text(r, 0)?, text(r, 1)?, opt_text(r, 2)?);
             let at = col::<i64>(r, 3)?;
-            let n = client
+            let n = tx
                 .query_one(
                     &format!(
                         "WITH d AS (DELETE FROM {}.data_subject_keys WHERE org_id IS NOT DISTINCT FROM $1::text::uuid \
@@ -1272,7 +1292,7 @@ impl PgErasureService {
         }
         // Keys erased without an event (Engine::erase_data_subject before 0.1.0-beta.14 wrote
         // only a tombstone): every key that still has a tombstone not reinstated is deleted again.
-        let swept = client
+        let swept = tx
             .query(
                 &format!(
                     "WITH d AS (DELETE FROM {s}.data_subject_keys dk USING {k}.data_subject_tombstones t \
@@ -1292,11 +1312,8 @@ impl PgErasureService {
             deleted = deleted.saturating_add(u64::try_from(col::<i64>(r, 2)?).unwrap_or(0));
             note(opt_text(r, 0)?, text(r, 1)?);
         }
-        // The legal holds, in one transaction that locks the chain head first, as the hold
-        // operations do: a hold placed or released meanwhile waits, so the flags match the records.
-        let (k, s) = (&self.k, &self.s);
-        let mut tx = client.transaction().map_err(dbe)?;
-        self.lock_chain(&mut tx)?;
+        // The legal holds: a hold placed or released meanwhile waits for the chain lock, so the
+        // flags match the records.
         let placed = tx
             .query(
                 &format!(
@@ -1366,12 +1383,21 @@ impl PgErasureService {
     /// number, or one dated later, fails (an older library writing after the chain began, or a
     /// hash removed). Hashed events with no chain head fail too. Removing the newest events and
     /// setting the head back to match is not visible here: compare the returned `last_row_hash`
-    /// and `events` with a copy kept outside the database.
+    /// and `events` with a copy kept outside the database. The head's last event identifier
+    /// must be the last event the walk reaches, and the whole check reads one snapshot.
     pub fn verify_event_chain(&self) -> ProvisioningResult<EventChainReport> {
         let tampered = |m: String| ProvisioningError::Store(StoreError::data(m));
         let k = &self.k;
         let mut conn = self.pool.get()?;
-        let client = conn.client()?;
+        // One snapshot for the head, the counts and the walk: an event appended meanwhile is
+        // either wholly in it or wholly outside, so it cannot make a sound chain look broken.
+        let mut client = conn
+            .client()?
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .map_err(dbe)?;
         // No head row: no event written by this library version yet, so the chain ends at its
         // start; the head also records how many events had no hash when it was created.
         let head_row = client
@@ -1439,6 +1465,7 @@ impl PgErasureService {
              FROM {k}.data_subject_erasure_events WHERE prev_row_hash = $1"
         );
         let mut prev = GENESIS;
+        let mut walked_id: Option<String> = None;
         let mut count: u64 = 0;
         // The unique key on prev_row_hash keeps the walk linear; a cycle needs a hash collision,
         // but the walk stops after the number of chained events anyway.
@@ -1469,6 +1496,7 @@ impl PgErasureService {
                 return Err(tampered(format!("erasure event {id} was altered")));
             }
             prev = computed;
+            walked_id = Some(id);
             count = count.saturating_add(1);
         }
         if prev != head {
@@ -1479,11 +1507,18 @@ impl PgErasureService {
         if count != chained {
             return Err(tampered("erasure events outside the chain".to_owned()));
         }
+        // The head names the last event as well as its hash; both must be the walk's.
+        if last_id != walked_id {
+            return Err(tampered(
+                "the erasure chain head names another last event than the chain".to_owned(),
+            ));
+        }
+        client.commit().map_err(dbe)?;
         Ok(EventChainReport {
             events: count,
             unchained_before_upgrade: unchained,
             last_row_hash: hex(&head),
-            last_erasure_event_id: last_id,
+            last_erasure_event_id: walked_id,
         })
     }
 }

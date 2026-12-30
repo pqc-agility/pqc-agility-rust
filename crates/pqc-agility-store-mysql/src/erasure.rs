@@ -264,6 +264,8 @@ impl MySqlErasureService {
         let k = &self.k;
         let mut conn = self.pool.get_conn().map_err(dbe)?;
         let mut tx = self.begin(&mut conn)?;
+        // The chain head first, as every transaction that writes an erasure event (lock_chain).
+        self.lock_chain(&mut tx)?;
         let ms = time::now_ms();
         let (now, epoch) = (time::datetime(ms), i64::try_from(ms).unwrap_or(i64::MAX));
         let existing: Option<String> = tx
@@ -354,6 +356,8 @@ impl MySqlErasureService {
         }
         let mut conn = self.pool.get_conn().map_err(dbe)?;
         let mut tx = self.begin(&mut conn)?;
+        // The chain head first, as every transaction that writes an erasure event (lock_chain).
+        self.lock_chain(&mut tx)?;
         let ms = time::now_ms();
         tx.exec_drop(
             format!(
@@ -393,6 +397,8 @@ impl MySqlErasureService {
         check_subject(org_id, data_subject_id)?;
         let mut conn = self.pool.get_conn().map_err(dbe)?;
         let mut tx = self.begin(&mut conn)?;
+        // The chain head first, as every transaction that writes an erasure event (lock_chain).
+        self.lock_chain(&mut tx)?;
         let ms = time::now_ms();
         tx.exec_drop(
             format!(
@@ -701,16 +707,21 @@ impl MySqlErasureService {
         // The chain head before the request and the subject keys (see lock_chain).
         self.lock_chain(&mut tx)?;
         // The same request again (same subject, scope and reference): the existing request is
-        // returned, and processed again while it is pending, instead of a second one.
+        // returned, and processed again while it is pending, instead of a second one. A completed
+        // one counts only while the subject has no keys in scope: after a reinstatement and new
+        // keys, the same reference is a new request.
         let existing: Option<(String, String)> = tx
             .exec_first(
                 format!(
-                    "SELECT request_id, status FROM {}.data_subject_erasure_requests \
-                     WHERE org_id <=> ? AND data_subject_id = ? AND key_label <=> ? AND request_ref = ? \
-                     AND status IN ('pending', 'completed') ORDER BY created_datetime_epoch DESC LIMIT 1 FOR UPDATE",
-                    self.k
+                    "SELECT r.request_id, r.status FROM {k}.data_subject_erasure_requests r \
+                     WHERE r.org_id <=> ? AND r.data_subject_id = ? AND r.key_label <=> ? AND r.request_ref = ? \
+                     AND (r.status = 'pending' OR (r.status = 'completed' AND NOT EXISTS (SELECT 1 FROM {s}.data_subject_keys dk \
+                     WHERE dk.org_id <=> ? AND dk.data_subject_id = ? AND (? IS NULL OR dk.key_label = ?)))) \
+                     ORDER BY r.created_datetime_epoch DESC LIMIT 1 FOR UPDATE",
+                    k = self.k,
+                    s = self.s
                 ),
-                (org_id, data_subject_id, key_label, request_ref),
+                (org_id, data_subject_id, key_label, request_ref, org_id, data_subject_id, key_label, key_label),
             )
             .map_err(dbe)?;
         if let Some((request_id, status)) = existing {
@@ -1181,8 +1192,11 @@ impl MySqlErasureService {
     /// first, as the `Erasure` facade does, and replay nothing if it fails.
     ///
     /// `since_epoch_ms` is Unix milliseconds, not later than now. A key created after the
-    /// erasure event (a new key for the same label) is kept. Every data subject whose keys
-    /// changed gets a `replayed` event in the chain, recorded under `actor`.
+    /// erasure event (a new key for the same label) is kept; its creation time comes from the
+    /// application server's clock and the event's from the erasure service's, so keep the
+    /// clocks synchronized. Every data subject whose keys changed gets a `replayed` event in the
+    /// chain, recorded under `actor`. Everything runs in one transaction that locks the chain
+    /// head first.
     pub fn replay_erasure_events(
         &self,
         since_epoch_ms: u64,
@@ -1194,7 +1208,12 @@ impl MySqlErasureService {
             .map_err(|_| ProvisioningError::Invalid("since_epoch_ms"))?;
         let (k, s) = (&self.k, &self.s);
         let mut conn = self.pool.get_conn().map_err(dbe)?;
-        let events: Vec<(Option<String>, String, Option<String>, i64)> = conn
+        // One transaction that locks the chain head first, as every erasure transaction does:
+        // the deletions, the holds and the `replayed` events commit together, so a failure
+        // leaves nothing half done and a repeat finds the same work.
+        let mut tx = self.begin(&mut conn)?;
+        self.lock_chain(&mut tx)?;
+        let events: Vec<(Option<String>, String, Option<String>, i64)> = tx
             .exec(
                 format!(
                     "SELECT org_id, data_subject_id, key_label, event_datetime_epoch FROM {k}.data_subject_erasure_events \
@@ -1213,7 +1232,6 @@ impl MySqlErasureService {
             }
         };
         for (org, subject, label, at) in events {
-            let mut tx = self.begin(&mut conn)?;
             tx.exec_drop(
                 format!(
                     "DELETE FROM {s}.data_subject_keys WHERE org_id <=> ? AND data_subject_id = ? \
@@ -1234,7 +1252,6 @@ impl MySqlErasureService {
                     .map_err(dbe)?;
                 note(org, subject);
             }
-            tx.commit().map_err(dbe)?;
             deleted = deleted.saturating_add(n);
         }
         // Keys erased without an event (Engine::erase_data_subject before 0.1.0-beta.14 wrote
@@ -1245,7 +1262,6 @@ impl MySqlErasureService {
              AND t.data_subject_id = {s}.data_subject_keys.data_subject_id \
              AND t.key_label = {s}.data_subject_keys.key_label)"
         );
-        let mut tx = self.begin(&mut conn)?;
         let swept: Vec<(Option<String>, String)> = tx
             .exec(
                 format!(
@@ -1265,15 +1281,12 @@ impl MySqlErasureService {
             tx.exec_drop(crate::erasure_counter_upsert(k), (self.uuid()?,))
                 .map_err(dbe)?;
         }
-        tx.commit().map_err(dbe)?;
         for (org, subject) in swept {
             note(org, subject);
         }
         let deleted = deleted.saturating_add(n);
-        // The legal holds, in one transaction that locks the chain head first, as the hold
-        // operations do: a hold placed or released meanwhile waits, so the flags match the records.
-        let mut tx = self.begin(&mut conn)?;
-        self.lock_chain(&mut tx)?;
+        // The legal holds: a hold placed or released meanwhile waits for the chain lock, so the
+        // flags match the records.
         let place_from = format!(
             "{s}.data_subject_keys dk JOIN (SELECT org_id, data_subject_id, hold_reason, placed_datetime, \
              placed_datetime_epoch, placed_by_sm_memb_id FROM (SELECT h.org_id, h.data_subject_id, h.hold_reason, \
@@ -1366,7 +1379,8 @@ impl MySqlErasureService {
     /// number, or one dated later, fails (an older library writing after the chain began, or a
     /// hash removed). Hashed events with no chain head fail too. Removing the newest events and
     /// setting the head back to match is not visible here: compare the returned `last_row_hash`
-    /// and `events` with a copy kept outside the database.
+    /// and `events` with a copy kept outside the database. The head's last event identifier
+    /// must be the last event the walk reaches, and the whole check reads one snapshot.
     pub fn verify_event_chain(&self) -> ProvisioningResult<EventChainReport> {
         let tampered = |m: String| ProvisioningError::Store(StoreError::data(m));
         type Row = (
@@ -1382,7 +1396,17 @@ impl MySqlErasureService {
             Option<String>,
         );
         let k = &self.k;
-        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut pooled = self.pool.get_conn().map_err(dbe)?;
+        // One snapshot for the head, the counts and the walk: an event appended meanwhile is
+        // either wholly in it or wholly outside, so it cannot make a sound chain look broken.
+        let mut conn = pooled
+            .start_transaction(
+                TxOpts::default()
+                    .set_isolation_level(Some(mysql::IsolationLevel::RepeatableRead))
+                    .set_with_consistent_snapshot(true)
+                    .set_access_mode(Some(mysql::AccessMode::ReadOnly)),
+            )
+            .map_err(dbe)?;
         let head_row: Option<(String, Option<String>, i64, i64)> = conn
             .exec_first(
                 format!(
@@ -1442,6 +1466,7 @@ impl MySqlErasureService {
              event_datetime_epoch, row_hash, legal_hold_id FROM {k}.data_subject_erasure_events WHERE prev_row_hash = ?"
         );
         let mut prev = GENESIS;
+        let mut walked_id: Option<String> = None;
         let mut count: u64 = 0;
         // The unique key on prev_row_hash keeps the walk linear; a cycle needs a hash collision,
         // but the walk stops after the number of chained events anyway.
@@ -1470,6 +1495,7 @@ impl MySqlErasureService {
                 return Err(tampered(format!("erasure event {id} was altered")));
             }
             prev = computed;
+            walked_id = Some(id);
             count = count.saturating_add(1);
         }
         if prev != head {
@@ -1480,11 +1506,18 @@ impl MySqlErasureService {
         if count != chained {
             return Err(tampered("erasure events outside the chain".to_owned()));
         }
+        // The head names the last event as well as its hash; both must be the walk's.
+        if last_id != walked_id {
+            return Err(tampered(
+                "the erasure chain head names another last event than the chain".to_owned(),
+            ));
+        }
+        conn.commit().map_err(dbe)?;
         Ok(EventChainReport {
             events: count,
             unchained_before_upgrade: unchained,
             last_row_hash: hex(&head),
-            last_erasure_event_id: last_id,
+            last_erasure_event_id: walked_id,
         })
     }
 }

@@ -822,6 +822,19 @@ fn fixes_after_review(
     let err = svc.verify_event_chain().unwrap_err().to_string();
     set_start(-1);
     assert!(err.contains("without a hash"), "{err}");
+    // The head's last event identifier must be the chain's last event.
+    let set_last = |id: &str| {
+        exec(
+            pool,
+            "UPDATE security_keys.data_subject_erasure_chain_head SET last_erasure_event_id = $1::text::uuid \
+             WHERE chain_name = 'data_subject_erasure_events'",
+            &[&id],
+        )
+    };
+    set_last(&uuid());
+    let err = svc.verify_event_chain().unwrap_err().to_string();
+    set_last(report.last_erasure_event_id.as_deref().unwrap());
+    assert!(err.contains("another last event"), "{err}");
     assert_eq!(svc.verify_event_chain().unwrap(), report);
 
     // M2: a key held with no hold record (held before beta.14) gets a record when another hold
@@ -921,15 +934,16 @@ fn fixes_after_review(
     let ivy = uuid();
     let since = now_ms();
     new_key(&ivy, "kyc-pii");
-    svc.request_erasure(
-        Some(org),
-        &ivy,
-        Some("kyc-pii"),
-        "DSR-I1",
-        today,
-        &actor("DSR-I1"),
-    )
-    .unwrap();
+    let first = svc
+        .request_erasure(
+            Some(org),
+            &ivy,
+            Some("kyc-pii"),
+            "DSR-I1",
+            today,
+            &actor("DSR-I1"),
+        )
+        .unwrap();
     svc.reinstate(Some(org), &ivy, "kyc-pii", &actor("RE-I1"))
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -937,6 +951,20 @@ fn fixes_after_review(
     svc.replay_erasure_events(since, &actor("RESTORE-4"))
         .unwrap();
     assert_eq!(held(&ivy), some(&["kyc-pii:not held"]));
+    // N7: with keys in scope again, the same reference is a new request, and erases them.
+    let again = svc
+        .request_erasure(
+            Some(org),
+            &ivy,
+            Some("kyc-pii"),
+            "DSR-I1",
+            today,
+            &actor("DSR-I1"),
+        )
+        .unwrap();
+    assert_ne!(again.request_id, first.request_id);
+    assert!(again.completed && again.erased.len() == 1, "{again:?}");
+    assert_eq!(held(&ivy), Vec::<Option<String>>::new());
     // L6: a replay that changes a subject's keys records `replayed` for that subject.
     let jack = uuid();
     new_key(&jack, "kyc-pii");

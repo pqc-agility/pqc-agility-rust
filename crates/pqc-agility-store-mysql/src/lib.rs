@@ -430,6 +430,7 @@ struct Sql {
     dsk_hold: String,
     dsk_defer: String,
     dsk_delete: String,
+    dsk_open_hold: String,
     tomb_check: String,
     tomb_insert: String,
     tomb_reinstate: String,
@@ -620,6 +621,12 @@ impl Sql {
                  AND (? IS NULL OR key_label = ?) AND NOT legal_hold \
                  AND NOT EXISTS (SELECT 1 FROM {k}.data_subject_legal_holds h WHERE h.org_id <=> ? \
                  AND h.data_subject_id = ? AND h.released_datetime IS NULL)"
+            ),
+            // Read first, with a shared lock, so the hold records are locked before the key rows,
+            // as placing a hold does (record first, then keys): no lock cycle between the two.
+            dsk_open_hold: format!(
+                "SELECT 1 FROM {k}.data_subject_legal_holds WHERE org_id <=> ? AND data_subject_id = ? \
+                 AND released_datetime IS NULL LIMIT 1 LOCK IN SHARE MODE"
             ),
         }
     }
@@ -1404,6 +1411,13 @@ impl DataSubjectKeyRepository for MySqlStore {
         // The erasure counter moves in the same transaction as the deletion.
         let mut c = self.conn()?;
         let mut tx = c.start_transaction(mysql::TxOpts::default()).map_err(db)?;
+        let held: Option<u8> = tx
+            .exec_first(&self.sql.dsk_open_hold, (org_id, data_subject_id))
+            .map_err(db)?;
+        if held.is_some() {
+            tx.commit().map_err(db)?;
+            return Ok(0);
+        }
         tx.exec_drop(
             &self.sql.dsk_delete,
             (

@@ -3688,16 +3688,16 @@ impl AsyncEngine {
                 .await
                 .map_err(store)?;
             // A hold placed meanwhile, or an open hold record, keeps some keys: only the labels
-            // whose keys are gone get a tombstone.
-            let remaining = if usize::try_from(deleted).ok() == Some(keys.len()) {
-                Vec::new()
-            } else {
-                ports
-                    .keys
-                    .find_for_subject(org_id, data_subject_id)
-                    .await
-                    .map_err(store)?
-            };
+            // whose keys are gone get a tombstone. Read again by label, not by count: a key of a
+            // new label created meanwhile is not one of these and does not stand for a kept one.
+            let remaining: Vec<_> = ports
+                .keys
+                .find_for_subject(org_id, data_subject_id)
+                .await
+                .map_err(store)?
+                .into_iter()
+                .filter(|r| keys.iter().any(|k| k.key_label == r.key_label))
+                .collect();
             for label in keys.iter().map(|k| k.key_label.as_str()) {
                 if remaining.iter().any(|r| r.key_label == label) {
                     continue;

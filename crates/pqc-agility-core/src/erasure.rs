@@ -54,8 +54,9 @@ pub struct EventChainReport {
     /// chain head records this number when it is created, and verification requires it to stay.
     pub unchained_before_upgrade: u64,
     /// The chain's last hash (64 lowercase hex digits; 64 zeros while the chain is empty). Keep
-    /// it, with `events`, outside the database: a later verification that reports an older hash
-    /// or a smaller count means events were removed and the head was set back.
+    /// it, with `events`, outside the database: at a later verification the saved hash must
+    /// still be in the chain, as the hash of event number `events`. If it is not there, or
+    /// `events` fell, events were removed and the head was set back.
     pub last_row_hash: String,
     /// The last event in the chain, if any.
     pub last_erasure_event_id: Option<String>,

@@ -86,7 +86,7 @@ What to check when updating:
   `erasure-chain-001`), as the key lifecycle audit log does: each event's `row_hash` covers the
   previous one, and `data_subject_erasure_chain_head` records the last. `verify_event_chain`
   (Rust `Erasure`, C library erasure handle) recomputes the chain and fails if an event was
-  changed or inserted outside the library, if a chained event or the head is missing, or if the
+  changed outside the library or inserted between two others, if a chained event or the head is missing, or if the
   events written before the chain began changed: the head records their number
   (`unchained_event_count`) and the newest one's time (`unchained_until_epoch`) when the library
   creates it. The result includes `last_row_hash` and `last_erasure_event_id`: keep them, with the
@@ -118,11 +118,23 @@ What to check when updating:
   by its identifier no longer releases the old one as well.
 - `request_erasure` with the same tenant, subject, label scope and `request_ref` as an earlier
   pending or completed request returns that request (processed again while pending) instead of
-  creating a second one. A request for every label of a subject with no subject keys and no
+  creating a second one; a completed one counts only while the subject has no keys in that
+  scope, so after a reinstatement and new keys the same reference starts a new request. A
+  request for every label of a subject with no subject keys and no
   tombstones erases nothing, is closed as cancelled with a `cancelled` event, and reports
   `completed: false`.
 - `replay_erasure_events` keeps a key created after its erasure event (a new key after
-  reinstatement).
+  reinstatement; keep the clocks of the application servers and the erasure service
+  synchronized), and runs in one transaction that locks the erasure chain head first: its
+  deletions, hold changes and `replayed` events commit together.
+- `verify_event_chain` reads one snapshot (an event appended meanwhile no longer makes a sound
+  chain fail), and requires the head's last event identifier to be the last event of the chain;
+  `last_erasure_event_id` in the result is that event's.
+- `set_retention`, `record_trigger` and `release_retention` lock the erasure chain head first,
+  like the other erasure operations.
+- MySQL and MariaDB: deleting a data subject's keys (the deprecated engine erasure) reads the
+  open hold records with a shared lock before it locks the key rows, so it cannot deadlock with
+  placing a hold. The engine erasure decides which labels to tombstone by label, not by count.
 - `cancel_request` and `reinstate` lock the erasure chain head first, as the other erasure
   transactions do.
 - Error messages: an engine that cannot read the database at open reports the database's own
