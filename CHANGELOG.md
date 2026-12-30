@@ -15,6 +15,15 @@ What to check when updating:
 
 ### Added
 
+- C library, engine form: the file operations of the core form (`seal_file_start`,
+  `seal_file_chunk`, `seal_file_finish`, `open_file_start`, `open_file_chunk`,
+  `file_chunk_location`, `file_chunks_for_range`, `verify_file_start`, `verify_file_chunk`,
+  `verify_file_finish`, `file_close`, `file_prefix_length`, `file_footer_length`). The start
+  steps take `key_label` in place of `keys_id`: the engine resolves the keys, with the key change
+  check, and `seal_file_start` takes `org_id` and returns the new `file_id`. The application still
+  moves the bytes; chunks stay at most 8 MiB. No new C function: the C ABI stays 2.0.
+- Rust: the blocking `Engine` gains `file_keys_for_write`, `file_keys_for_read`, `core` and
+  `new_id`, as `AsyncEngine` has.
 - PostgreSQL: `<prefix>_CRL_FILE`, a PEM file of certificate revocation lists checked on every
   new connection. A revoked server certificate, a list past its next update time, or no list
   from an authority in the server's chain refuses the connection, with the reason in the error.

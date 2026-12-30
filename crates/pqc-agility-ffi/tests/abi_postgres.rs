@@ -11,7 +11,8 @@
     clippy::print_stderr,
     clippy::panic_in_result_fn,
     clippy::cast_possible_truncation,
-    clippy::string_slice
+    clippy::string_slice,
+    clippy::arithmetic_side_effects
 )]
 
 use std::ffi::{CStr, CString, c_char};
@@ -232,5 +233,169 @@ fn engine_and_provisioning_through_the_c_functions() {
         "YWxpY2VAZXhhbXBsZS5jb20=",
         "keys reload after being dropped"
     );
+    engine_files(engine, &org);
     pqca_engine_close(engine);
+}
+
+/// Files through the engine form: keys by label, the caller moving the bytes.
+fn engine_files(engine: PqcaEngine, org: &str) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+    let b64 = |v: &Value| B64.decode(v.as_str().unwrap()).unwrap();
+    let document: Vec<u8> = (0u8..40).collect();
+    let start = call_engine(
+        engine,
+        "seal_file_start",
+        &json!({"key_label": "abi-contact", "org_id": org, "chunk_size": 16}),
+    )
+    .unwrap();
+    let (state, file_id) = (start["file_state_id"].clone(), start["file_id"].clone());
+    let mut object = b64(&start["prefix_b64"]);
+    let chunks: Vec<&[u8]> = document.chunks(16).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let r = call_engine(
+            engine,
+            "seal_file_chunk",
+            &json!({"file_state_id": state, "plaintext_b64": B64.encode(chunk),
+                    "is_final": i + 1 == chunks.len()}),
+        )
+        .unwrap();
+        object.extend(b64(&r["ciphertext_b64"]));
+    }
+    let done = call_engine(engine, "seal_file_finish", &json!({"file_state_id": state})).unwrap();
+    assert_eq!(done["file_id"], file_id);
+    assert_eq!(done["binding"]["key_label"], "abi-contact");
+    assert_eq!(done["chunk_count"], "3");
+    object.extend(b64(&done["suffix_b64"]));
+
+    // Prefix and footer from the object's own length fields.
+    let plen = call_engine(
+        engine,
+        "file_prefix_length",
+        &json!({"head_b64": B64.encode(&object[..8])}),
+    )
+    .unwrap()["length"]
+        .as_u64()
+        .unwrap() as usize;
+    let flen: usize = call_engine(
+        engine,
+        "file_footer_length",
+        &json!({"tail_b64": B64.encode(&object[object.len() - 8..])}),
+    )
+    .unwrap()["length"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let prefix = B64.encode(&object[..plen]);
+    let footer = B64.encode(&object[object.len() - 8 - flen..object.len() - 8]);
+    let open = |extra: Value| {
+        let mut req =
+            json!({"key_label": "abi-contact", "prefix_b64": prefix, "footer_b64": footer});
+        for (k, v) in extra.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        call_engine(engine, "open_file_start", &req)
+    };
+    let chunk = |state: &Value, index: u64| {
+        let loc = call_engine(
+            engine,
+            "file_chunk_location",
+            &json!({"file_state_id": state, "index": index}),
+        )
+        .unwrap();
+        let off: usize = loc["offset"].as_str().unwrap().parse().unwrap();
+        let len: usize = loc["length"].as_str().unwrap().parse().unwrap();
+        object[off..off + len].to_vec()
+    };
+
+    // Whole file, with the expected file_id.
+    let info = open(json!({"file_id": file_id})).unwrap();
+    let state = info["file_state_id"].clone();
+    assert_eq!(info["plaintext_length"], "40");
+    let mut opened = Vec::new();
+    for index in 0..3 {
+        let r = call_engine(
+            engine,
+            "open_file_chunk",
+            &json!({"file_state_id": state, "index": index,
+                    "ciphertext_b64": B64.encode(chunk(&state, index))}),
+        )
+        .unwrap();
+        opened.extend(b64(&r["plaintext_b64"]));
+    }
+    assert_eq!(opened, document);
+
+    // A range: bytes 20..30 are in chunk 1 only.
+    let range = call_engine(
+        engine,
+        "file_chunks_for_range",
+        &json!({"file_state_id": state, "offset": 20, "length": 10}),
+    )
+    .unwrap();
+    assert_eq!(
+        (range["first"].as_str(), range["last"].as_str()),
+        (Some("1"), Some("1"))
+    );
+
+    // A changed chunk is refused.
+    let mut changed = chunk(&state, 1);
+    changed[0] ^= 1;
+    let e = call_engine(
+        engine,
+        "open_file_chunk",
+        &json!({"file_state_id": state, "index": 1, "ciphertext_b64": B64.encode(&changed)}),
+    )
+    .unwrap_err();
+    assert_ne!(e["reason"], "internal", "{e}");
+    assert_eq!(
+        call_engine(engine, "file_close", &json!({"file_state_id": state})).unwrap()["closed"],
+        true
+    );
+
+    // Another label, or another file's id, is refused before any chunk.
+    let mut req = json!({"key_label": "abi-other", "prefix_b64": prefix, "footer_b64": footer});
+    let e = call_engine(engine, "open_file_start", &req).unwrap_err();
+    assert_eq!(e["reason"], "binding_mismatch", "{e}");
+    req["key_label"] = json!("abi-contact");
+    req["file_id"] = json!(uuid(7));
+    let e = call_engine(engine, "open_file_start", &req).unwrap_err();
+    assert_eq!(e["reason"], "context_mismatch", "{e}");
+    // The core form's field is not accepted here.
+    let e = call_engine(
+        engine,
+        "seal_file_start",
+        &json!({"keys_id": "x", "key_label": "abi-contact", "chunk_size": 16}),
+    )
+    .unwrap_err();
+    assert_eq!(e["reason"], "invalid_request", "{e}");
+
+    // Streaming verification without decrypting.
+    let v = call_engine(
+        engine,
+        "verify_file_start",
+        &json!({"key_label": "abi-contact", "prefix_b64": prefix, "file_id": file_id}),
+    )
+    .unwrap();
+    let vs = v["file_state_id"].clone();
+    // The chunk locations come from an opener of the same file.
+    let info = open(json!({})).unwrap();
+    let os = info["file_state_id"].clone();
+    for index in 0..3u64 {
+        call_engine(
+            engine,
+            "verify_file_chunk",
+            &json!({"file_state_id": vs, "ciphertext_b64": B64.encode(chunk(&os, index)),
+                    "is_final": index == 2}),
+        )
+        .unwrap();
+    }
+    call_engine(engine, "file_close", &json!({"file_state_id": os})).unwrap();
+    let r = call_engine(
+        engine,
+        "verify_file_finish",
+        &json!({"file_state_id": vs, "footer_b64": footer}),
+    )
+    .unwrap();
+    assert_eq!(r["valid"], true);
 }

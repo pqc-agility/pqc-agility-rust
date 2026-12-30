@@ -3841,6 +3841,35 @@ impl Engine {
         &self.inner.resolver
     }
 
+    /// The sans-I/O core (for hosts that drive file sealing and opening with their own I/O).
+    pub fn core(&self) -> &CryptoCore {
+        self.inner.core()
+    }
+
+    /// See [`AsyncEngine::file_keys_for_write`].
+    pub fn file_keys_for_write(
+        &self,
+        key_label: &str,
+        org_id: Option<&str>,
+    ) -> CoreResult<(Arc<ResolvedFieldKeys>, String)> {
+        block_on(self.inner.file_keys_for_write(key_label, org_id))
+    }
+
+    /// See [`AsyncEngine::file_keys_for_read`].
+    pub fn file_keys_for_read(
+        &self,
+        prefix: &[u8],
+        key_label: &str,
+    ) -> CoreResult<Arc<ResolvedFieldKeys>> {
+        block_on(self.inner.file_keys_for_read(prefix, key_label))
+    }
+
+    /// A new UUIDv7 from the engine's providers, for identifiers a host keeps (for example the
+    /// state of a file being sealed or opened).
+    pub fn new_id(&self) -> CoreResult<String> {
+        self.inner.new_uuid_v7()
+    }
+
     /// Resolves every key of one binding, for opening and for protecting (blocking).
     pub fn resolve_keys(&self, binding: &Binding) -> CoreResult<Arc<ResolvedFieldKeys>> {
         block_on(async {

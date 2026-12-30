@@ -8,7 +8,12 @@
  *   - engine (the Rust adapters perform I/O): protect_field, open_field, blind_index_query,
  *     protect_subject_field, open_subject_field, seal_wire, open_wire, public_keys,
  *     invalidate_counterparty, clear_wire_cache, invalidate_keys, security_counts; rotation
- *     batches: rotate_batch, validate_batch, count_subject_values
+ *     batches: rotate_batch, validate_batch, count_subject_values; files, the same steps as
+ *     the core form, whose start steps name the key label in place of the key set (to seal,
+ *     also the organization; the engine makes the file id): file_prefix_length, file_footer_length,
+ *     seal_file_start, seal_file_chunk, seal_file_finish, open_file_start, open_file_chunk,
+ *     file_chunk_location, file_chunks_for_range, verify_file_start, verify_file_chunk,
+ *     verify_file_finish, file_close
  *   - provisioning: add_key_version, change_key_status, upsert_field_policy, assign_profile,
  *     evaluate_policy, list_actions, set_action_state, verify_audit_chain, export_cbom,
  *     register_counterparty, set_counterparty_status, import_counterparty_keys,

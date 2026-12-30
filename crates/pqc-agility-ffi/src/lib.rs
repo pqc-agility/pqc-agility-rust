@@ -33,6 +33,7 @@ use zeroize::Zeroizing;
 pub mod abi;
 pub mod core_form;
 mod erasure;
+mod files;
 pub mod registry;
 mod rotation;
 
@@ -157,6 +158,19 @@ pub mod operations {
         "rotate_batch",
         "validate_batch",
         "count_subject_values",
+        "file_prefix_length",
+        "file_footer_length",
+        "seal_file_start",
+        "seal_file_chunk",
+        "seal_file_finish",
+        "open_file_start",
+        "open_file_chunk",
+        "file_chunk_location",
+        "file_chunks_for_range",
+        "verify_file_start",
+        "verify_file_chunk",
+        "verify_file_finish",
+        "file_close",
     ];
     /// The provisioning handle.
     pub const PROVISIONING: &[&str] = &[
@@ -341,6 +355,34 @@ pub mod operations {
                 "limit",
             ],
         ),
+        ("file_prefix_length", &["head_b64"]),
+        ("file_footer_length", &["tail_b64"]),
+        ("seal_file_start", &["key_label", "org_id", "chunk_size"]),
+        (
+            "seal_file_chunk",
+            &["file_state_id", "plaintext_b64", "is_final"],
+        ),
+        ("seal_file_finish", &["file_state_id"]),
+        (
+            "open_file_start",
+            &["key_label", "prefix_b64", "footer_b64", "file_id"],
+        ),
+        (
+            "open_file_chunk",
+            &["file_state_id", "index", "ciphertext_b64"],
+        ),
+        ("file_chunk_location", &["file_state_id", "index"]),
+        (
+            "file_chunks_for_range",
+            &["file_state_id", "offset", "length"],
+        ),
+        ("verify_file_start", &["key_label", "prefix_b64", "file_id"]),
+        (
+            "verify_file_chunk",
+            &["file_state_id", "ciphertext_b64", "is_final"],
+        ),
+        ("verify_file_finish", &["file_state_id", "footer_b64"]),
+        ("file_close", &["file_state_id"]),
     ];
     pub(crate) const PROVISIONING_FIELDS: &[(&str, &[&str])] = &[
         (
@@ -989,6 +1031,8 @@ pub struct EngineHandle {
     /// The configuration, to bind rotation layouts (it holds no secrets).
     config: String,
     targets: rotation::Targets,
+    /// Files being sealed, opened, or verified.
+    files: files::FileTable,
 }
 
 impl std::fmt::Debug for EngineHandle {
@@ -1006,6 +1050,7 @@ impl EngineHandle {
             engine: Engine::from_config(config_json)?,
             config: config_json.to_owned(),
             targets: rotation::Targets::default(),
+            files: files::FileTable::default(),
         })
     }
 
@@ -1178,6 +1223,9 @@ impl EngineHandle {
                 json!({ "blind_indexes": values }).to_string()
             }
             other => {
+                if let Some(out) = self.files.call(self, other, req)? {
+                    return Ok(out);
+                }
                 match rotation::engine_call(&self.engine, &self.config, &self.targets, other, req)?
                 {
                     Some(out) => out,
@@ -1186,6 +1234,45 @@ impl EngineHandle {
             }
         };
         Ok(Zeroizing::new(out))
+    }
+}
+
+/// The engine form resolves keys by key label: the current version when sealing (and a new
+/// UUIDv7 file_id), the version named in the file's signed header when opening, whose label must
+/// equal `key_label`. The key change check runs at each start.
+impl files::FileKeySource for EngineHandle {
+    fn core(&self) -> &pqc_agility_core::crypto_core::CryptoCore {
+        self.engine.core()
+    }
+
+    fn new_id(&self) -> FfiResult<String> {
+        Ok(self.engine.new_id()?)
+    }
+
+    fn keys_for_seal(
+        &self,
+        req: &Value,
+    ) -> FfiResult<(
+        std::sync::Arc<pqc_agility_core::crypto_core::ResolvedFieldKeys>,
+        String,
+    )> {
+        Ok(self
+            .engine
+            .file_keys_for_write(str_field(req, "key_label")?, opt_str(req, "org_id")?)?)
+    }
+
+    fn makes_file_id(&self) -> bool {
+        true
+    }
+
+    fn keys_for_open(
+        &self,
+        req: &Value,
+        prefix: &[u8],
+    ) -> FfiResult<std::sync::Arc<pqc_agility_core::crypto_core::ResolvedFieldKeys>> {
+        Ok(self
+            .engine
+            .file_keys_for_read(prefix, str_field(req, "key_label")?)?)
     }
 }
 

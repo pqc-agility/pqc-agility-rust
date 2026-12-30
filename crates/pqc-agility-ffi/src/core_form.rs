@@ -51,7 +51,6 @@ use pqc_agility_core::crypto_core::{
     LogContext, ProtectedValue, ResolvedFieldKeys, ResolvedWireKeys, SubjectKeyRef,
     VerifiedSubjectField, WireOpenContext,
 };
-use pqc_agility_core::files::{FileOpener, FileSealer, FileStreamVerifier, footer_len, prefix_len};
 use pqc_agility_core::key_import::import_key_material;
 use pqc_agility_core::memory::generate_key_material;
 use pqc_agility_core::policy::{nist_security_category, registry_algorithm_type};
@@ -113,19 +112,6 @@ fn provider_allows(algorithm: &str, ty: &str) -> FfiResult<()> {
 /// Most verified Mode C values waiting for their subject key; older ones are dropped.
 const MAX_VERIFIED: usize = 1024;
 
-/// Most files being sealed, opened, or verified at once.
-const MAX_FILES: usize = 256;
-
-/// Largest file chunk through the C ABI (a chunk and its Base64 fit in one request).
-const MAX_FFI_CHUNK: u32 = 8 * 1024 * 1024;
-
-/// State of a file between calls.
-enum FileState {
-    Sealer(FileSealer<Arc<ResolvedFieldKeys>>),
-    Opener(Arc<FileOpener<Arc<ResolvedFieldKeys>>>),
-    Verifier(FileStreamVerifier<Arc<ResolvedFieldKeys>>),
-}
-
 /// An imported key set.
 #[derive(Clone)]
 enum KeySet {
@@ -146,7 +132,7 @@ pub struct CoreHandle {
     core: CryptoCore,
     field_keys: Mutex<HashMap<String, KeySet>>,
     verified: Mutex<Verified>,
-    files: Mutex<HashMap<String, FileState>>,
+    files: crate::files::FileTable,
     /// `subject_values.accept_v1`: whether Mode C values without a key commitment still open.
     accept_v1_subject_values: bool,
     /// Reference vectors only (feature `kat`): handle ids from a counter instead of the clock
@@ -161,7 +147,7 @@ impl std::fmt::Debug for CoreHandle {
     }
 }
 
-fn b64_field(v: &Value, key: &str) -> FfiResult<Zeroizing<Vec<u8>>> {
+pub(crate) fn b64_field(v: &Value, key: &str) -> FfiResult<Zeroizing<Vec<u8>>> {
     Ok(Zeroizing::new(B64.decode(str_field(v, key)?).map_err(
         |_| FfiError::request(format!("{key} is not Base64")),
     )?))
@@ -226,7 +212,7 @@ fn value_from_json(req: &Value) -> FfiResult<ProtectedValue> {
     })
 }
 
-fn plaintext_response(p: &[u8]) -> Zeroizing<String> {
+pub(crate) fn plaintext_response(p: &[u8]) -> Zeroizing<String> {
     let encoded = Zeroizing::new(B64.encode(p));
     Zeroizing::new(format!("{{\"plaintext_b64\":\"{}\"}}", encoded.as_str()))
 }
@@ -390,7 +376,7 @@ impl CoreHandle {
             chain,
             field_keys: Mutex::new(HashMap::new()),
             verified: Mutex::new(Verified::default()),
-            files: Mutex::new(HashMap::new()),
+            files: crate::files::FileTable::default(),
             accept_v1_subject_values,
             #[cfg(feature = "kat")]
             counter_ids: None,
@@ -787,206 +773,6 @@ impl CoreHandle {
         self.hold(KeySet::Wire(Arc::new(keys)))
     }
 
-    fn file_not_found() -> FfiError {
-        FfiError {
-            reason: "file_not_found".into(),
-            message: "unknown file id (finished, closed, or never started)".into(),
-            correlation_id: None,
-        }
-    }
-
-    fn hold_file(&self, state: FileState) -> FfiResult<String> {
-        let id = self.new_id()?;
-        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        if files.len() >= MAX_FILES {
-            return Err(FfiError::request(
-                "too many files in progress; finish or close some",
-            ));
-        }
-        files.insert(id.clone(), state);
-        Ok(id)
-    }
-
-    /// Runs `f` on a sealer or verifier held under `id` (they change with each chunk).
-    fn with_file<T>(
-        &self,
-        id: &str,
-        f: impl FnOnce(&mut FileState) -> FfiResult<T>,
-    ) -> FfiResult<T> {
-        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = files.get_mut(id).ok_or_else(Self::file_not_found)?;
-        f(state)
-    }
-
-    fn opener(&self, id: &str) -> FfiResult<Arc<FileOpener<Arc<ResolvedFieldKeys>>>> {
-        match self
-            .files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(id)
-        {
-            Some(FileState::Opener(o)) => Ok(o.clone()),
-            _ => Err(Self::file_not_found()),
-        }
-    }
-
-    fn take_file(&self, id: &str) -> FfiResult<FileState> {
-        self.files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(id)
-            .ok_or_else(Self::file_not_found)
-    }
-
-    fn file_op(&self, operation: &str, req: &Value) -> FfiResult<Option<Zeroizing<String>>> {
-        let id = || str_field(req, "file_state_id");
-        let wrong = || FfiError::request("file_state_id names another kind of file operation");
-        let out = match operation {
-            "file_prefix_length" => {
-                let head = b64_field(req, "head_b64")?;
-                json!({ "length": prefix_len(&head)? }).to_string()
-            }
-            "file_footer_length" => {
-                let tail = b64_field(req, "tail_b64")?;
-                json!({ "length": footer_len(&tail)?.to_string() }).to_string()
-            }
-            "seal_file_start" => {
-                let keys = self.keys(req)?;
-                let chunk_size = u32_field(req, "chunk_size")?;
-                if chunk_size > MAX_FFI_CHUNK {
-                    return Err(FfiError::request(
-                        "chunk_size is at most 8 MiB through the C ABI",
-                    ));
-                }
-                let sealer = self
-                    .core
-                    .seal_file(keys, str_field(req, "file_id")?, chunk_size)?;
-                let prefix = sealer.prefix()?;
-                let id = self.hold_file(FileState::Sealer(sealer))?;
-                json!({ "file_state_id": id, "prefix_b64": B64.encode(prefix) }).to_string()
-            }
-            "seal_file_chunk" => {
-                let plaintext = b64_field(req, "plaintext_b64")?;
-                let is_final = crate::bool_field(req, "is_final", false)?;
-                let ct = self.with_file(id()?, |st| match st {
-                    FileState::Sealer(s) => Ok(s.seal_chunk(&plaintext, is_final)?),
-                    _ => Err(wrong()),
-                })?;
-                json!({ "ciphertext_b64": B64.encode(ct) }).to_string()
-            }
-            "seal_file_finish" => {
-                let FileState::Sealer(sealer) = self.take_file(id()?)? else {
-                    return Err(wrong());
-                };
-                let f = sealer.finish()?;
-                json!({
-                    "suffix_b64": B64.encode(&f.suffix),
-                    "file_id": f.file_id,
-                    "binding": binding_json(&f.binding),
-                    "file_signature_b64": B64.encode(&f.file_signature),
-                    "chunk_count": f.chunk_count.to_string(),
-                    "plaintext_length": f.plaintext_length.to_string(),
-                })
-                .to_string()
-            }
-            "open_file_start" => {
-                let keys = self.keys(req)?;
-                let opener = self.core.open_file(
-                    keys,
-                    &b64_field(req, "prefix_b64")?,
-                    &b64_field(req, "footer_b64")?,
-                )?;
-                // An expected file_id (optional): another valid file fails before any chunk.
-                if crate::opt_str(req, "file_id")?.is_some_and(|e| e != opener.file_id()) {
-                    return Err(crate::CryptoError::new(
-                        pqc_agility_core::crypto_core::Reason::ContextMismatch,
-                    )
-                    .into());
-                }
-                let info = json!({
-                    "file_id": opener.file_id(),
-                    "binding": binding_json(opener.binding()),
-                    "chunk_count": opener.chunk_count().to_string(),
-                    "chunk_size": opener.chunk_size(),
-                    "plaintext_length": opener.plaintext_length().to_string(),
-                });
-                let id = self.hold_file(FileState::Opener(Arc::new(opener)))?;
-                let mut info = info;
-                if let Some(m) = info.as_object_mut() {
-                    m.insert("file_state_id".into(), json!(id));
-                }
-                info.to_string()
-            }
-            "open_file_chunk" => {
-                let opener = self.opener(id()?)?;
-                let index = opt_u64_any(req, "index")?
-                    .ok_or_else(|| FfiError::request("index is required"))?;
-                let ct = b64_field(req, "ciphertext_b64")?;
-                return Ok(Some(plaintext_response(&opener.open_chunk(index, &ct)?)));
-            }
-            "file_chunk_location" => {
-                let opener = self.opener(id()?)?;
-                let index = opt_u64_any(req, "index")?
-                    .ok_or_else(|| FfiError::request("index is required"))?;
-                let (offset, length) = opener.chunk_location(index)?;
-                json!({ "offset": offset.to_string(), "length": length.to_string() }).to_string()
-            }
-            "file_chunks_for_range" => {
-                let opener = self.opener(id()?)?;
-                let (first, last) = opener.chunks_for_range(
-                    opt_u64_any(req, "offset")?.unwrap_or(0),
-                    opt_u64_any(req, "length")?
-                        .ok_or_else(|| FfiError::request("length is required"))?,
-                )?;
-                json!({ "first": first.to_string(), "last": last.to_string() }).to_string()
-            }
-            "verify_file_start" => {
-                let keys = self.keys(req)?;
-                let v = self
-                    .core
-                    .verify_file_stream(keys, &b64_field(req, "prefix_b64")?)?;
-                // An expected file_id (optional): the header's is signed, so verify_file_finish
-                // fails if the header was changed to match.
-                if crate::opt_str(req, "file_id")?.is_some_and(|e| e != v.file_id()) {
-                    return Err(crate::CryptoError::new(
-                        pqc_agility_core::crypto_core::Reason::ContextMismatch,
-                    )
-                    .into());
-                }
-                let chunk_size = v.chunk_size();
-                let id = self.hold_file(FileState::Verifier(v))?;
-                json!({ "file_state_id": id, "chunk_size": chunk_size }).to_string()
-            }
-            "verify_file_chunk" => {
-                let ct = b64_field(req, "ciphertext_b64")?;
-                let is_final = crate::bool_field(req, "is_final", false)?;
-                self.with_file(id()?, |st| match st {
-                    FileState::Verifier(v) => Ok(v.update(&ct, is_final)?),
-                    _ => Err(wrong()),
-                })?;
-                "{}".to_owned()
-            }
-            "verify_file_finish" => {
-                let FileState::Verifier(v) = self.take_file(id()?)? else {
-                    return Err(wrong());
-                };
-                v.finish(&b64_field(req, "footer_b64")?)?;
-                json!({ "valid": true }).to_string()
-            }
-            "file_close" => {
-                let closed = self
-                    .files
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(id()?)
-                    .is_some();
-                json!({ "closed": closed }).to_string()
-            }
-            _ => return Ok(None),
-        };
-        Ok(Some(Zeroizing::new(out)))
-    }
-
     fn subject_key(&self, req: &Value, keys: &ResolvedFieldKeys) -> FfiResult<KeyHandle> {
         self.import(
             &keys.encryption.cipher,
@@ -1192,7 +978,7 @@ impl CoreHandle {
                 )?));
             }
             other => {
-                if let Some(out) = self.file_op(other, req)? {
+                if let Some(out) = self.files.call(self, other, req)? {
                     return Ok(out);
                 }
                 return self
@@ -1201,6 +987,25 @@ impl CoreHandle {
             }
         };
         Ok(Zeroizing::new(out))
+    }
+}
+
+/// The core form names imported key sets; the caller gives the file_id when sealing.
+impl crate::files::FileKeySource for CoreHandle {
+    fn core(&self) -> &CryptoCore {
+        &self.core
+    }
+
+    fn new_id(&self) -> FfiResult<String> {
+        CoreHandle::new_id(self)
+    }
+
+    fn keys_for_seal(&self, req: &Value) -> FfiResult<(Arc<ResolvedFieldKeys>, String)> {
+        Ok((self.keys(req)?, str_field(req, "file_id")?.to_owned()))
+    }
+
+    fn keys_for_open(&self, req: &Value, _prefix: &[u8]) -> FfiResult<Arc<ResolvedFieldKeys>> {
+        self.keys(req)
     }
 }
 
