@@ -14,6 +14,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use zeroize::Zeroizing;
 
+use crate::revocation::RevocationChecked;
 use crate::timed::TimedTls;
 use crate::{db, ident};
 
@@ -43,6 +44,12 @@ pub struct PgConfig {
     pub require_tls: bool,
     /// PEM file with the CA certificates to trust (default: the Mozilla root set).
     pub ca_file: Option<PathBuf>,
+    /// PEM file with certificate revocation lists (`{prefix}_CRL_FILE`), checked on every new
+    /// connection: a revoked server certificate, a list past its next update time, or no list
+    /// from an authority in the server's chain refuses the connection. Read again when it
+    /// changes. Not set: no revocation check (short-lived server certificates are then the
+    /// control).
+    pub crl_file: Option<PathBuf>,
     /// A TLS client certificate for the server to authenticate this service
     /// (`{prefix}_CLIENT_CERT_FILE`, the PEM certificate chain, and `{prefix}_CLIENT_KEY_FILE`,
     /// its PEM private key; both or neither). The server decides whether it requires one.
@@ -98,6 +105,7 @@ impl PgConfig {
             require_tls: true,
             tls13_only: None,
             ca_file: None,
+            crl_file: None,
             client_cert: None,
             pool_max: 10,
             timeout: Duration::from_secs(5),
@@ -108,8 +116,9 @@ impl PgConfig {
     /// Reads `{prefix}_HOST`, `{prefix}_PORT`, `{prefix}_DATABASE`, `{prefix}_USER`,
     /// `{prefix}_PASSWORD_FILE` (preferred) or `{prefix}_PASSWORD`, `{prefix}_ACTOR_ID`,
     /// `{prefix}_APP_SCHEMA`, `{prefix}_KEYS_SCHEMA`, `{prefix}_SUBJECT_SCHEMA`,
-    /// `{prefix}_REQUIRE_TLS` (`false` to disable), `{prefix}_CA_FILE`, `{prefix}_CLIENT_CERT_FILE`
-    /// and `{prefix}_CLIENT_KEY_FILE`, `{prefix}_POOL_MAX`, `{prefix}_TIMEOUT_MS`.
+    /// `{prefix}_REQUIRE_TLS` (`false` to disable), `{prefix}_CA_FILE`, `{prefix}_CRL_FILE`,
+    /// `{prefix}_CLIENT_CERT_FILE` and `{prefix}_CLIENT_KEY_FILE`, `{prefix}_POOL_MAX`,
+    /// `{prefix}_TIMEOUT_MS`.
     pub fn from_env(prefix: &str) -> StoreResult<Self> {
         Self::from_lookup(prefix, |name| std::env::var(name).ok())
     }
@@ -153,6 +162,7 @@ impl PgConfig {
         }
         c.require_tls = var("REQUIRE_TLS").is_none_or(|v| v != "false");
         c.ca_file = var("CA_FILE").map(PathBuf::from);
+        c.crl_file = var("CRL_FILE").map(PathBuf::from);
         c.client_cert = match (var("CLIENT_CERT_FILE"), var("CLIENT_KEY_FILE")) {
             (None, None) => None,
             (Some(cert), Some(key)) => Some((PathBuf::from(cert), PathBuf::from(key))),
@@ -273,16 +283,24 @@ impl PgConfig {
             }
             None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
         }
-        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ));
-        let config = if self.tls13_only == Some(true) {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider.clone());
+        let builder = if self.tls13_only == Some(true) {
             builder.with_protocol_versions(&[&rustls::version::TLS13])
         } else {
             builder.with_safe_default_protocol_versions()
         }
-        .map_err(|_| StoreError::invalid_input("TLS configuration"))?
-        .with_root_certificates(roots);
+        .map_err(|_| StoreError::invalid_input("TLS configuration"))?;
+        let config = match &self.crl_file {
+            None => builder.with_root_certificates(roots),
+            // The standard check plus the revocation lists (crate::revocation).
+            Some(path) => builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(
+                    RevocationChecked::open(Arc::new(roots), provider, path.clone())
+                        .map_err(StoreError::invalid_input)?,
+                )),
+        };
         let config = match &self.client_cert {
             None => config.with_no_client_auth(),
             Some((cert, key)) => {
@@ -650,6 +668,36 @@ fn connect_error(e: postgres::Error) -> StoreError {
             "postgres unavailable: the server does not accept TLS connections; turn TLS on at \
              the server (in development only, <prefix>_REQUIRE_TLS=false connects without it)",
         )
+    } else if text.contains("invalid peer certificate: Revoked") {
+        StoreError::unavailable(
+            "postgres unavailable: the server's certificate is revoked (a list in \
+             <prefix>_CRL_FILE names it)",
+        )
+    } else if text.contains("certificate revocation list expired")
+        || text.contains("ExpiredRevocationList")
+    {
+        StoreError::unavailable(
+            "postgres unavailable: a revocation list in <prefix>_CRL_FILE is past its next \
+             update time; put the authority's current list in the file",
+        )
+    } else if text.contains("UnknownRevocationStatus") {
+        StoreError::unavailable(
+            "postgres unavailable: <prefix>_CRL_FILE has no list from an authority in the \
+             server's certificate chain; add each authority's current list",
+        )
+    } else if let Some(reason) = [
+        "CRL_FILE unreadable",
+        "CRL_FILE is not PEM",
+        "CRL_FILE holds no revocation list",
+        "CRL_FILE holds a list that cannot be parsed",
+    ]
+    .into_iter()
+    .find(|r| text.contains(r))
+    {
+        StoreError::unavailable(format!(
+            "postgres unavailable: <prefix>_{reason}; new connections are refused until the \
+             file is fixed"
+        ))
     } else if text.contains("TLS handshake") {
         StoreError::unavailable(
             "postgres unavailable: the TLS handshake failed; check that <prefix>_CA_FILE names \

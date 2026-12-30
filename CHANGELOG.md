@@ -15,6 +15,11 @@ What to check when updating:
 
 ### Added
 
+- PostgreSQL: `<prefix>_CRL_FILE`, a PEM file of certificate revocation lists checked on every
+  new connection. A revoked server certificate, a list past its next update time, or no list
+  from an authority in the server's chain refuses the connection, with the reason in the error.
+  The file is read again when it changes; while a changed file cannot be read, new connections
+  are refused. MySQL and MariaDB have no such setting: their client offers no revocation list.
 - Placing a legal hold through the erasure service records an erasure event, `hold_placed`, with
   the hold reason as its reference (no personal data, as before). Releasing one already recorded
   `hold_released`.
