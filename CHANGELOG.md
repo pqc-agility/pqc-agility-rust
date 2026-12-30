@@ -65,6 +65,9 @@ What to check when updating:
   `data_subject_erasure_chain_head` the last event, last hash and update time, and on
   `data_subject_legal_holds` the release columns. A role of your own that runs erasures needs the
   same column grants, and no table-wide UPDATE on these two tables.
+- Schema: the index `idx_dsee_legal_hold` (`legal_hold_id`, `outcome`) on
+  `data_subject_erasure_events`, for the hold-record check of `verify_event_chain`; added by the
+  upgrade `2026-12-legal-holds.sql`.
 - Node.js: methods that take an options object refuse a plain value in its place, an unknown
   option name, and an identifier option that is not a string (`invalid_request`).
 
