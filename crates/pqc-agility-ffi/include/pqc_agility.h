@@ -23,7 +23,8 @@
  *     generate_checkpoint_key
  *   - erasure (the erasure operator's database user): set_retention, record_trigger,
  *     release_retention, set_legal_hold, release_legal_hold, request_erasure, process_due,
- *     cancel_request, reinstate, verify_event_chain, replay_erasure_events
+ *     cancel_request, reinstate, verify_event_chain, replay_erasure_events; signed checkpoints
+ *     of the erasure event chain: write_erasure_checkpoint, erasure_checkpoints
  *   - core (sans-I/O: the host performs I/O and passes resolved keys): import_field_keys,
  *     import_wire_keys, release_keys, protect_field, open_field, blind_indexes,
  *     protect_log_field, open_log_field, protect_subject_field, verify_subject_field,
