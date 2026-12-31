@@ -557,9 +557,13 @@ pub mod operations {
                 "key_label",
                 "request_ref",
                 "today",
+                "allow_future_day",
             ],
         ),
-        ("process_due", &["actor", "today", "limit"]),
+        (
+            "process_due",
+            &["actor", "today", "limit", "allow_future_day"],
+        ),
         ("cancel_request", &["actor", "request_id", "reason"]),
         (
             "reinstate",

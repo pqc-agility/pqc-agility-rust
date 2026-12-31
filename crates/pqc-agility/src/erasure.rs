@@ -131,7 +131,9 @@ impl Erasure {
     }
 
     /// Requests erasure (`key_label` `None`: every label): erases what no rule or legal hold
-    /// keeps, and defers the rest.
+    /// keeps, and defers the rest. `today` is today's date (UTC) from the clock: a day more than
+    /// one day after the clock's date is refused (`invalid_request`), as it would erase data
+    /// before its retention ends.
     pub fn request_erasure(
         &self,
         org_id: Option<&str>,
@@ -144,8 +146,24 @@ impl Erasure {
         both!(self, s => s.request_erasure(org_id, data_subject_id, key_label, request_ref, today, actor))
     }
 
+    /// [`Self::request_erasure`] on any day, a future one included: only for tests and
+    /// simulations that move time forward, never for real data.
+    pub fn request_erasure_allow_future_day(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: Option<&str>,
+        request_ref: &str,
+        today: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<ErasureDecision> {
+        both!(self, s => s.request_erasure_allow_future_day(org_id, data_subject_id, key_label, request_ref, today, actor))
+    }
+
     /// The scheduled job: erases deferred labels whose retention has ended (at most `limit`
     /// requests); returns the labels erased, so the application can clear their blind indexes.
+    /// `today` is today's date (UTC) from the clock: a day more than one day after the clock's
+    /// date is refused (`invalid_request`), as it would erase data before its retention ends.
     pub fn process_due(
         &self,
         today: &str,
@@ -153,6 +171,17 @@ impl Erasure {
         actor: &ActorContext,
     ) -> ProvisioningResult<Vec<ErasedLabel>> {
         both!(self, s => s.process_due(today, limit, actor))
+    }
+
+    /// [`Self::process_due`] on any day, a future one included: only for tests and simulations
+    /// that move time forward, never for real data.
+    pub fn process_due_allow_future_day(
+        &self,
+        today: &str,
+        limit: u32,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<Vec<ErasedLabel>> {
+        both!(self, s => s.process_due_allow_future_day(today, limit, actor))
     }
 
     /// Cancels a pending request.
@@ -274,7 +303,9 @@ impl Erasure {
     /// never from the database): every signature first, then the chain's hash and last event at
     /// each checkpoint's event count. A rebuilt chain, removed events, a checkpoint of the audit
     /// chain, or one past the end of the chain fail. Events appended after the latest checkpoint
-    /// are checked only by the hash chain.
+    /// are checked only by the hash chain. No checkpoints at all is refused (`invalid_request`),
+    /// so a missing set of copies never passes as checked: to check the chain alone, use
+    /// [`Self::verify_event_chain`].
     pub fn verify_event_chain_with_checkpoints(
         &self,
         previous: Option<&EventChainReport>,

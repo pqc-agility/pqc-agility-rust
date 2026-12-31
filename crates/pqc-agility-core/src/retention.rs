@@ -122,6 +122,33 @@ pub fn is_date(s: &str) -> bool {
     days_from_civil(s).is_some()
 }
 
+/// Refuses a `today` more than one day after the UTC date of `now_epoch_secs`: erasure decides
+/// on the day it is given, so a later day would erase data before its retention ends, and erasure
+/// cannot be undone. One day of tolerance covers time zones ahead of UTC. A `today` that is not a
+/// date passes here; the erasure operation refuses it with its own message.
+pub fn check_not_after_today(today: &str, now_epoch_secs: u64) -> Result<(), &'static str> {
+    let Some(day) = days_from_civil(today) else {
+        return Ok(());
+    };
+    let clock_day = i64::try_from(now_epoch_secs / 86_400).unwrap_or(i64::MAX);
+    if day > clock_day.saturating_add(1) {
+        return Err(
+            "today is after the clock's date (UTC, with one day of tolerance): a later day \
+would erase data before its retention ends; pass today's date from the clock (only a test that \
+moves time forward allows a future day, explicitly)",
+        );
+    }
+    Ok(())
+}
+
+/// [`check_not_after_today`] against the system clock.
+pub fn check_not_after_clock_today(today: &str) -> Result<(), &'static str> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    check_not_after_today(today, now)
+}
+
 /// `date` plus `days` (negative to subtract).
 pub fn add_days(date: &str, days: i64) -> Option<String> {
     let (y, m, d) = civil_from_days(days_from_civil(date)?.checked_add(days)?);
@@ -174,8 +201,20 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
+
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn today_is_not_after_the_clock() {
+        let now = 1_798_675_200; // 2026-12-31T00:00:00Z
+        assert!(super::check_not_after_today("2026-12-31", now).is_ok());
+        assert!(super::check_not_after_today("2027-01-01", now).is_ok()); // one day of tolerance
+        assert!(super::check_not_after_today("2020-01-01", now).is_ok());
+        assert!(super::check_not_after_today("2027-01-02", now).is_err());
+        assert!(super::check_not_after_today("2032-01-01", now).is_err());
+        assert!(super::check_not_after_today("not-a-date", now).is_ok()); // refused later, by its own check
+    }
 
     fn until(label: Option<&str>, basis: &str, d: &str) -> RetentionConstraint {
         RetentionConstraint {

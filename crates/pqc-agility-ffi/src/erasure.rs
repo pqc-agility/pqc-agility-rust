@@ -115,7 +115,14 @@ impl ErasureHandle {
                 json!({ "released": n }).to_string()
             }
             "request_erasure" => {
-                let d = e.request_erasure(
+                // A future day only on request (tests that move time forward).
+                let request = if bool_field(&req, "allow_future_day", false)? {
+                    Erasure::request_erasure_allow_future_day
+                } else {
+                    Erasure::request_erasure
+                };
+                let d = request(
+                    e,
                     org,
                     subject()?,
                     opt_str(&req, "key_label")?,
@@ -132,7 +139,13 @@ impl ErasureHandle {
                 .to_string()
             }
             "process_due" => {
-                let erased = e.process_due(
+                let process = if bool_field(&req, "allow_future_day", false)? {
+                    Erasure::process_due_allow_future_day
+                } else {
+                    Erasure::process_due
+                };
+                let erased = process(
+                    e,
                     str_field(&req, "today")?,
                     opt_u32(&req, "limit")?.unwrap_or(100),
                     &actor(&req)?,
@@ -192,18 +205,34 @@ impl ErasureHandle {
                     }
                 };
                 // Signed checkpoints: the copies the caller kept outside the database, and
-                // optionally the stored rows; signatures under the configured trusted keys.
+                // optionally the stored rows; signatures under the configured trusted keys. A
+                // request that names checkpoints and ends with none is refused; one that names
+                // none checks the chain alone.
+                let include_stored = bool_field(&req, "include_stored", false)?;
+                let with_checkpoints = req.get("checkpoints").is_some() || include_stored;
                 let mut list = checkpoint_list(&req)?;
-                if bool_field(&req, "include_stored", false)? {
+                if include_stored {
                     list.extend(e.checkpoints()?);
                 }
-                let r = e.verify_event_chain_with_checkpoints(
-                    previous.as_ref(),
-                    &list,
-                    self.checkpoints.trusted_keys(),
-                )?;
+                let r = if with_checkpoints {
+                    e.verify_event_chain_with_checkpoints(
+                        previous.as_ref(),
+                        &list,
+                        self.checkpoints.trusted_keys(),
+                    )?
+                } else if let Some(previous) = previous.as_ref() {
+                    e.verify_event_chain_with(previous)?
+                } else {
+                    e.verify_event_chain()?
+                };
+                // Each checkpoint counted once (a copy kept outside and its stored row are one).
+                let checked = list
+                    .iter()
+                    .map(|c| c.checkpoint_id.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
                 json!({
-                    "checkpoints_checked": list.len(),
+                    "checkpoints_checked": checked,
                     "events": r.events,
                     "unchained_before_upgrade": r.unchained_before_upgrade,
                     "last_row_hash": r.last_row_hash,

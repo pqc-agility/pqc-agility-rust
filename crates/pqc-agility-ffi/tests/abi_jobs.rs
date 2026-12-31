@@ -568,11 +568,40 @@ fn jobs(db: Db, host: &str, port: &str) {
     let kept = open_subject("tax_id", &tax_id).unwrap();
     assert_eq!(kept["plaintext_b64"], b64("ABCDE1234F"));
 
-    // The scheduled job, the day after the retention ends.
-    let due = h
+    // The scheduled job, the day after the retention ends. A day after the clock's date is
+    // refused, so the test moves time forward explicitly.
+    let early = h
         .erasure(
             "process_due",
             &json!({"today": "2032-01-01", "limit": 1000, "actor": operator}),
+        )
+        .unwrap_err();
+    assert_eq!(early["reason"], "invalid_request", "{early}");
+    assert_eq!(
+        open_subject("tax_id", &tax_id).unwrap()["plaintext_b64"],
+        b64("ABCDE1234F")
+    );
+    let early = h
+        .erasure(
+            "request_erasure",
+            &json!({"data_subject_id": customer, "request_ref": "DSR-FUTURE",
+                    "today": "2032-01-01", "actor": operator}),
+        )
+        .unwrap_err();
+    assert_eq!(early["reason"], "invalid_request", "{early}");
+    assert_eq!(
+        h.erasure(
+            "process_due",
+            &json!({"today": "2032-01-01", "actor": operator, "allow_future_day": "yes"}),
+        )
+        .unwrap_err()["reason"],
+        "invalid_request"
+    );
+    let due = h
+        .erasure(
+            "process_due",
+            &json!({"today": "2032-01-01", "limit": 1000, "actor": operator,
+                    "allow_future_day": true}),
         )
         .unwrap();
     assert!(
@@ -640,8 +669,25 @@ fn jobs(db: Db, host: &str, port: &str) {
             &json!({"checkpoints": [cp], "include_stored": true}),
         )
         .unwrap();
-    assert_eq!(checked["checkpoints_checked"], 2);
+    // The kept copy and its stored row are one checkpoint.
+    assert_eq!(checked["checkpoints_checked"], 1);
     assert_eq!(checked["events"], chain["events"]);
+    // A request for checkpoints that ends with none is refused, never passed as checked.
+    for nothing in [
+        json!({"checkpoints": []}),
+        json!({"checkpoints": null}),
+        json!({"checkpoints": [], "include_stored": false}),
+    ] {
+        assert_eq!(
+            h.erasure("verify_event_chain", &nothing).unwrap_err()["reason"],
+            "invalid_request",
+            "{nothing}"
+        );
+    }
+    // Without checkpoints named, the chain alone is checked.
+    let alone = h.erasure("verify_event_chain", &json!({})).unwrap();
+    assert_eq!(alone["checkpoints_checked"], 0);
+    assert_eq!(alone["events"], chain["events"]);
     let mut forged = cp.clone();
     forged["event_count"] = json!((chain["events"].as_u64().unwrap() + 1).to_string());
     assert_eq!(

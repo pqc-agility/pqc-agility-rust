@@ -210,7 +210,7 @@ fn retention_aware_erasure() {
     use pqc_agility_core::engine::KeyMetadataRepository;
     let erasures_before = rt.change_marks().unwrap().erasures;
     let d = svc
-        .request_erasure(
+        .request_erasure_allow_future_day(
             Some(&org),
             &alice,
             None,
@@ -257,7 +257,7 @@ fn retention_aware_erasure() {
 
     // The loan is settled; the later of the two retention ends applies.
     assert_eq!(
-        svc.process_due("2026-12-21", 100, &actor("JOB"))
+        svc.process_due_allow_future_day("2026-12-21", 100, &actor("JOB"))
             .unwrap()
             .len(),
         0
@@ -277,7 +277,7 @@ fn retention_aware_erasure() {
     assert!(retained_until.as_str() > "2031-12-31");
     let due = add_days(&retained_until, 1).unwrap();
     assert_eq!(
-        svc.process_due(&retained_until, 100, &actor("JOB"))
+        svc.process_due_allow_future_day(&retained_until, 100, &actor("JOB"))
             .unwrap()
             .len(),
         0,
@@ -291,7 +291,9 @@ fn retention_aware_erasure() {
         .unwrap();
     assert_eq!(next_due.as_deref(), Some(due.as_str()));
     // The job reports what it erased, so the application clears those blind indexes.
-    let erased = svc.process_due(&due, 100, &actor("JOB")).unwrap();
+    let erased = svc
+        .process_due_allow_future_day(&due, 100, &actor("JOB"))
+        .unwrap();
     let mine: Vec<&str> = erased
         .iter()
         .filter(|e| e.data_subject_id == alice)
@@ -368,7 +370,7 @@ fn retention_aware_erasure() {
         .unwrap();
     assert_ne!(hold.legal_hold_id, hold2.legal_hold_id);
     let d = svc
-        .request_erasure(
+        .request_erasure_allow_future_day(
             Some(&org),
             &bob,
             None,
@@ -378,7 +380,12 @@ fn retention_aware_erasure() {
         )
         .unwrap();
     assert!(d.erased.is_empty() && d.deferred[0].legal_hold);
-    assert_eq!(svc.process_due(today, 100, &actor("JOB")).unwrap().len(), 0);
+    assert_eq!(
+        svc.process_due_allow_future_day(today, 100, &actor("JOB"))
+            .unwrap()
+            .len(),
+        0
+    );
     // Releasing the first hold keeps the keys held (by the second); releasing it again finds no
     // open hold.
     assert_eq!(
@@ -394,7 +401,7 @@ fn retention_aware_erasure() {
         Err(ProvisioningError::NotFound(_))
     ));
     assert!(
-        !svc.process_due(today, 100, &actor("JOB"))
+        !svc.process_due_allow_future_day(today, 100, &actor("JOB"))
             .unwrap()
             .iter()
             .any(|e| e.data_subject_id == bob)
@@ -409,7 +416,7 @@ fn retention_aware_erasure() {
         }
     );
     assert!(
-        svc.process_due(today, 100, &actor("JOB"))
+        svc.process_due_allow_future_day(today, 100, &actor("JOB"))
             .unwrap()
             .iter()
             .any(|e| e.data_subject_id == bob)
@@ -500,7 +507,7 @@ fn retention_aware_erasure() {
     )
     .unwrap();
     let d = svc
-        .request_erasure(
+        .request_erasure_allow_future_day(
             Some(&org),
             &carol,
             None,
@@ -516,7 +523,8 @@ fn retention_aware_erasure() {
         &actor("DSR-2026-003"),
     )
     .unwrap();
-    svc.process_due("2027-07-01", 1000, &actor("JOB")).unwrap();
+    svc.process_due_allow_future_day("2027-07-01", 1000, &actor("JOB"))
+        .unwrap();
     assert!(
         engine()
             .open_subject_field(&ctx("pan_number", &carol), &vc, &carol)
@@ -552,7 +560,7 @@ fn retention_aware_erasure() {
         .unwrap()
         .unwrap();
     let since = now_ms();
-    svc.request_erasure(
+    svc.request_erasure_allow_future_day(
         Some(&org),
         &dave,
         None,
@@ -847,7 +855,14 @@ fn fixes_after_review(
         (&henry,),
     );
     let d = svc
-        .request_erasure(Some(org), &henry, None, "DSR-H1", today, &actor("DSR-H1"))
+        .request_erasure_allow_future_day(
+            Some(org),
+            &henry,
+            None,
+            "DSR-H1",
+            today,
+            &actor("DSR-H1"),
+        )
         .unwrap();
     assert!(!d.completed && d.erased.is_empty(), "{d:?}");
     assert!(d.deferred.iter().all(|x| x.legal_hold), "{d:?}");
@@ -855,12 +870,26 @@ fn fixes_after_review(
         .unwrap();
     // N7: the same request again returns the existing one, processed again (now erasable).
     let again = svc
-        .request_erasure(Some(org), &henry, None, "DSR-H1", today, &actor("DSR-H1"))
+        .request_erasure_allow_future_day(
+            Some(org),
+            &henry,
+            None,
+            "DSR-H1",
+            today,
+            &actor("DSR-H1"),
+        )
         .unwrap();
     assert_eq!(again.request_id, d.request_id);
     assert!(again.completed, "{again:?}");
     let third = svc
-        .request_erasure(Some(org), &henry, None, "DSR-H1", today, &actor("DSR-H1"))
+        .request_erasure_allow_future_day(
+            Some(org),
+            &henry,
+            None,
+            "DSR-H1",
+            today,
+            &actor("DSR-H1"),
+        )
         .unwrap();
     assert_eq!(third.request_id, d.request_id);
     assert!(third.completed && third.erased.is_empty(), "{third:?}");
@@ -875,7 +904,14 @@ fn fixes_after_review(
     // N7: a subject the library knows nothing about: nothing erased, not completed.
     let nobody = uuid();
     let d = svc
-        .request_erasure(Some(org), &nobody, None, "DSR-N0", today, &actor("DSR-N0"))
+        .request_erasure_allow_future_day(
+            Some(org),
+            &nobody,
+            None,
+            "DSR-N0",
+            today,
+            &actor("DSR-N0"),
+        )
         .unwrap();
     assert!(
         !d.completed && d.erased.is_empty() && d.deferred.is_empty(),
@@ -905,7 +941,7 @@ fn fixes_after_review(
     let since = now_ms();
     new_key(&ivy, "kyc-pii");
     let first = svc
-        .request_erasure(
+        .request_erasure_allow_future_day(
             Some(org),
             &ivy,
             Some("kyc-pii"),
@@ -923,7 +959,7 @@ fn fixes_after_review(
     assert_eq!(held(&ivy), some(&["kyc-pii:not held"]));
     // N7: with keys in scope again, the same reference is a new request, and erases them.
     let again = svc
-        .request_erasure(
+        .request_erasure_allow_future_day(
             Some(org),
             &ivy,
             Some("kyc-pii"),

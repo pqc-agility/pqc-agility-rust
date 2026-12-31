@@ -43,7 +43,7 @@ use pqc_agility_core::provisioning::{
     ActorContext, ProvisioningError, ProvisioningResult, hex, unhex32,
 };
 use pqc_agility_core::retention::{
-    LabelDecision, RetentionConstraint, RetentionRule, decide, is_date,
+    LabelDecision, RetentionConstraint, RetentionRule, check_not_after_clock_today, decide, is_date,
 };
 
 use crate::policy::dbe;
@@ -684,7 +684,33 @@ impl PgErasureService {
 
     /// Records an erasure request (for one label, or all) and erases every label in scope whose
     /// constraints have passed on `today` (`YYYY-MM-DD`); the rest is deferred.
+    ///
+    /// `today` is today's date (UTC) from the clock: a day more than one day after the clock's
+    /// date is refused (`invalid_request`), as it would erase data before its retention ends
+    /// ([`Self::request_erasure_allow_future_day`] for tests).
     pub fn request_erasure(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: Option<&str>,
+        request_ref: &str,
+        today: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<ErasureDecision> {
+        check_not_after_clock_today(today).map_err(ProvisioningError::Invalid)?;
+        self.request_erasure_allow_future_day(
+            org_id,
+            data_subject_id,
+            key_label,
+            request_ref,
+            today,
+            actor,
+        )
+    }
+
+    /// [`Self::request_erasure`] on any day, a future one included: only for tests and simulations that
+    /// move time forward, never for real data.
+    pub fn request_erasure_allow_future_day(
         &self,
         org_id: Option<&str>,
         data_subject_id: &str,
@@ -797,7 +823,23 @@ impl PgErasureService {
     /// waiting for a trigger or a legal hold are re-checked on every run. Returns what was
     /// erased, so the application can clear the subject's blind indexes for those labels
     /// (`StorageBinding::clear_blind_indexes_for_subject`) and erase its own mapping data.
+    ///
+    /// `today` is today's date (UTC) from the clock: a day more than one day after the clock's
+    /// date is refused (`invalid_request`), as it would erase data before its retention ends
+    /// ([`Self::process_due_allow_future_day`] for tests).
     pub fn process_due(
+        &self,
+        today: &str,
+        limit: u32,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<Vec<ErasedLabel>> {
+        check_not_after_clock_today(today).map_err(ProvisioningError::Invalid)?;
+        self.process_due_allow_future_day(today, limit, actor)
+    }
+
+    /// [`Self::process_due`] on any day, a future one included: only for tests and simulations that
+    /// move time forward, never for real data.
+    pub fn process_due_allow_future_day(
         &self,
         today: &str,
         limit: u32,
@@ -1422,6 +1464,14 @@ impl PgErasureService {
         checkpoints: &[AuditCheckpoint],
         trusted_keys: &HashMap<String, Vec<u8>>,
     ) -> ProvisioningResult<EventChainReport> {
+        // No checkpoints is refused, so a missing set of copies never passes as checked; to
+        // check the chain alone, use verify_event_chain.
+        if checkpoints.is_empty() {
+            return Err(ProvisioningError::Invalid(
+                "no checkpoints to check: pass the copies kept outside the database (or include \
+the stored ones); to check the chain alone, use verify_event_chain",
+            ));
+        }
         self.verify(previous, checkpoints, trusted_keys)
     }
 

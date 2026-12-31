@@ -35,6 +35,16 @@ says what to check when you update.
   MariaDB) read the chain 500 linked events per query instead of one, in the same read-only
   snapshot. Each event is still checked on its own and the result is the same; a long chain
   needs far fewer round trips to the database.
+- An erasure on a future day is refused: `request_erasure` and `process_due` (the stores' and
+  `Erasure`'s) refuse a `today` more than one day after the clock's UTC date with
+  `invalid_request`, as it would erase data before its retention ends. Tests and simulations that
+  move time forward call `request_erasure_allow_future_day` and `process_due_allow_future_day`;
+  C library: `allow_future_day: true` on `request_erasure` and `process_due`.
+- Checking the erasure chain against checkpoints with none to check is refused:
+  `verify_event_chain_with_checkpoints` with an empty list, and C `verify_event_chain` whose
+  `checkpoints`/`include_stored` end with none, answer `invalid_request`, so a missing set of
+  copies never passes as checked (the chain alone is `verify_event_chain`). `checkpoints_checked`
+  counts each checkpoint once (a kept copy and its stored row are one).
 
 ## [0.1.0-beta.14] - 2026-12-31
 
