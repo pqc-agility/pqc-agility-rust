@@ -331,7 +331,17 @@ mod tests {
             super::ErasureTimeZone::parse("Etc/UTC").unwrap().name(),
             "UTC"
         );
+        // A link (an older name) is accepted as written; the current name is preferred.
+        assert_eq!(
+            super::ErasureTimeZone::parse("Asia/Calcutta")
+                .unwrap()
+                .name(),
+            "Asia/Calcutta"
+        );
         for (bad, says) in [
+            ("Zulu", "ambiguous"),
+            ("EST5EDT", "ambiguous"),
+            ("Etc/GMT", "fixed offset"),
             ("IST", "ambiguous"),
             ("EST", "ambiguous"),
             ("+05:30", "ambiguous"),
