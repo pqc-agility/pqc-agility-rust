@@ -39,7 +39,7 @@ pub struct AuditEvent<'a> {
     pub details_json: Option<&'a str>,
     /// Actor identifier.
     pub actor: &'a str,
-    /// Event time in milliseconds since the Unix epoch.
+    /// Event time in microseconds since the Unix epoch (UTC).
     pub event_datetime_epoch: u64,
 }
 
@@ -93,7 +93,7 @@ pub struct ErasureEvent<'a> {
     pub request_ref: &'a str,
     /// Actor identifier.
     pub actor: &'a str,
-    /// Event time in milliseconds since the Unix epoch.
+    /// Event time in microseconds since the Unix epoch (UTC).
     pub event_datetime_epoch: u64,
 }
 

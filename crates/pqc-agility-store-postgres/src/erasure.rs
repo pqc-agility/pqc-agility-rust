@@ -47,6 +47,7 @@ use pqc_agility_core::retention::{
     ErasureTimeZone, LabelDecision, RetentionConstraint, RetentionRule,
     check_not_after_clock_today, decide, is_date,
 };
+use pqc_agility_core::time::chain_event_mismatch;
 
 use crate::policy::dbe;
 use crate::{PgPool, col, epoch_us, ident, uuid_ms};
@@ -1375,7 +1376,7 @@ true only for tests and simulations that move time forward, never for real data)
     /// up separately. This method does not verify the chain: run [`Self::verify_event_chain`]
     /// first, as the `Erasure` facade does, and replay nothing if it fails.
     ///
-    /// `since_epoch_us` is Unix milliseconds, not later than now. A key created after the
+    /// `since_epoch_us` is Unix microseconds, not later than now. A key created after the
     /// erasure event (a new key for the same label) is kept; its creation time comes from the
     /// application server's clock and the event's from the erasure service's, so keep the
     /// clocks synchronized. Every data subject whose keys changed gets a `replayed` event in the
@@ -1821,7 +1822,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
                 .row_hash(&prev)
                 .map_err(|_| tampered(format!("erasure event {id} was altered")))?;
                 if opt_text(&r, 8)?.as_deref() != Some(hex(&computed).as_str()) {
-                    return Err(tampered(format!("erasure event {id} was altered")));
+                    return Err(tampered(chain_event_mismatch("erasure", &id, epoch)));
                 }
                 prev = computed;
                 count = count.saturating_add(1);

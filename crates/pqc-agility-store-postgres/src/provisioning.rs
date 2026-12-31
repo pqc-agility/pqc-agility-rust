@@ -48,6 +48,7 @@ pub use pqc_agility_core::provisioning::{
     FieldPolicySpec, KeyVersionRequest, ProvisioningConfig, ProvisioningError, ProvisioningResult,
     TransitionAction, WirePolicySpec,
 };
+use pqc_agility_core::time::chain_event_mismatch;
 use sha2::{Digest, Sha256};
 
 use crate::policy::dbe;
@@ -2402,9 +2403,9 @@ impl PgProvisioning {
                 .row_hash(&prev)
                 .map_err(|_| ProvisioningError::Store(StoreError::data("audit event encoding")))?;
             if hex(&computed) != text(&r, 13)? {
-                return Err(ProvisioningError::Store(StoreError::data(format!(
-                    "audit event {id} was altered"
-                ))));
+                return Err(ProvisioningError::Store(StoreError::data(
+                    chain_event_mismatch("audit", &id, event.event_datetime_epoch),
+                )));
             }
             prev = computed;
             count = count.saturating_add(1);

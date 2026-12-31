@@ -365,7 +365,7 @@ impl Erasure {
     /// records live in `security_keys`, which is backed up separately; restore it first if it
     /// was lost too. Safe to repeat.
     ///
-    /// `since_epoch_us` is Unix milliseconds, not later than now (`invalid_request` otherwise).
+    /// `since_epoch_us` is Unix microseconds, not later than now (`invalid_request` otherwise).
     /// A key created after its erasure event is kept. Each data subject whose keys changed gets
     /// a `replayed` erasure event recorded under `actor`.
     pub fn replay_erasure_events(

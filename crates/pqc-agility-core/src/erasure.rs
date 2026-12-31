@@ -108,7 +108,7 @@ pub fn check_subject(org_id: Option<&str>, data_subject_id: &str) -> Provisionin
 /// milliseconds or seconds is not), and not later than `now_us`. Refusing both keeps a unit
 /// mistake from replaying nothing or everything.
 pub fn check_replay_since(since_epoch_us: u64, now_us: u64) -> ProvisioningResult<()> {
-    if since_epoch_us < 100_000_000_000_000 || since_epoch_us > now_us {
+    if since_epoch_us < crate::time::MIN_EPOCH_US || since_epoch_us > now_us {
         return Err(ProvisioningError::Invalid("since_epoch_us"));
     }
     Ok(())

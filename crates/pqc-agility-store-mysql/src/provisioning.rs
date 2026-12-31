@@ -39,6 +39,7 @@ use pqc_agility_core::provisioning::{
     check_key_status_change, check_rotation_step, clip, dedupe_findings, hex, opt_uuid,
     out_of_band_finding, status_str, unhex32,
 };
+use pqc_agility_core::time::chain_event_mismatch;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 
@@ -2319,10 +2320,9 @@ impl MySqlProvisioning {
                 .row_hash(&prev)
                 .map_err(|_| ProvisioningError::Store(StoreError::data("audit event encoding")))?;
             if hex(&computed) != stored {
-                return Err(ProvisioningError::Store(StoreError::data(format!(
-                    "audit event {} was altered",
-                    r.0
-                ))));
+                return Err(ProvisioningError::Store(StoreError::data(
+                    chain_event_mismatch("audit", &r.0, event.event_datetime_epoch),
+                )));
             }
             prev = computed;
             count = count.saturating_add(1);

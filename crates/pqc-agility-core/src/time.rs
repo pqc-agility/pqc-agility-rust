@@ -90,10 +90,41 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// The smallest epoch read as microseconds: 10^14 µs is 1973-03-03T09:46:40Z. A stored epoch
+/// below it is a millisecond value, written before 0.2.0.
+pub const MIN_EPOCH_US: u64 = 100_000_000_000_000;
+
+/// The message for a chain event whose stored hash does not match: altered, or written before
+/// 0.2.0 (an epoch in milliseconds, under the v1 formats), which 0.2.0 does not read.
+#[must_use]
+pub fn chain_event_mismatch(kind: &str, id: &str, epoch: u64) -> String {
+    if epoch < MIN_EPOCH_US {
+        format!(
+            "{kind} event {id} was written before 0.2.0 (times in milliseconds); 0.2.0 starts \
+afresh and needs a new database (see the fresh-start notes in the 0.2.0 changelog)"
+        )
+    } else {
+        format!("{kind} event {id} was altered")
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::UtcMicros;
+    use super::{UtcMicros, chain_event_mismatch};
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn events_from_before_0_2_0_are_named() {
+        let ms = chain_event_mismatch("audit", "e1", 1_766_016_000_000);
+        assert!(
+            ms.contains("before 0.2.0") && ms.contains("new database"),
+            "{ms}"
+        );
+        assert_eq!(
+            chain_event_mismatch("audit", "e1", 1_766_016_000_000_000),
+            "audit event e1 was altered"
+        );
+    }
 
     #[test]
     fn datetimes_to_the_microsecond() {

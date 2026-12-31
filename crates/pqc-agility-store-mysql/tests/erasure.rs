@@ -1271,6 +1271,31 @@ fn long_chain(svc: &MySqlErasureService, tamper: &MySqlPool, org: &str, subject:
     set_ref("LC-1");
     assert!(err.contains("was altered"), "{err}");
     assert_eq!(svc.verify_event_chain().unwrap(), report);
+    // An event written before 0.2.0 (epoch in milliseconds) is named as such, not as altered.
+    let epoch: u64 = tamper
+        .get_conn()
+        .unwrap()
+        .exec_first(
+            "SELECT event_datetime_epoch FROM security_keys.data_subject_erasure_events WHERE erasure_event_id = ?",
+            (last.as_str(),),
+        )
+        .unwrap()
+        .unwrap();
+    let set_epoch = |e: u64| {
+        exec(
+            tamper,
+            "UPDATE security_keys.data_subject_erasure_events SET event_datetime_epoch = ? WHERE erasure_event_id = ?",
+            (e, last.as_str()),
+        )
+    };
+    assert_eq!(set_epoch(epoch / 1000), 1);
+    let err = svc.verify_event_chain().unwrap_err().to_string();
+    set_epoch(epoch);
+    assert!(
+        err.contains("before 0.2.0") && err.contains("new database"),
+        "{err}"
+    );
+    assert_eq!(svc.verify_event_chain().unwrap(), report);
 }
 
 /// Signed checkpoints of the erasure event chain (`AUDIT_CHECKPOINT:v2`, chain name
