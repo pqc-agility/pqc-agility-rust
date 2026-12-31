@@ -15,6 +15,8 @@ pqc-agility-provider-aws-lc = { path = "../crates/pqc-agility-provider-aws-lc" }
 pqc-agility-provider-rustcrypto = { path = "../crates/pqc-agility-provider-rustcrypto" }
 # The C ABI (library name pqc_agility), for the c_abi target.
 pqc-agility-ffi = { path = "../crates/pqc-agility-ffi" }
+# JSON checks in the core_requests target (already in the lock through the C ABI crate).
+serde_json = "=1.0.157"
 
 # Not part of the main workspace (it needs a nightly toolchain); see .github/workflows/fuzz.yml.
 [workspace]
@@ -68,3 +70,9 @@ path = "fuzz_targets/c_abi.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "core_requests"
+path = "fuzz_targets/core_requests.rs"
+test = false
+doc = false
