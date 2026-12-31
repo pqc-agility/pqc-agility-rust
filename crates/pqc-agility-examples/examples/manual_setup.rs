@@ -136,7 +136,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "INSERT INTO app_service_example.customers_example (customer_id, org_id, display_name, \
          email, email_ds, email_bi, key_label, key_version, created_datetime, \
          created_datetime_epoch) VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, \
-         now(), $9)",
+         to_timestamp($9::bigint / 1000.0) AT TIME ZONE 'UTC', $9)",
         &[
             &customer,
             &org,
