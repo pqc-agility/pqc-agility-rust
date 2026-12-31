@@ -8,7 +8,7 @@
 //! 2. locks and changes the target rows (incrementing `record_version`);
 //! 3. writes a full snapshot of every changed row to its `*_history` table (`INSERT … SELECT`,
 //!    column lists read from the catalog at start-up);
-//! 4. appends `AUDIT_EVENT:v1` events to `key_lifecycle_audit_log`, linking each `row_hash` to the
+//! 4. appends `AUDIT_EVENT:v2` events to `key_lifecycle_audit_log`, linking each `row_hash` to the
 //!    previous one, and advances the head.
 //!
 //! Parameters are passed as text with explicit casts (`$1::text::uuid`, `::timestamp`, `::date`,
@@ -17,6 +17,7 @@
 //! transaction (secret stores cannot join it); destroyed versions have their material deleted
 //! after the status change commits.
 
+use pqc_agility_core::time::UtcMicros;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -50,7 +51,7 @@ pub use pqc_agility_core::provisioning::{
 use sha2::{Digest, Sha256};
 
 use crate::policy::dbe;
-use crate::{PgPool, col, epoch_ms, ident};
+use crate::{PgPool, col, epoch_us, ident};
 
 fn text(row: &Row, i: usize) -> ProvisioningResult<String> {
     Ok(col::<String>(row, i)?)
@@ -74,12 +75,12 @@ struct Tx<'c> {
     tx: Transaction<'c>,
     prev_hash: [u8; 32],
     now: SystemTime,
-    now_ms: u64,
+    now_us: u64,
 }
 
 impl Tx<'_> {
     fn epoch(&self) -> i64 {
-        i64::try_from(self.now_ms).unwrap_or(i64::MAX)
+        i64::try_from(self.now_us).unwrap_or(i64::MAX)
     }
 }
 
@@ -186,13 +187,13 @@ impl PgProvisioning {
         })
     }
 
-    fn now_ms() -> u64 {
-        u64::try_from(epoch_ms(SystemTime::now())).unwrap_or(0)
+    fn now_us() -> u64 {
+        UtcMicros::now().epoch_us()
     }
 
     fn uuid(&self) -> ProvisioningResult<String> {
         self.chain
-            .new_uuid_v7(Self::now_ms())
+            .new_uuid_v7(Self::now_us() / 1000)
             .ok_or(ProvisioningError::Store(StoreError::unavailable("random")))
     }
 
@@ -200,7 +201,7 @@ impl PgProvisioning {
     /// The first audit event creates the head row, with an identifier the library generates.
     fn open<'c>(&self, client: &'c mut postgres::Client) -> ProvisioningResult<Tx<'c>> {
         let mut tx = client.transaction().map_err(dbe)?;
-        let now = SystemTime::now();
+        let now = UtcMicros::now().system_time();
         let lock = format!(
             "SELECT last_row_hash::text FROM {}.audit_chain_head WHERE chain_name = $1 FOR UPDATE",
             self.k
@@ -229,7 +230,7 @@ impl PgProvisioning {
             tx,
             prev_hash,
             now,
-            now_ms: u64::try_from(epoch_ms(now)).unwrap_or(0),
+            now_us: u64::try_from(epoch_us(now)).unwrap_or(0),
         })
     }
 
@@ -263,7 +264,7 @@ impl PgProvisioning {
             request_ref: actor.request_ref.as_deref(),
             details_json: Some(&details),
             actor: &actor.actor_id,
-            event_datetime_epoch: t.now_ms,
+            event_datetime_epoch: t.now_us,
         };
         let row_hash = event
             .row_hash(&t.prev_hash)
@@ -433,7 +434,7 @@ impl PgProvisioning {
             .transpose()?;
 
         if self.config.enforce_policy {
-            let days = i64::try_from(Self::now_ms() / 86_400_000).unwrap_or(0);
+            let days = i64::try_from(Self::now_us() / 86_400_000_000).unwrap_or(0);
             let today = pqc_agility_core::retention::add_days("1970-01-01", days)
                 .ok_or(ProvisioningError::Store(StoreError::data("date")))?;
             let snapshot = crate::policy::load_snapshot(client, &self.k)?;
@@ -2237,7 +2238,7 @@ impl PgProvisioning {
                     .map_err(|_| ProvisioningError::Store(StoreError::data("event count")))?,
                 last_row_hash: t.prev_hash,
                 last_audit_event_id,
-                created_epoch_ms: t.now_ms,
+                created_epoch_us: t.now_us,
             },
         )?;
         let event_count = i64::try_from(cp.event_count)
@@ -2246,7 +2247,7 @@ impl PgProvisioning {
         t.tx.execute(
             &format!(
                 "INSERT INTO {k}.audit_checkpoints (checkpoint_id, chain_name, event_count, last_row_hash, \
-                 last_audit_event_id, created_epoch_ms, signature_algorithm, signer_key_id, signature, created_datetime) \
+                 last_audit_event_id, created_epoch_us, signature_algorithm, signer_key_id, signature, created_datetime) \
                  VALUES ($1::text::uuid, $2, $3, $4, $5::text::uuid, $6, $7, $8, $9, $10)"
             ),
             &[
@@ -2277,8 +2278,8 @@ impl PgProvisioning {
             .query(
                 &format!(
                     "SELECT checkpoint_id::text, chain_name, event_count, last_row_hash::text, \
-                     last_audit_event_id::text, created_epoch_ms, signature_algorithm, signer_key_id, signature \
-                     FROM {k}.audit_checkpoints WHERE chain_name = $1 ORDER BY event_count, created_epoch_ms"
+                     last_audit_event_id::text, created_epoch_us, signature_algorithm, signer_key_id, signature \
+                     FROM {k}.audit_checkpoints WHERE chain_name = $1 ORDER BY event_count, created_epoch_us"
                 ),
                 &[&AUDIT_CHAIN],
             )
@@ -2292,8 +2293,8 @@ impl PgProvisioning {
                     event_count: u64::try_from(col::<i64>(r, 2)?).map_err(|_| bad("event_count"))?,
                     last_row_hash: unhex32(&text(r, 3)?)?,
                     last_audit_event_id: opt_text(r, 4)?,
-                    created_epoch_ms: u64::try_from(col::<i64>(r, 5)?)
-                        .map_err(|_| bad("created_epoch_ms"))?,
+                    created_epoch_us: u64::try_from(col::<i64>(r, 5)?)
+                        .map_err(|_| bad("created_epoch_us"))?,
                     signature_algorithm: text(r, 6)?,
                     signer_key_id: text(r, 7)?,
                     signature: STANDARD.decode(text(r, 8)?).map_err(|_| bad("signature"))?,

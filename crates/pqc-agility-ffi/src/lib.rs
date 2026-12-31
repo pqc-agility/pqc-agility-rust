@@ -579,7 +579,7 @@ pub mod operations {
                 "include_stored",
             ],
         ),
-        ("replay_erasure_events", &["actor", "since_epoch_ms"]),
+        ("replay_erasure_events", &["actor", "since_epoch_us"]),
         ("write_erasure_checkpoint", &[]),
         ("erasure_checkpoints", &[]),
         ("today", &[]),

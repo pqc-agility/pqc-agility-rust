@@ -269,7 +269,7 @@ impl Erasure {
         both!(self, s => s.reinstate(org_id, data_subject_id, key_label, actor))
     }
 
-    /// Verifies the erasure event chain (`ERASURE_EVENT:v1`): fails if an event was changed
+    /// Verifies the erasure event chain (`ERASURE_EVENT:v2`): fails if an event was changed
     /// outside the library or inserted between two others, if an event in the chain or the head
     /// is missing, if the head names another last event, or if the events written before the
     /// chain began (no hashes; counted, not checked) changed in number or gained a later one.
@@ -296,7 +296,7 @@ impl Erasure {
         both!(self, s => s.verify_event_chain_with(previous))
     }
 
-    /// Writes a signed checkpoint of the erasure event chain (`AUDIT_CHECKPOINT:v1` with chain
+    /// Writes a signed checkpoint of the erasure event chain (`AUDIT_CHECKPOINT:v2` with chain
     /// name `data_subject_erasure_events`; contracts Section 4.5) with the signer of the
     /// configuration's `audit_checkpoints` section, which serves both chains. The erasure
     /// operator's credentials need permission to sign with that key. Copy the result
@@ -350,22 +350,22 @@ impl Erasure {
     }
 
     /// After a restore of the subject keys (`security_subject_keys`) from a backup taken at
-    /// `since_epoch_ms`, applies again what happened since: every key erased since is deleted
+    /// `since_epoch_us`, applies again what happened since: every key erased since is deleted
     /// again, every key with a tombstone is deleted, and legal holds are set from the hold
     /// records. Verifies the erasure event chain first ([`Self::verify_event_chain`]) and
     /// replays nothing if it fails: the events must be the library's. The events and hold
     /// records live in `security_keys`, which is backed up separately; restore it first if it
     /// was lost too. Safe to repeat.
     ///
-    /// `since_epoch_ms` is Unix milliseconds, not later than now (`invalid_request` otherwise).
+    /// `since_epoch_us` is Unix milliseconds, not later than now (`invalid_request` otherwise).
     /// A key created after its erasure event is kept. Each data subject whose keys changed gets
     /// a `replayed` erasure event recorded under `actor`.
     pub fn replay_erasure_events(
         &self,
-        since_epoch_ms: u64,
+        since_epoch_us: u64,
         actor: &ActorContext,
     ) -> ProvisioningResult<ReplayReport> {
         self.verify_event_chain()?;
-        both!(self, s => s.replay_erasure_events(since_epoch_ms, actor))
+        both!(self, s => s.replay_erasure_events(since_epoch_us, actor))
     }
 }

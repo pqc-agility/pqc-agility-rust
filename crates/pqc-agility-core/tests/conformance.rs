@@ -196,7 +196,7 @@ fn check_audit_checkpoint(v: &Value) {
             .try_into()
             .unwrap(),
         last_audit_event_id: field("last_audit_event_id"),
-        created_epoch_ms: n("created_epoch_ms"),
+        created_epoch_us: n("created_epoch_us"),
         signature_algorithm: field("signature_algorithm").unwrap(),
         signer_key_id: field("signer_key_id").unwrap(),
         signature: Vec::new(),
@@ -277,10 +277,10 @@ fn canonical_suite_generic_runner() {
                     "{id} nonce"
                 );
             }
-            "audit_checkpoint_v1" => check_audit_checkpoint(v),
+            "audit_checkpoint_v2" => check_audit_checkpoint(v),
             "file_object_v1" => check_file_object(&doc, v),
-            "audit_chain_v1" => check_audit_chain(v),
-            "erasure_chain_v1" => check_erasure_chain(v),
+            "audit_chain_v2" => check_audit_chain(v),
+            "erasure_chain_v2" => check_erasure_chain(v),
             "jcs_details_v1" => check_jcs(v),
             other => panic!("{id}: unknown operation {other}"),
         }

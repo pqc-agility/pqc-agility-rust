@@ -45,7 +45,7 @@ pub struct ErasureDecision {
     pub completed: bool,
 }
 
-/// Result of verifying the erasure event chain (`ERASURE_EVENT:v1`).
+/// Result of verifying the erasure event chain (`ERASURE_EVENT:v2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventChainReport {
     /// Events in the chain, all checked.
@@ -104,20 +104,20 @@ pub fn check_subject(org_id: Option<&str>, data_subject_id: &str) -> Provisionin
     Ok(())
 }
 
-/// Checks the `since_epoch_ms` of a replay: Unix milliseconds (10^11 or more, which a time in
-/// seconds is not), and not later than `now_ms`. Refusing both keeps a unit mistake from
-/// replaying nothing or everything.
-pub fn check_replay_since(since_epoch_ms: u64, now_ms: u64) -> ProvisioningResult<()> {
-    if since_epoch_ms < 100_000_000_000 || since_epoch_ms > now_ms {
-        return Err(ProvisioningError::Invalid("since_epoch_ms"));
+/// Checks the `since_epoch_us` of a replay: Unix microseconds (10^14 or more, which a time in
+/// milliseconds or seconds is not), and not later than `now_us`. Refusing both keeps a unit
+/// mistake from replaying nothing or everything.
+pub fn check_replay_since(since_epoch_us: u64, now_us: u64) -> ProvisioningResult<()> {
+    if since_epoch_us < 100_000_000_000_000 || since_epoch_us > now_us {
+        return Err(ProvisioningError::Invalid("since_epoch_us"));
     }
     Ok(())
 }
 
 /// The reference of the `replayed` event: the replay and the backup time it started from.
 #[must_use]
-pub fn replay_reference(since_epoch_ms: u64) -> String {
-    format!("replay after restore, since_epoch_ms {since_epoch_ms}")
+pub fn replay_reference(since_epoch_us: u64) -> String {
+    format!("replay after restore, since_epoch_us {since_epoch_us}")
 }
 
 /// A reference (basis, request, reason) is 1 to 200 characters.

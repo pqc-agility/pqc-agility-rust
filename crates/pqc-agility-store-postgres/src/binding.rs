@@ -7,8 +7,8 @@
 //! label filters bind their lists as one array parameter (`= ANY($n)`), so the statement text
 //! does not depend on the list length.
 
+use pqc_agility_core::time::UtcMicros;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use postgres::GenericClient;
 use pqc_agility_core::chain::ProviderChain;
@@ -21,7 +21,7 @@ use pqc_agility_core::storage::{
 };
 use uuid::Uuid;
 
-use crate::{PgPool, col, db, epoch_ms, ident, ouid, uid, ustr};
+use crate::{PgPool, col, db, epoch_us, ident, ouid, uid, ustr, uuid_ms};
 
 fn name(s: &str) -> StoreResult<String> {
     if s.len() > 63 {
@@ -120,10 +120,10 @@ impl PgSidecarBinding {
     ) -> StoreResult<()> {
         let pk = Self::pk(ctx)?;
         check_value(value, data_subject_id)?;
-        let now = SystemTime::now();
+        let now = UtcMicros::now().system_time();
         let id = uid(&self
             .chain
-            .new_uuid_v7(u64::try_from(epoch_ms(now)).unwrap_or(0))
+            .new_uuid_v7(uuid_ms(now))
             .ok_or(StoreError::unavailable("random"))?)?;
         let b = &value.binding;
         let row_version = value.row_version.map(i64::from);
@@ -155,7 +155,7 @@ impl PgSidecarBinding {
                     &value.signature,
                     &value.blind_index,
                     &now,
-                    &epoch_ms(now),
+                    &epoch_us(now),
                 ],
             )
             .map_err(db)?;
@@ -252,7 +252,7 @@ impl StorageBinding for PgSidecarBinding {
         if key_labels.is_some_and(<[String]>::is_empty) {
             return Ok(0);
         }
-        let now = SystemTime::now();
+        let now = UtcMicros::now().system_time();
         let labels: Option<Vec<String>> = key_labels.map(<[String]>::to_vec);
         let mut c = self.pool.get()?;
         c.client()?
@@ -265,7 +265,7 @@ impl StorageBinding for PgSidecarBinding {
                 ),
                 &[
                     &now,
-                    &epoch_ms(now),
+                    &epoch_us(now),
                     &self.service,
                     &ouid(org_id)?,
                     &uid(data_subject_id)?,

@@ -717,9 +717,9 @@ impl MySqlStore {
         let mut c = self.conn()?;
         let mut written: u64 = 0;
         for o in chain.observe(report) {
-            let ms = time::now_ms();
+            let clock = time::now();
             let id = chain
-                .new_uuid_v7(ms)
+                .new_uuid_v7(clock.uuid_ms())
                 .ok_or(StoreError::unavailable("random"))?;
             let backend = match o.backend {
                 Backend::Native => "native",
@@ -744,22 +744,22 @@ impl MySqlStore {
                 o.validated_module.into(),
                 o.cmvp_certificate.as_deref().into(),
                 o.algorithms_json().into(),
-                time::datetime(ms).into(),
-                i64::try_from(ms).unwrap_or(i64::MAX).into(),
+                clock.datetime().into(),
+                clock.epoch_us_i64().into(),
                 connections.as_str().into(),
                 content.as_str().into(),
             ];
             match c.exec_drop(&self.sql.inventory_insert, params) {
                 Ok(()) => {}
                 Err(e) if is_duplicate(&e) => {
-                    let epoch = i64::try_from(ms).unwrap_or(i64::MAX);
+                    let epoch = clock.epoch_us_i64();
                     c.exec_drop(
                         &self.sql.inventory_refresh,
                         (
-                            time::datetime(ms),
+                            clock.datetime(),
                             epoch,
                             content.as_str(),
-                            epoch.saturating_sub(3_600_000),
+                            epoch.saturating_sub(3_600_000_000), // an hour in microseconds
                         ),
                     )
                     .map_err(db)?;
@@ -890,18 +890,17 @@ impl MySqlStore {
     pub fn purge_expired_replay(&self, now_epoch_ms: u64) -> StoreResult<u64> {
         self.app()?;
         let mut c = self.conn()?;
-        c.exec_drop(&self.sql.replay_purge, (time::datetime(now_epoch_ms),))
-            .map_err(db)?;
+        c.exec_drop(
+            &self.sql.replay_purge,
+            (time::UtcMicros::from_epoch_us(now_epoch_ms.saturating_mul(1000)).datetime(),),
+        )
+        .map_err(db)?;
         Ok(c.affected_rows())
     }
 
     fn audit_now(&self) -> (String, i64, &str) {
-        let ms = time::now_ms();
-        (
-            time::datetime(ms),
-            i64::try_from(ms).unwrap_or(i64::MAX),
-            &self.actor_id,
-        )
+        let clock = time::now();
+        (clock.datetime(), clock.epoch_us_i64(), &self.actor_id)
     }
 }
 
@@ -1213,7 +1212,7 @@ impl ReplayGuardStore for MySqlStore {
             sender_org_id,
             channel.as_str(),
             message_id,
-            time::datetime(expires_at_ms),
+            time::UtcMicros::from_epoch_us(expires_at_ms.saturating_mul(1000)).datetime(),
         );
         match self.conn()?.exec_drop(&self.sql.replay_record, params) {
             Ok(()) => Ok(true),

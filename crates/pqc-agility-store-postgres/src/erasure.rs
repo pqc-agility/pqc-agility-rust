@@ -17,6 +17,7 @@
 //! The application clears the subject's blind indexes in its own stores and erases its own
 //! mapping data (e.g., email to identifier).
 
+use pqc_agility_core::time::UtcMicros;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -48,7 +49,7 @@ use pqc_agility_core::retention::{
 };
 
 use crate::policy::dbe;
-use crate::{PgPool, col, epoch_ms, ident};
+use crate::{PgPool, col, epoch_us, ident, uuid_ms};
 
 /// Events read per query while verifying the erasure event chain.
 const CHAIN_PAGE: u64 = 500;
@@ -130,14 +131,13 @@ impl PgErasureService {
     }
 
     fn now() -> (SystemTime, i64) {
-        let now = SystemTime::now();
-        (now, epoch_ms(now))
+        let now = UtcMicros::now().system_time();
+        (now, epoch_us(now))
     }
 
     fn uuid(&self) -> ProvisioningResult<String> {
-        let ms = u64::try_from(Self::now().1).unwrap_or(0);
         self.chain
-            .new_uuid_v7(ms)
+            .new_uuid_v7(uuid_ms(Self::now().0))
             .ok_or(ProvisioningError::Store(StoreError::unavailable("random")))
     }
 
@@ -1310,7 +1310,7 @@ impl PgErasureService {
     }
 
     /// After a restore of `security_subject_keys`, replays the erasure events at or after
-    /// `since_epoch_ms` (a backup's time), in the order they happened: every subject key erased
+    /// `since_epoch_us` (a backup's time), in the order they happened: every subject key erased
     /// is deleted again, and so is every key that still has a tombstone. Legal holds are then set
     /// again from the hold records: every key of a subject with an open hold is held, with the
     /// reason of its latest one, and a key held at the backup whose holds were all released
@@ -1318,7 +1318,7 @@ impl PgErasureService {
     /// up separately. This method does not verify the chain: run [`Self::verify_event_chain`]
     /// first, as the `Erasure` facade does, and replay nothing if it fails.
     ///
-    /// `since_epoch_ms` is Unix milliseconds, not later than now. A key created after the
+    /// `since_epoch_us` is Unix milliseconds, not later than now. A key created after the
     /// erasure event (a new key for the same label) is kept; its creation time comes from the
     /// application server's clock and the event's from the erasure service's, so keep the
     /// clocks synchronized. Every data subject whose keys changed gets a `replayed` event in the
@@ -1326,13 +1326,13 @@ impl PgErasureService {
     /// head first.
     pub fn replay_erasure_events(
         &self,
-        since_epoch_ms: u64,
+        since_epoch_us: u64,
         actor: &ActorContext,
     ) -> ProvisioningResult<ReplayReport> {
         check_actor(actor)?;
-        check_replay_since(since_epoch_ms, u64::try_from(Self::now().1).unwrap_or(0))?;
-        let since = i64::try_from(since_epoch_ms)
-            .map_err(|_| ProvisioningError::Invalid("since_epoch_ms"))?;
+        check_replay_since(since_epoch_us, u64::try_from(Self::now().1).unwrap_or(0))?;
+        let since = i64::try_from(since_epoch_us)
+            .map_err(|_| ProvisioningError::Invalid("since_epoch_us"))?;
         let (k, s) = (&self.k, &self.s);
         let mut conn = self.pool.get()?;
         // One transaction that locks the chain head first, as every erasure transaction does:
@@ -1449,7 +1449,7 @@ impl PgErasureService {
         }
         // One `replayed` event per data subject whose keys changed (the chain format names a
         // data subject on every event).
-        let reference = replay_reference(since_epoch_ms);
+        let reference = replay_reference(since_epoch_us);
         for (org, subject) in &affected {
             self.event(
                 &mut tx,
@@ -1468,7 +1468,7 @@ impl PgErasureService {
         })
     }
 
-    /// Verifies the erasure event chain (`ERASURE_EVENT:v1`, contracts Section 4.4): follows
+    /// Verifies the erasure event chain (`ERASURE_EVENT:v2`, contracts Section 4.4): follows
     /// the links from the start, recomputes every `row_hash` from the stored fields, and requires
     /// the last event to match the chain head and every chained event to be reached. Events
     /// written before the upgrade that added the chain have no hashes: they are counted, and the
@@ -1495,7 +1495,7 @@ impl PgErasureService {
     }
 
     /// [`Self::verify_event_chain`] (or [`Self::verify_event_chain_with`] when `previous` is
-    /// given), and checks the chain against signed checkpoints (`AUDIT_CHECKPOINT:v1` with
+    /// given), and checks the chain against signed checkpoints (`AUDIT_CHECKPOINT:v2` with
     /// chain name `data_subject_erasure_events`, contracts Section 4.5): each signature under the
     /// trusted public key of its signer (from configuration, never from the database), and that
     /// the chain after each checkpoint's event count ends at its hash and event. A rebuilt chain,
@@ -1547,7 +1547,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
             .map_err(dbe)?;
         let event_count = u64::try_from(col::<i64>(&count, 0)?)
             .map_err(|_| ProvisioningError::Store(StoreError::data("event count")))?;
-        let (now, now_ms) = Self::now();
+        let (now, now_us) = Self::now();
         let cp = sign_checkpoint_for(
             ERASURE_CHAIN,
             signer,
@@ -1556,13 +1556,13 @@ the stored ones); to check the chain alone, use verify_event_chain",
                 event_count,
                 last_row_hash,
                 last_audit_event_id: opt_text(&head, 0)?,
-                created_epoch_ms: u64::try_from(now_ms).unwrap_or(0),
+                created_epoch_us: u64::try_from(now_us).unwrap_or(0),
             },
         )?;
         tx.execute(
             &format!(
                 "INSERT INTO {k}.data_subject_erasure_checkpoints (checkpoint_id, chain_name, event_count, \
-                 last_row_hash, last_erasure_event_id, created_epoch_ms, signature_algorithm, signer_key_id, \
+                 last_row_hash, last_erasure_event_id, created_epoch_us, signature_algorithm, signer_key_id, \
                  signature, created_datetime) \
                  VALUES ($1::text::uuid, $2, $3, $4, $5::text::uuid, $6, $7, $8, $9, $10)"
             ),
@@ -1573,7 +1573,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
                     .map_err(|_| ProvisioningError::Store(StoreError::data("event count")))?,
                 &hex(&cp.last_row_hash),
                 &cp.last_audit_event_id,
-                &now_ms,
+                &now_us,
                 &cp.signature_algorithm,
                 &cp.signer_key_id,
                 &STANDARD.encode(&cp.signature),
@@ -1596,9 +1596,9 @@ the stored ones); to check the chain alone, use verify_event_chain",
             .query(
                 &format!(
                     "SELECT checkpoint_id::text, chain_name, event_count, last_row_hash::text, \
-                     last_erasure_event_id::text, created_epoch_ms, signature_algorithm, signer_key_id, signature \
+                     last_erasure_event_id::text, created_epoch_us, signature_algorithm, signer_key_id, signature \
                      FROM {k}.data_subject_erasure_checkpoints WHERE chain_name = $1 \
-                     ORDER BY event_count, created_epoch_ms"
+                     ORDER BY event_count, created_epoch_us"
                 ),
                 &[&ERASURE_CHAIN],
             )
@@ -1615,8 +1615,8 @@ the stored ones); to check the chain alone, use verify_event_chain",
                         .map_err(|_| bad("event_count"))?,
                     last_row_hash: unhex32(&text(r, 3)?)?,
                     last_audit_event_id: opt_text(r, 4)?,
-                    created_epoch_ms: u64::try_from(col::<i64>(r, 5)?)
-                        .map_err(|_| bad("created_epoch_ms"))?,
+                    created_epoch_us: u64::try_from(col::<i64>(r, 5)?)
+                        .map_err(|_| bad("created_epoch_us"))?,
                     signature_algorithm: text(r, 6)?,
                     signer_key_id: text(r, 7)?,
                     signature: STANDARD.decode(text(r, 8)?).map_err(|_| bad("signature"))?,

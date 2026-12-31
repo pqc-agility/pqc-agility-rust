@@ -134,7 +134,7 @@ impl MySqlErasureService {
 
     fn uuid(&self) -> ProvisioningResult<String> {
         self.chain
-            .new_uuid_v7(time::now_ms())
+            .new_uuid_v7(time::now().uuid_ms())
             .ok_or(ProvisioningError::Store(StoreError::unavailable("random")))
     }
 
@@ -235,7 +235,7 @@ impl MySqlErasureService {
         actor: &ActorContext,
     ) -> ProvisioningResult<()> {
         let prev = self.lock_chain(tx)?;
-        let ms = time::now_ms();
+        let clock = time::now();
         let id = self.uuid()?;
         let reference: String = request_ref.chars().take(200).collect();
         let row_hash = hex(&ErasureEvent {
@@ -247,7 +247,7 @@ impl MySqlErasureService {
             outcome,
             request_ref: &reference,
             actor: &actor.actor_id,
-            event_datetime_epoch: ms,
+            event_datetime_epoch: clock.epoch_us(),
         }
         .row_hash(&prev)
         .map_err(|_| ProvisioningError::Invalid("erasure event field"))?);
@@ -259,8 +259,8 @@ impl MySqlErasureService {
             outcome.into(),
             reference.into(),
             actor.actor_id.as_str().into(),
-            time::datetime(ms).into(),
-            i64::try_from(ms).unwrap_or(i64::MAX).into(),
+            clock.datetime().into(),
+            clock.epoch_us_i64().into(),
             hex(&prev).into(),
             row_hash.as_str().into(),
             legal_hold_id.into(),
@@ -281,7 +281,7 @@ impl MySqlErasureService {
                  updated_datetime = ? WHERE chain_name = ?",
                 self.k
             ),
-            (&id, &row_hash, time::datetime(ms), ERASURE_CHAIN),
+            (&id, &row_hash, clock.datetime(), ERASURE_CHAIN),
         )
         .map_err(dbe)
     }
@@ -313,8 +313,8 @@ impl MySqlErasureService {
         let mut tx = self.begin(&mut conn)?;
         // The chain head first, as every transaction that writes an erasure event (lock_chain).
         self.lock_chain(&mut tx)?;
-        let ms = time::now_ms();
-        let (now, epoch) = (time::datetime(ms), i64::try_from(ms).unwrap_or(i64::MAX));
+        let clock = time::now();
+        let (now, epoch) = (clock.datetime(), clock.epoch_us_i64());
         let existing: Option<String> = tx
             .exec_first(
                 format!(
@@ -405,7 +405,7 @@ impl MySqlErasureService {
         let mut tx = self.begin(&mut conn)?;
         // The chain head first, as every transaction that writes an erasure event (lock_chain).
         self.lock_chain(&mut tx)?;
-        let ms = time::now_ms();
+        let clock = time::now();
         tx.exec_drop(
             format!(
                 "UPDATE {}.data_subject_retention SET trigger_occurred_on = ?, record_version = record_version + 1, \
@@ -413,7 +413,7 @@ impl MySqlErasureService {
                  WHERE org_id <=> ? AND data_subject_id = ? AND trigger_name = ? AND status = 'active' AND trigger_occurred_on IS NULL",
                 self.k
             ),
-            (occurred_on, time::datetime(ms), i64::try_from(ms).unwrap_or(i64::MAX), &actor.actor_id, org_id, data_subject_id, trigger_name),
+            (occurred_on, clock.datetime(), clock.epoch_us_i64(), &actor.actor_id, org_id, data_subject_id, trigger_name),
         )
         .map_err(dbe)?;
         let n = tx.affected_rows();
@@ -446,7 +446,7 @@ impl MySqlErasureService {
         let mut tx = self.begin(&mut conn)?;
         // The chain head first, as every transaction that writes an erasure event (lock_chain).
         self.lock_chain(&mut tx)?;
-        let ms = time::now_ms();
+        let clock = time::now();
         tx.exec_drop(
             format!(
                 "UPDATE {}.data_subject_retention SET status = 'released', record_version = record_version + 1, \
@@ -454,7 +454,7 @@ impl MySqlErasureService {
                  WHERE org_id <=> ? AND data_subject_id = ? AND key_label <=> ? AND basis_ref = ? AND status = 'active'",
                 self.k
             ),
-            (time::datetime(ms), i64::try_from(ms).unwrap_or(i64::MAX), &actor.actor_id, org_id, data_subject_id, key_label, basis_ref),
+            (clock.datetime(), clock.epoch_us_i64(), &actor.actor_id, org_id, data_subject_id, key_label, basis_ref),
         )
         .map_err(dbe)?;
         let n = tx.affected_rows();
@@ -493,8 +493,8 @@ impl MySqlErasureService {
         // The chain head before the subject keys (see lock_chain).
         self.lock_chain(&mut tx)?;
         self.record_unrecorded_hold(&mut tx, org_id, data_subject_id, actor)?;
-        let ms = time::now_ms();
-        let epoch = i64::try_from(ms).unwrap_or(i64::MAX);
+        let clock = time::now();
+        let epoch = clock.epoch_us_i64();
         tx.exec_drop(
             format!(
                 "INSERT INTO {}.data_subject_legal_holds (legal_hold_id, org_id, data_subject_id, hold_reason, \
@@ -506,7 +506,7 @@ impl MySqlErasureService {
                 org_id,
                 data_subject_id,
                 reason,
-                time::datetime(ms),
+                clock.datetime(),
                 epoch,
                 &actor.actor_id,
             ),
@@ -521,7 +521,7 @@ impl MySqlErasureService {
             ),
             (
                 reason,
-                time::datetime(ms),
+                clock.datetime(),
                 epoch,
                 &actor.actor_id,
                 org_id,
@@ -635,8 +635,8 @@ impl MySqlErasureService {
         let mut tx = self.begin(&mut conn)?;
         // The chain head before the subject keys (see lock_chain).
         self.lock_chain(&mut tx)?;
-        let ms = time::now_ms();
-        let epoch = i64::try_from(ms).unwrap_or(i64::MAX);
+        let clock = time::now();
+        let epoch = clock.epoch_us_i64();
         let release_ref = Self::reference(actor, "legal hold released");
         let closed: Vec<String> = tx
             .exec(
@@ -659,7 +659,7 @@ impl MySqlErasureService {
                      released_by_sm_memb_id = ?, release_ref = ? WHERE legal_hold_id = ?",
                     self.k
                 ),
-                (time::datetime(ms), epoch, &actor.actor_id, release_ref, id),
+                (clock.datetime(), epoch, &actor.actor_id, release_ref, id),
             )
             .map_err(dbe)?;
         }
@@ -684,7 +684,7 @@ impl MySqlErasureService {
             (
                 open.is_some(),
                 &open,
-                time::datetime(ms),
+                clock.datetime(),
                 epoch,
                 &actor.actor_id,
                 org_id,
@@ -820,15 +820,15 @@ impl MySqlErasureService {
             tx.commit().map_err(dbe)?;
             return Ok(decision);
         }
-        let ms = time::now_ms();
+        let clock = time::now();
         let params: Vec<mysql::Value> = vec![
             id.as_str().into(),
             org_id.into(),
             data_subject_id.into(),
             key_label.into(),
             request_ref.into(),
-            time::datetime(ms).into(),
-            i64::try_from(ms).unwrap_or(i64::MAX).into(),
+            clock.datetime().into(),
+            clock.epoch_us_i64().into(),
             actor.actor_id.as_str().into(),
         ];
         tx.exec_drop(
@@ -1015,14 +1015,14 @@ impl MySqlErasureService {
                 )
                 .map_err(dbe)?;
             if known.is_none() {
-                let ms = time::now_ms();
+                let clock = time::now();
                 tx.exec_drop(
                     format!(
                         "UPDATE {k}.data_subject_erasure_requests SET status = 'cancelled', record_version = record_version + 1, \
                          last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? \
                          WHERE request_id = ?"
                     ),
-                    (time::datetime(ms), i64::try_from(ms).unwrap_or(i64::MAX), &actor.actor_id, request_id),
+                    (clock.datetime(), clock.epoch_us_i64(), &actor.actor_id, request_id),
                 )
                 .map_err(dbe)?;
                 self.event(
@@ -1071,8 +1071,8 @@ impl MySqlErasureService {
             })
             .collect();
 
-        let ms = time::now_ms();
-        let (now, epoch) = (time::datetime(ms), i64::try_from(ms).unwrap_or(i64::MAX));
+        let clock = time::now();
+        let (now, epoch) = (clock.datetime(), clock.epoch_us_i64());
         let mut decision = ErasureDecision {
             request_id: request_id.to_owned(),
             erased: Vec::new(),
@@ -1221,13 +1221,13 @@ impl MySqlErasureService {
                 "only a pending request can be cancelled",
             ));
         }
-        let ms = time::now_ms();
+        let clock = time::now();
         tx.exec_drop(
             format!(
                 "UPDATE {k}.data_subject_erasure_requests SET status = 'cancelled', record_version = record_version + 1, \
                  last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? WHERE request_id = ?"
             ),
-            (time::datetime(ms), i64::try_from(ms).unwrap_or(i64::MAX), &actor.actor_id, request_id),
+            (clock.datetime(), clock.epoch_us_i64(), &actor.actor_id, request_id),
         )
         .map_err(dbe)?;
         self.event(
@@ -1263,7 +1263,7 @@ impl MySqlErasureService {
                  WHERE org_id <=> ? AND data_subject_id = ? AND key_label = ? AND reinstated_datetime IS NULL",
                 self.k
             ),
-            (time::datetime(time::now_ms()), &actor.actor_id, org_id, data_subject_id, key_label),
+            (time::now().datetime(), &actor.actor_id, org_id, data_subject_id, key_label),
         )
         .map_err(dbe)?;
         let n = tx.affected_rows();
@@ -1281,7 +1281,7 @@ impl MySqlErasureService {
     }
 
     /// After a restore of `security_subject_keys`, replays the erasure events at or after
-    /// `since_epoch_ms` (a backup's time), in the order they happened: every subject key erased
+    /// `since_epoch_us` (a backup's time), in the order they happened: every subject key erased
     /// is deleted again, and so is every key that still has a tombstone. Legal holds are then set
     /// again from the hold records: every key of a subject with an open hold is held, with the
     /// reason of its latest one, and a key held at the backup whose holds were all released
@@ -1289,7 +1289,7 @@ impl MySqlErasureService {
     /// up separately. This method does not verify the chain: run [`Self::verify_event_chain`]
     /// first, as the `Erasure` facade does, and replay nothing if it fails.
     ///
-    /// `since_epoch_ms` is Unix milliseconds, not later than now. A key created after the
+    /// `since_epoch_us` is Unix milliseconds, not later than now. A key created after the
     /// erasure event (a new key for the same label) is kept; its creation time comes from the
     /// application server's clock and the event's from the erasure service's, so keep the
     /// clocks synchronized. Every data subject whose keys changed gets a `replayed` event in the
@@ -1297,13 +1297,13 @@ impl MySqlErasureService {
     /// head first.
     pub fn replay_erasure_events(
         &self,
-        since_epoch_ms: u64,
+        since_epoch_us: u64,
         actor: &ActorContext,
     ) -> ProvisioningResult<ReplayReport> {
         check_actor(actor)?;
-        check_replay_since(since_epoch_ms, time::now_ms())?;
-        let since = i64::try_from(since_epoch_ms)
-            .map_err(|_| ProvisioningError::Invalid("since_epoch_ms"))?;
+        check_replay_since(since_epoch_us, time::now().epoch_us())?;
+        let since = i64::try_from(since_epoch_us)
+            .map_err(|_| ProvisioningError::Invalid("since_epoch_us"))?;
         let (k, s) = (&self.k, &self.s);
         let mut conn = self.pool.get_conn().map_err(dbe)?;
         // One transaction that locks the chain head first, as every erasure transaction does:
@@ -1450,7 +1450,7 @@ impl MySqlErasureService {
         }
         // One `replayed` event per data subject whose keys changed (the chain format names a
         // data subject on every event).
-        let reference = replay_reference(since_epoch_ms);
+        let reference = replay_reference(since_epoch_us);
         for (org, subject) in &affected {
             self.event(
                 &mut tx,
@@ -1469,7 +1469,7 @@ impl MySqlErasureService {
         })
     }
 
-    /// Verifies the erasure event chain (`ERASURE_EVENT:v1`, contracts Section 4.4): follows
+    /// Verifies the erasure event chain (`ERASURE_EVENT:v2`, contracts Section 4.4): follows
     /// the links from the start, recomputes every `row_hash` from the stored fields, and requires
     /// the last event to match the chain head and every chained event to be reached. Events
     /// written before the upgrade that added the chain have no hashes: they are counted, and the
@@ -1496,7 +1496,7 @@ impl MySqlErasureService {
     }
 
     /// [`Self::verify_event_chain`] (or [`Self::verify_event_chain_with`] when `previous` is
-    /// given), and checks the chain against signed checkpoints (`AUDIT_CHECKPOINT:v1` with
+    /// given), and checks the chain against signed checkpoints (`AUDIT_CHECKPOINT:v2` with
     /// chain name `data_subject_erasure_events`, contracts Section 4.5): each signature under the
     /// trusted public key of its signer (from configuration, never from the database), and that
     /// the chain after each checkpoint's event count ends at its hash and event. A rebuilt chain,
@@ -1546,7 +1546,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
                 (),
             )
             .map_err(dbe)?;
-        let now_ms = time::now_ms();
+        let clock = time::now();
         let cp = sign_checkpoint_for(
             ERASURE_CHAIN,
             signer,
@@ -1556,13 +1556,13 @@ the stored ones); to check the chain alone, use verify_event_chain",
                     .ok_or(ProvisioningError::Store(StoreError::data("event count")))?,
                 last_row_hash,
                 last_audit_event_id: last.flatten(),
-                created_epoch_ms: now_ms,
+                created_epoch_us: clock.epoch_us(),
             },
         )?;
         tx.exec_drop(
             format!(
                 "INSERT INTO {k}.data_subject_erasure_checkpoints (checkpoint_id, chain_name, event_count, \
-                 last_row_hash, last_erasure_event_id, created_epoch_ms, signature_algorithm, signer_key_id, \
+                 last_row_hash, last_erasure_event_id, created_epoch_us, signature_algorithm, signer_key_id, \
                  signature, created_datetime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ),
             Vec::<mysql::Value>::from([
@@ -1571,11 +1571,11 @@ the stored ones); to check the chain alone, use verify_event_chain",
                 cp.event_count.into(),
                 hex(&cp.last_row_hash).into(),
                 cp.last_audit_event_id.clone().into(),
-                cp.created_epoch_ms.into(),
+                cp.created_epoch_us.into(),
                 cp.signature_algorithm.clone().into(),
                 cp.signer_key_id.clone().into(),
                 STANDARD.encode(&cp.signature).into(),
-                time::datetime(now_ms).into(),
+                clock.datetime().into(),
             ]),
         )
         .map_err(dbe)?;
@@ -1604,9 +1604,9 @@ the stored ones); to check the chain alone, use verify_event_chain",
             .exec(
                 format!(
                     "SELECT checkpoint_id, chain_name, event_count, last_row_hash, last_erasure_event_id, \
-                     created_epoch_ms, signature_algorithm, signer_key_id, signature \
+                     created_epoch_us, signature_algorithm, signer_key_id, signature \
                      FROM {k}.data_subject_erasure_checkpoints WHERE chain_name = ? \
-                     ORDER BY event_count, created_epoch_ms"
+                     ORDER BY event_count, created_epoch_us"
                 ),
                 (ERASURE_CHAIN,),
             )
@@ -1619,7 +1619,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
                     event_count: r.2,
                     last_row_hash: unhex32(&r.3)?,
                     last_audit_event_id: r.4,
-                    created_epoch_ms: r.5,
+                    created_epoch_us: r.5,
                     signature_algorithm: r.6,
                     signer_key_id: r.7,
                     signature: STANDARD.decode(&r.8).map_err(|_| {

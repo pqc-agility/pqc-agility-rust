@@ -59,7 +59,7 @@ impl DevSecretStore {
         material: &[u8],
         id: String,
     ) -> StoreResult<String> {
-        let ms = time::now_ms();
+        let clock = time::now();
         let value = Zeroizing::new(B64.encode(material));
         self.pool
             .get_conn()
@@ -71,8 +71,8 @@ impl DevSecretStore {
                     kind,
                     algorithm,
                     value.as_str(),
-                    time::datetime(ms),
-                    i64::try_from(ms).unwrap_or(i64::MAX),
+                    clock.datetime(),
+                    clock.epoch_us_i64(),
                 ),
             )
             .map_err(db)?;
@@ -118,7 +118,7 @@ impl SecretKeyWriter for DevSecretWriter {
     fn store(&self, kind: &str, algorithm: &str, material: &[u8]) -> StoreResult<String> {
         let id = self
             .chain
-            .new_uuid_v7(time::now_ms())
+            .new_uuid_v7(time::now().uuid_ms())
             .ok_or(StoreError::unavailable("random"))?;
         self.store.put(kind, algorithm, material, id)
     }
@@ -191,15 +191,15 @@ impl DevProvisioner {
 
     fn uuid(&self) -> StoreResult<String> {
         self.chain
-            .new_uuid_v7(time::now_ms())
+            .new_uuid_v7(time::now().uuid_ms())
             .ok_or(StoreError::unavailable("random"))
     }
 
     fn audit(&self) -> (String, i64, String) {
-        let ms = time::now_ms();
+        let clock = time::now();
         (
-            time::datetime(ms),
-            i64::try_from(ms).unwrap_or(i64::MAX),
+            clock.datetime(),
+            clock.epoch_us_i64(),
             self.actor_id.clone(),
         )
     }

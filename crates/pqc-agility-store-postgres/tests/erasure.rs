@@ -1048,7 +1048,7 @@ fn fixes_after_review(
             .replay_erasure_events(bad, &actor("RESTORE-3"))
             .unwrap_err();
         assert!(
-            matches!(err, ProvisioningError::Invalid("since_epoch_ms")),
+            matches!(err, ProvisioningError::Invalid("since_epoch_us")),
             "{err:?}"
         );
     }
@@ -1109,7 +1109,7 @@ fn fixes_after_review(
             &jack,
         ),
         some(&[&format!(
-            "{} replay after restore, since_epoch_ms {since}",
+            "{} replay after restore, since_epoch_us {since}",
             restore.actor_id
         )])
     );
@@ -1274,7 +1274,7 @@ fn long_chain(svc: &PgErasureService, tamper: &PgPool, org: &str, subject: &str)
     assert_eq!(svc.verify_event_chain().unwrap(), report);
 }
 
-/// Signed checkpoints of the erasure event chain (`AUDIT_CHECKPOINT:v1`, chain name
+/// Signed checkpoints of the erasure event chain (`AUDIT_CHECKPOINT:v2`, chain name
 /// `data_subject_erasure_events`): written by the erasure operator, verified under trusted keys;
 /// a forged, unknown-key, audit-chain, or past-the-end checkpoint fails, and a chain rebuilt with
 /// valid hashes, which the hash chain alone accepts, fails against the checkpoint.
@@ -1321,7 +1321,7 @@ fn erasure_checkpoints(svc: &PgErasureService, tamper: &PgPool) {
         event_count: count,
         last_row_hash: cp.last_row_hash,
         last_audit_event_id: cp.last_audit_event_id.clone(),
-        created_epoch_ms: cp.created_epoch_ms,
+        created_epoch_us: cp.created_epoch_us,
     };
     // Unknown signer key; a signature by another key under the trusted key's id.
     let err = check(std::slice::from_ref(&copy), &HashMap::new())

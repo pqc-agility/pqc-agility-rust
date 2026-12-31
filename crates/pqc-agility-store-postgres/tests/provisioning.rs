@@ -1496,7 +1496,7 @@ fn signed_checkpoints_detect_a_rebuilt_chain() {
             event_count: cp.event_count,
             last_row_hash: cp.last_row_hash,
             last_audit_event_id: cp.last_audit_event_id.clone(),
-            created_epoch_ms: cp.created_epoch_ms,
+            created_epoch_us: cp.created_epoch_us,
         },
     )
     .unwrap();

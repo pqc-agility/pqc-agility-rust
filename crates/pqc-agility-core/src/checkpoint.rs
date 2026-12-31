@@ -1,4 +1,4 @@
-//! Signed audit checkpoints (`AUDIT_CHECKPOINT:v1`, interface contracts Section 4.5).
+//! Signed audit checkpoints (`AUDIT_CHECKPOINT:v2`, interface contracts Section 4.5).
 //!
 //! The audit hash chain (Section 4.4) detects a changed event, but someone who can write to the
 //! database can rebuild the whole chain after a change. A checkpoint records the chain at one
@@ -46,7 +46,7 @@ pub struct AuditCheckpoint {
     /// The last event; `None` for an empty chain.
     pub last_audit_event_id: Option<String>,
     /// When the checkpoint was written.
-    pub created_epoch_ms: u64,
+    pub created_epoch_us: u64,
     /// `ML-DSA-65`.
     pub signature_algorithm: String,
     /// Which key signed it (KMS key ARN, Transit key and version, or key file fingerprint).
@@ -56,16 +56,16 @@ pub struct AuditCheckpoint {
 }
 
 impl AuditCheckpoint {
-    /// The canonical `AUDIT_CHECKPOINT:v1` input (vector `audit-checkpoint-001`).
+    /// The canonical `AUDIT_CHECKPOINT:v2` input (vectors `audit-checkpoint-003` and `erasure-checkpoint-002`).
     pub fn signed_input(&self) -> Result<Vec<u8>, crate::error::Error> {
         canonical(&[
-            Field::Utf8("AUDIT_CHECKPOINT:v1"),
+            Field::Utf8("AUDIT_CHECKPOINT:v2"),
             Field::Uuid(&self.checkpoint_id),
             Field::Utf8(&self.chain_name),
             Field::U64(self.event_count),
             Field::Bytes(&self.last_row_hash),
             Field::opt_uuid(self.last_audit_event_id.as_deref()),
-            Field::U64(self.created_epoch_ms),
+            Field::U64(self.created_epoch_us),
             Field::Utf8(&self.signature_algorithm),
             Field::Utf8(&self.signer_key_id),
         ])
@@ -74,13 +74,13 @@ impl AuditCheckpoint {
     /// The JSON form, for the copy kept outside the database.
     pub fn to_json(&self) -> Value {
         json!({
-            "format": "AUDIT_CHECKPOINT:v1",
+            "format": "AUDIT_CHECKPOINT:v2",
             "checkpoint_id": self.checkpoint_id,
             "chain_name": self.chain_name,
             "event_count": self.event_count.to_string(),
             "last_row_hash": hex(&self.last_row_hash),
             "last_audit_event_id": self.last_audit_event_id,
-            "created_epoch_ms": self.created_epoch_ms.to_string(),
+            "created_epoch_us": self.created_epoch_us.to_string(),
             "signature_algorithm": self.signature_algorithm,
             "signer_key_id": self.signer_key_id,
             "signature_b64": STANDARD.encode(&self.signature),
@@ -99,7 +99,7 @@ impl AuditCheckpoint {
             Some(Value::Number(x)) => x.as_u64().ok_or_else(|| format!("checkpoint {k}")),
             _ => Err(format!("checkpoint {k}")),
         };
-        if s("format")? != "AUDIT_CHECKPOINT:v1" {
+        if s("format")? != "AUDIT_CHECKPOINT:v2" {
             return Err("checkpoint format".into());
         }
         let last_audit_event_id = match v.get("last_audit_event_id") {
@@ -114,7 +114,7 @@ impl AuditCheckpoint {
             last_row_hash: crate::provisioning::unhex32(s("last_row_hash")?)
                 .map_err(|_| "checkpoint last_row_hash".to_owned())?,
             last_audit_event_id,
-            created_epoch_ms: n("created_epoch_ms")?,
+            created_epoch_us: n("created_epoch_us")?,
             signature_algorithm: s("signature_algorithm")?.to_owned(),
             signer_key_id: s("signer_key_id")?.to_owned(),
             signature: STANDARD
@@ -149,7 +149,7 @@ pub struct CheckpointHead {
     /// Last event, if any.
     pub last_audit_event_id: Option<String>,
     /// Now.
-    pub created_epoch_ms: u64,
+    pub created_epoch_us: u64,
 }
 
 /// Signs a checkpoint of [`AUDIT_CHAIN`].
@@ -183,7 +183,7 @@ pub fn sign_checkpoint_for(
         event_count: head.event_count,
         last_row_hash: head.last_row_hash,
         last_audit_event_id: head.last_audit_event_id,
-        created_epoch_ms: head.created_epoch_ms,
+        created_epoch_us: head.created_epoch_us,
         signature_algorithm: CHECKPOINT_ALGORITHM.into(),
         signer_key_id: signer.key_id().to_owned(),
         signature: Vec::new(),

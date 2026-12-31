@@ -12,6 +12,7 @@
 //! * Concurrent first writes and replay records use `INSERT … ON CONFLICT DO NOTHING`; sequence
 //!   advances are one atomic `INSERT … ON CONFLICT DO UPDATE … WHERE last_sequence < new`.
 
+use pqc_agility_core::time::UtcMicros;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -163,10 +164,15 @@ pub(crate) fn erasure_counter_insert(k: &str, id_param: &str) -> String {
 pub(crate) const ERASURE_COUNTER_CONFLICT: &str = "ON CONFLICT (head_name) DO UPDATE SET \
      erasure_count = h.erasure_count + 1, updated_datetime = EXCLUDED.updated_datetime";
 
-pub(crate) fn epoch_ms(t: SystemTime) -> i64 {
-    t.duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+/// Microseconds since the epoch for a `*_datetime_epoch` column; `t` is the same reading bound to
+/// its `*_datetime` column (PostgreSQL stores microseconds, so both record one instant).
+pub(crate) fn epoch_us(t: SystemTime) -> i64 {
+    UtcMicros::from_system_time(t).epoch_us_i64()
+}
+
+/// Milliseconds for a UUIDv7 identifier (RFC 9562).
+pub(crate) fn uuid_ms(t: SystemTime) -> u64 {
+    UtcMicros::from_system_time(t).uuid_ms()
 }
 
 fn status(s: &str) -> StoreResult<KeyStatus> {
@@ -401,7 +407,7 @@ impl Sql {
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
                  ON CONFLICT (content_sha256) DO UPDATE SET observed_datetime = EXCLUDED.observed_datetime, \
                  observed_datetime_epoch = EXCLUDED.observed_datetime_epoch \
-                 WHERE i.observed_datetime_epoch < EXCLUDED.observed_datetime_epoch - 3600000"
+                 WHERE i.observed_datetime_epoch < EXCLUDED.observed_datetime_epoch - 3600000000"
             ),
         }
     }
@@ -556,9 +562,9 @@ impl PgStore {
             .map_err(|_| StoreError::data("connections_json"))?;
         let mut written: u64 = 0;
         for o in chain.observe(report) {
-            let now = SystemTime::now();
+            let now = UtcMicros::now().system_time();
             let id = uid(&chain
-                .new_uuid_v7(u64::try_from(epoch_ms(now)).unwrap_or(0))
+                .new_uuid_v7(uuid_ms(now))
                 .ok_or(StoreError::unavailable("random"))?)?;
             let backend = match o.backend {
                 Backend::Native => "native",
@@ -588,7 +594,7 @@ impl PgStore {
                     &o.cmvp_certificate,
                     &algorithms,
                     &now,
-                    &epoch_ms(now),
+                    &epoch_us(now),
                     &connections,
                     &content,
                 ],
@@ -850,7 +856,7 @@ impl ReplayGuardStore for PgStore {
                 &channel.as_str(),
                 &id,
                 &to_system_time(expires_at_ms),
-                &SystemTime::now(),
+                &UtcMicros::now().system_time(),
             ],
         )?;
         Ok(n == 1)
@@ -898,7 +904,7 @@ impl ReplayGuardStore for PgStore {
                 &session_id,
                 &stream,
                 &seq,
-                &SystemTime::now(),
+                &UtcMicros::now().system_time(),
             ],
         )?;
         Ok(n == 1)
@@ -950,7 +956,7 @@ impl DataSubjectKeyRepository for PgStore {
     }
 
     fn insert(&self, k: &WrappedSubjectKey) -> StoreResult<bool> {
-        let now = SystemTime::now();
+        let now = UtcMicros::now().system_time();
         let n = self.execute(
             &self.sql.dsk_insert,
             &[
@@ -969,7 +975,7 @@ impl DataSubjectKeyRepository for PgStore {
                     "active"
                 },
                 &now,
-                &epoch_ms(now),
+                &epoch_us(now),
                 &self.actor_id,
             ],
         )?;
@@ -985,14 +991,14 @@ impl DataSubjectKeyRepository for PgStore {
         new_version: u32,
         wrapped_key: &[u8],
     ) -> StoreResult<bool> {
-        let now = SystemTime::now();
+        let now = UtcMicros::now().system_time();
         let n = self.execute(
             &self.sql.dsk_rewrap,
             &[
                 &i64::from(new_version),
                 &B64.encode(wrapped_key),
                 &now,
-                &epoch_ms(now),
+                &epoch_us(now),
                 &self.actor_id,
                 &ouid(org_id)?,
                 &uid(data_subject_id)?,
@@ -1030,14 +1036,14 @@ impl DataSubjectKeyRepository for PgStore {
         data_subject_id: &str,
         reason: Option<&str>,
     ) -> StoreResult<u64> {
-        let now = SystemTime::now();
+        let now = UtcMicros::now().system_time();
         self.execute(
             &self.sql.dsk_hold,
             &[
                 &reason.is_some(),
                 &reason,
                 &now,
-                &epoch_ms(now),
+                &epoch_us(now),
                 &self.actor_id,
                 &ouid(org_id)?,
                 &uid(data_subject_id)?,
@@ -1050,12 +1056,12 @@ impl DataSubjectKeyRepository for PgStore {
         org_id: Option<&str>,
         data_subject_id: &str,
     ) -> StoreResult<u64> {
-        let now = SystemTime::now();
+        let now = UtcMicros::now().system_time();
         self.execute(
             &self.sql.dsk_defer,
             &[
                 &now,
-                &epoch_ms(now),
+                &epoch_us(now),
                 &self.actor_id,
                 &ouid(org_id)?,
                 &uid(data_subject_id)?,
@@ -1113,7 +1119,7 @@ impl DataSubjectKeyRepository for PgStore {
                 &ouid(org_id)?,
                 &uid(data_subject_id)?,
                 &key_label,
-                &SystemTime::now(),
+                &UtcMicros::now().system_time(),
                 &self.actor_id,
             ],
         )
@@ -1129,7 +1135,7 @@ impl DataSubjectKeyRepository for PgStore {
         self.execute(
             &self.sql.tomb_reinstate,
             &[
-                &SystemTime::now(),
+                &UtcMicros::now().system_time(),
                 &self.actor_id,
                 &ouid(org_id)?,
                 &uid(data_subject_id)?,

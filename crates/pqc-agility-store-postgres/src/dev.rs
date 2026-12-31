@@ -4,8 +4,8 @@
 //! provisioning service (history snapshots, audit chain, approvals), which this module does not
 //! replace.
 
+use pqc_agility_core::time::UtcMicros;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{PgPool, col, db, epoch_ms, ident, ouid, uid};
+use crate::{PgPool, col, db, epoch_us, ident, ouid, uid};
 
 /// `secret_store_provider` of the development store (refused by the production profile).
 pub const PROVIDER_ID: &str = "dev_database_table";
@@ -59,7 +59,7 @@ impl DevSecretStore {
         material: &[u8],
         id: String,
     ) -> StoreResult<String> {
-        let now = SystemTime::now();
+        let now = UtcMicros::now().system_time();
         let value = Zeroizing::new(B64.encode(material));
         let mut c = self.pool.get()?;
         c.client()?
@@ -71,7 +71,7 @@ impl DevSecretStore {
                     &algorithm,
                     &value.as_str(),
                     &now,
-                    &epoch_ms(now),
+                    &epoch_us(now),
                 ],
             )
             .map_err(db)?;
@@ -115,7 +115,7 @@ impl SecretKeyWriter for DevSecretWriter {
     }
 
     fn store(&self, kind: &str, algorithm: &str, material: &[u8]) -> StoreResult<String> {
-        let now = u64::try_from(epoch_ms(SystemTime::now())).unwrap_or(0);
+        let now = UtcMicros::now().uuid_ms();
         let id = self
             .chain
             .new_uuid_v7(now)
@@ -189,7 +189,7 @@ impl DevProvisioner {
 
     fn uuid(&self) -> StoreResult<String> {
         self.chain
-            .new_uuid_v7(u64::try_from(epoch_ms(SystemTime::now())).unwrap_or(0))
+            .new_uuid_v7(UtcMicros::now().uuid_ms())
             .ok_or(StoreError::unavailable("random"))
     }
 
@@ -247,8 +247,8 @@ impl DevProvisioner {
             None => None,
         };
 
-        let now = SystemTime::now();
-        let epoch = epoch_ms(now);
+        let now = UtcMicros::now().system_time();
+        let epoch = epoch_us(now);
         let org = ouid(b.org_id.as_deref())?;
         let version = i64::from(b.key_version);
         let k = &self.k;
@@ -392,7 +392,7 @@ impl DevProvisioner {
         normalization_rule: Option<&str>,
         compound_columns: &[&str],
     ) -> StoreResult<()> {
-        let now = SystemTime::now();
+        let now = UtcMicros::now().system_time();
         let compound = if compound_columns.is_empty() {
             None
         } else {
@@ -424,7 +424,7 @@ impl DevProvisioner {
                     &compound,
                     &normalization_rule,
                     &now,
-                    &epoch_ms(now),
+                    &epoch_us(now),
                     &self.actor_id,
                 ],
             )

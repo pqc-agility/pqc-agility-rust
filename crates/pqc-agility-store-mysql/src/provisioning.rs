@@ -6,7 +6,7 @@
 //! 2. locks and changes the target rows (incrementing `record_version`);
 //! 3. writes a full snapshot of every changed row to its `*_history` table (`INSERT … SELECT`,
 //!    column lists read from the catalog at start-up);
-//! 4. appends `AUDIT_EVENT:v1` events to `key_lifecycle_audit_log`, linking each `row_hash` to the
+//! 4. appends `AUDIT_EVENT:v2` events to `key_lifecycle_audit_log`, linking each `row_hash` to the
 //!    previous one, and advances the head.
 //!
 //! Callers enforce their own role checks; rotation jobs additionally require a second person to
@@ -106,7 +106,7 @@ impl std::fmt::Debug for MySqlProvisioning {
 struct Tx<'c> {
     tx: Transaction<'c>,
     prev_hash: [u8; 32],
-    now_ms: u64,
+    now: time::UtcMicros,
 }
 
 impl MySqlProvisioning {
@@ -178,7 +178,7 @@ impl MySqlProvisioning {
 
     fn uuid(&self) -> ProvisioningResult<String> {
         self.chain
-            .new_uuid_v7(time::now_ms())
+            .new_uuid_v7(time::now().uuid_ms())
             .ok_or(ProvisioningError::Store(StoreError::unavailable("random")))
     }
 
@@ -223,7 +223,7 @@ impl MySqlProvisioning {
         Ok(Tx {
             tx,
             prev_hash,
-            now_ms: time::now_ms(),
+            now: time::now(),
         })
     }
 
@@ -257,7 +257,7 @@ impl MySqlProvisioning {
             request_ref: actor.request_ref.as_deref(),
             details_json: Some(&details),
             actor: &actor.actor_id,
-            event_datetime_epoch: t.now_ms,
+            event_datetime_epoch: t.now.epoch_us(),
         };
         let row_hash = event
             .row_hash(&t.prev_hash)
@@ -275,8 +275,8 @@ impl MySqlProvisioning {
             actor.request_ref.as_deref().into(),
             details.as_str().into(),
             actor.actor_id.as_str().into(),
-            time::datetime(t.now_ms).into(),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX).into(),
+            t.now.datetime().into(),
+            t.now.epoch_us_i64().into(),
             hex(&t.prev_hash).into(),
             hex(&row_hash).into(),
         ];
@@ -299,7 +299,7 @@ impl MySqlProvisioning {
                      WHERE chain_name = ?",
                     self.k
                 ),
-                (&id, hex(&row_hash), time::datetime(t.now_ms), CHAIN),
+                (&id, hex(&row_hash), t.now.datetime(), CHAIN),
             )
             .map_err(dbe)?;
         t.prev_hash = row_hash;
@@ -327,8 +327,8 @@ impl MySqlProvisioning {
         let params: Vec<mysql::Value> = vec![
             self.uuid()?.into(),
             change.into(),
-            time::datetime(t.now_ms).into(),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX).into(),
+            t.now.datetime().into(),
+            t.now.epoch_us_i64().into(),
             actor.actor_id.as_str().into(),
             audit_event_id.into(),
             row_id.into(),
@@ -420,7 +420,7 @@ impl MySqlProvisioning {
             .transpose()?;
 
         if self.config.enforce_policy {
-            let today = time::date(time::now_ms());
+            let today = time::now().date();
             let snapshot = crate::policy::load_snapshot(&mut conn, &self.k)?;
             let ids = crate::policy::assigned_profiles(&mut conn, &self.k, org, &today)?;
             let profiles: Vec<_> = ids
@@ -519,10 +519,7 @@ impl MySqlProvisioning {
             key_label: req.key_label.clone(),
             key_version: version,
         };
-        let (now, epoch) = (
-            time::datetime(t.now_ms),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
-        );
+        let (now, epoch) = (t.now.datetime(), t.now.epoch_us_i64());
 
         let mut ev = Event::new("key_version_added");
         ev.org_id = org;
@@ -718,10 +715,7 @@ impl MySqlProvisioning {
         ev.new_value = Some(to);
         ev.details = serde_json::json!({ "reason": reason });
         let audit_id = self.audit(t, actor, ev)?;
-        let (now, epoch) = (
-            time::datetime(t.now_ms),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
-        );
+        let (now, epoch) = (t.now.datetime(), t.now.epoch_us_i64());
         for (table, pk) in [
             ("message_encryption_keys", "mek_id"),
             ("message_digital_signature_keys", "mdsk_id"),
@@ -852,10 +846,7 @@ impl MySqlProvisioning {
         ev.target_id = Some(&id);
         ev.new_value = Some(partner_org_id);
         let audit_id = self.audit(&mut t, actor, ev)?;
-        let (now, epoch) = (
-            time::datetime(t.now_ms),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
-        );
+        let (now, epoch) = (t.now.datetime(), t.now.epoch_us_i64());
         t.tx
             .exec_drop(
                 format!(
@@ -898,10 +889,7 @@ impl MySqlProvisioning {
         ev.new_value = Some(status);
         ev.details = serde_json::json!({ "reason": reason });
         let audit_id = self.audit(&mut t, actor, ev)?;
-        let (now, epoch) = (
-            time::datetime(t.now_ms),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
-        );
+        let (now, epoch) = (t.now.datetime(), t.now.epoch_us_i64());
         t.tx
             .exec_drop(
                 format!(
@@ -971,10 +959,7 @@ impl MySqlProvisioning {
         ev.target_table = Some("counterparties");
         ev.target_id = Some(&req.counterparty_id);
         let audit_id = self.audit(&mut t, actor, ev)?;
-        let (now, epoch) = (
-            time::datetime(t.now_ms),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
-        );
+        let (now, epoch) = (t.now.datetime(), t.now.epoch_us_i64());
         if let Some((cipher_id, kem_id, pub_ref, fp)) = enc {
             let id = self.uuid()?;
             let params: Vec<mysql::Value> = vec![
@@ -1093,10 +1078,7 @@ impl MySqlProvisioning {
             "blind_index_mode": p.blind_index_mode, "data_subject_scope": p.data_subject_scope, "active": p.active,
         });
         let audit_id = self.audit(&mut t, actor, ev)?;
-        let (now, epoch) = (
-            time::datetime(t.now_ms),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
-        );
+        let (now, epoch) = (t.now.datetime(), t.now.epoch_us_i64());
         let scope = if p.data_subject_scope {
             "data_subject"
         } else {
@@ -1187,10 +1169,7 @@ impl MySqlProvisioning {
             "recipient_key_label": p.recipient_key_label, "replay_window_seconds": p.replay_window_seconds, "enabled": p.enabled,
         });
         let audit_id = self.audit(&mut t, actor, ev)?;
-        let (now, epoch) = (
-            time::datetime(t.now_ms),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
-        );
+        let (now, epoch) = (t.now.datetime(), t.now.epoch_us_i64());
         let mut params: Vec<mysql::Value> = vec![
             p.direction.as_str().into(),
             p.signer_key_label.as_str().into(),
@@ -1286,10 +1265,7 @@ impl MySqlProvisioning {
         ev.target_id = Some(&id);
         ev.new_value = Some("planned");
         let audit_id = self.audit(&mut t, actor, ev)?;
-        let (now, epoch) = (
-            time::datetime(t.now_ms),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
-        );
+        let (now, epoch) = (t.now.datetime(), t.now.epoch_us_i64());
         let params: Vec<mysql::Value> = vec![
             id.as_str().into(),
             org_id.into(),
@@ -1352,10 +1328,7 @@ impl MySqlProvisioning {
         ev.old_value = Some(&state);
         ev.new_value = Some(to);
         let audit_id = self.audit(t, actor, ev)?;
-        let (now, epoch) = (
-            time::datetime(t.now_ms),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
-        );
+        let (now, epoch) = (t.now.datetime(), t.now.epoch_us_i64());
         let approver = if approve {
             Some(actor.actor_id.as_str())
         } else {
@@ -1452,7 +1425,7 @@ impl MySqlProvisioning {
             expected.into(),
             actual.into(),
             passed.into(),
-            time::datetime(t.now_ms).into(),
+            t.now.datetime().into(),
             actor.actor_id.as_str().into(),
         ];
         t.tx
@@ -1585,10 +1558,7 @@ impl MySqlProvisioning {
         ev.details =
             serde_json::json!({ "subject_type": subject_type, "effective_from": effective_from });
         self.audit(&mut t, actor, ev)?;
-        let (now, epoch) = (
-            time::datetime(t.now_ms),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
-        );
+        let (now, epoch) = (t.now.datetime(), t.now.epoch_us_i64());
         let params: Vec<mysql::Value> = vec![
             id.as_str().into(),
             profile_id.into(),
@@ -1832,10 +1802,7 @@ impl MySqlProvisioning {
         ev.new_value = Some(as_of);
         ev.details = serde_json::json!({ "findings": findings.len() });
         let audit_id = self.audit(&mut t, actor, ev)?;
-        let (now, epoch) = (
-            time::datetime(t.now_ms),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
-        );
+        let (now, epoch) = (t.now.datetime(), t.now.epoch_us_i64());
         let clip = |s: &str| clip(s, 2000);
         for f in findings {
             let Some(profile_id) = f.profile_id.clone() else {
@@ -1988,10 +1955,7 @@ impl MySqlProvisioning {
         ev.new_value = Some(state);
         ev.details = serde_json::json!({ "reason": reason });
         let audit_id = self.audit(t, actor, ev)?;
-        let (now, epoch) = (
-            time::datetime(t.now_ms),
-            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
-        );
+        let (now, epoch) = (t.now.datetime(), t.now.epoch_us_i64());
         t.tx
             .exec_drop(
                 format!(
@@ -2183,14 +2147,14 @@ impl MySqlProvisioning {
                     .ok_or(ProvisioningError::Store(StoreError::data("event count")))?,
                 last_row_hash: t.prev_hash,
                 last_audit_event_id: last.flatten(),
-                created_epoch_ms: t.now_ms,
+                created_epoch_us: t.now.epoch_us(),
             },
         )?;
         t.tx
             .exec_drop(
                 format!(
                     "INSERT INTO {k}.audit_checkpoints (checkpoint_id, chain_name, event_count, last_row_hash, \
-                     last_audit_event_id, created_epoch_ms, signature_algorithm, signer_key_id, signature, created_datetime) \
+                     last_audit_event_id, created_epoch_us, signature_algorithm, signer_key_id, signature, created_datetime) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ),
                 Vec::<mysql::Value>::from([
@@ -2199,11 +2163,11 @@ impl MySqlProvisioning {
                     cp.event_count.into(),
                     hex(&cp.last_row_hash).into(),
                     cp.last_audit_event_id.clone().into(),
-                    cp.created_epoch_ms.into(),
+                    cp.created_epoch_us.into(),
                     cp.signature_algorithm.clone().into(),
                     cp.signer_key_id.clone().into(),
                     STANDARD.encode(&cp.signature).into(),
-                    time::datetime(t.now_ms).into(),
+                    t.now.datetime().into(),
                 ]),
             )
             .map_err(dbe)?;
@@ -2230,9 +2194,9 @@ impl MySqlProvisioning {
         let rows: Vec<Row> = conn
             .exec(
                 format!(
-                    "SELECT checkpoint_id, chain_name, event_count, last_row_hash, last_audit_event_id, created_epoch_ms, \
+                    "SELECT checkpoint_id, chain_name, event_count, last_row_hash, last_audit_event_id, created_epoch_us, \
                      signature_algorithm, signer_key_id, signature FROM {k}.audit_checkpoints WHERE chain_name = ? \
-                     ORDER BY event_count, created_epoch_ms"
+                     ORDER BY event_count, created_epoch_us"
                 ),
                 (CHAIN,),
             )
@@ -2245,7 +2209,7 @@ impl MySqlProvisioning {
                     event_count: r.2,
                     last_row_hash: unhex32(&r.3)?,
                     last_audit_event_id: r.4,
-                    created_epoch_ms: r.5,
+                    created_epoch_us: r.5,
                     signature_algorithm: r.6,
                     signer_key_id: r.7,
                     signature: STANDARD.decode(&r.8).map_err(|_| {

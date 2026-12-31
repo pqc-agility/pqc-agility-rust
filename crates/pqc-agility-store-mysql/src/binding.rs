@@ -58,10 +58,6 @@ fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
 
-fn epoch(ms: u64) -> i64 {
-    i64::try_from(ms).unwrap_or(i64::MAX)
-}
-
 // ============================================================================= sidecar
 
 /// Pattern B: the `crypto_envelopes` sidecar of one service.
@@ -108,7 +104,7 @@ impl MySqlSidecarBinding {
 
     fn uuid(&self) -> StoreResult<String> {
         self.chain
-            .new_uuid_v7(time::now_ms())
+            .new_uuid_v7(time::now().uuid_ms())
             .ok_or(StoreError::unavailable("random"))
     }
 
@@ -127,7 +123,7 @@ impl MySqlSidecarBinding {
     ) -> StoreResult<()> {
         let pk = Self::pk(ctx)?;
         check_value(value, data_subject_id)?;
-        let ms = time::now_ms();
+        let clock = time::now();
         let b = &value.binding;
         // The new field values, bound once for the insert and again for the update.
         let fields: Vec<Value> = vec![
@@ -140,7 +136,10 @@ impl MySqlSidecarBinding {
             value.signature.as_str().into(),
             value.blind_index.as_deref().into(),
         ];
-        let (now, now_epoch) = (Value::from(time::datetime(ms)), Value::from(epoch(ms)));
+        let (now, now_epoch) = (
+            Value::from(clock.datetime()),
+            Value::from(clock.epoch_us_i64()),
+        );
         let mut params: Vec<Value> = vec![
             self.uuid()?.into(),
             self.service.as_str().into(),
@@ -283,10 +282,10 @@ impl StorageBinding for MySqlSidecarBinding {
         if key_labels.is_some_and(<[String]>::is_empty) {
             return Ok(0);
         }
-        let ms = time::now_ms();
+        let clock = time::now();
         let mut params: Vec<Value> = vec![
-            time::datetime(ms).into(),
-            epoch(ms).into(),
+            clock.datetime().into(),
+            clock.epoch_us_i64().into(),
             self.service.as_str().into(),
             org_id.into(),
             data_subject_id.into(),

@@ -1,4 +1,4 @@
-//! `AUDIT_EVENT:v1` hash chain of the key lifecycle audit log, and `ERASURE_EVENT:v1` hash chain of
+//! `AUDIT_EVENT:v2` hash chain of the key lifecycle audit log, and `ERASURE_EVENT:v2` hash chain of
 //! the data-subject erasure events (interface contracts, Section 4.4).
 //!
 //! `row_hash = SHA-256(prev_row_hash || canonical event)`; the first event's `prev_row_hash` is 32
@@ -47,7 +47,7 @@ impl AuditEvent<'_> {
     /// Builds the canonical event encoding.
     pub fn canonical(&self) -> Result<Vec<u8>, Error> {
         canonical(&[
-            Field::Utf8("AUDIT_EVENT:v1"),
+            Field::Utf8("AUDIT_EVENT:v2"),
             Field::Uuid(self.audit_event_id),
             Field::Utf8(self.event_type),
             Field::opt_uuid(self.org_id),
@@ -101,7 +101,7 @@ impl ErasureEvent<'_> {
     /// Builds the canonical event encoding.
     pub fn canonical(&self) -> Result<Vec<u8>, Error> {
         canonical(&[
-            Field::Utf8("ERASURE_EVENT:v1"),
+            Field::Utf8("ERASURE_EVENT:v2"),
             Field::Uuid(self.erasure_event_id),
             Field::opt_uuid(self.org_id),
             Field::Uuid(self.data_subject_id),
