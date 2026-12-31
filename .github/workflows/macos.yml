@@ -54,3 +54,5 @@ jobs:
           toolchain: stable
       - run: cargo test --locked
       - run: cargo test --locked -p pqc-agility-ffi --features kat --test core_vectors
+      # The C library's versioned name (from PQCA_ABI_MAJOR), and a C program linked against it.
+      - run: bash ci/check-soname.sh

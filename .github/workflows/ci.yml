@@ -55,6 +55,9 @@ jobs:
       # The reference vectors every language's native backend must match (Core operations, with
       # replayed randomness), checked against the core on each platform.
       - run: cargo test --locked -p pqc-agility-ffi --features kat --test core_vectors
+      # The C library's versioned name (from PQCA_ABI_MAJOR), and a C program linked against it.
+      - if: runner.os == 'Linux'
+        run: bash ci/check-soname.sh
 
   msrv:
     name: Minimum supported Rust version (1.89)

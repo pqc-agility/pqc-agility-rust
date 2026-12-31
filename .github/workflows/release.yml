@@ -140,9 +140,9 @@ jobs:
             MACOSX_DEPLOYMENT_TARGET=$min cargo build --release --locked -p pqc-agility-ffi --target "$triple"
             lib="target/$triple/release/${{ matrix.lib }}"
             [ "$(lipo -archs "$lib")" = "$arch" ] || { echo "$lib is $(lipo -archs "$lib"), not $arch"; exit 1; }
-            # Relocatable: no build-machine path as the library's install name (then sign again).
-            install_name_tool -id "@rpath/${{ matrix.lib }}" "$lib"
-            codesign --force --sign - "$lib"
+            # Relocatable, versioned install name (set by the crate's build.rs from PQCA_ABI_MAJOR).
+            major=$(tr -d '\r' < crates/pqc-agility-ffi/src/abi.rs | sed -n 's/^pub const PQCA_ABI_MAJOR: c_int = \([0-9]*\);$/\1/p')
+            [ "$(otool -D "$lib" | tail -n 1)" = "@rpath/libpqc_agility.$major.dylib" ] || { otool -D "$lib"; exit 1; }
             mkdir -p "out/$t" && cp "$lib" "out/$t/"
           done
       - name: Rosetta 2, to load the x86_64 Mac library on this arm64 runner
@@ -162,6 +162,16 @@ jobs:
             # The build step copied the library to out/<target>/ (Linux containers: target/release).
             if [ -f "out/$t/${{ matrix.lib }}" ]; then src="out/$t"; else src=target/release; fi
             cp "$src/${{ matrix.lib }}" crates/pqc-agility-ffi/include/pqc_agility.h LICENSE "$name/"
+            # The versioned name a C program records when it links the library (-lpqc_agility),
+            # as a link to the library; the packages take the library itself by its plain name.
+            major=$(tr -d '\r' < crates/pqc-agility-ffi/src/abi.rs | sed -n 's/^pub const PQCA_ABI_MAJOR: c_int = \([0-9]*\);$/\1/p')
+            case "$t" in
+              *-linux-*)
+                [ "$(readelf -d "$name/${{ matrix.lib }}" | sed -n 's/.*Library soname: \[\(.*\)\]/\1/p')" = "libpqc_agility.so.$major" ] \
+                  || { readelf -d "$name/${{ matrix.lib }}"; exit 1; }
+                ln -s "${{ matrix.lib }}" "$name/libpqc_agility.so.$major" ;;
+              *-macos) ln -s "${{ matrix.lib }}" "$name/libpqc_agility.$major.dylib" ;;
+            esac
             tar -czf "dist/$name.tar.gz" "$name"
             rm -r "$name" && tar -xzf "dist/$name.tar.gz"
             case "$t" in

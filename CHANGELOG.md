@@ -7,6 +7,14 @@ says what to check when you update.
 
 ## [Unreleased]
 
+### Added
+
+- C library: on Linux and macOS the library records its versioned name, `libpqc_agility.so.2`
+  (SONAME) and `@rpath/libpqc_agility.2.dylib` (install name), from the C ABI major version. A C
+  program linked with `-lpqc_agility` records that name, so it never loads a library of another
+  major version. The release archives carry the versioned name as a link to the library, whose
+  own file name is unchanged; the language packages load the library by its path, as before.
+
 ## [0.1.0-beta.14] - 2026-12-31
 
 Users of 0.1.0-beta.13 and earlier should upgrade. This release fixes legal hold weaknesses: with
