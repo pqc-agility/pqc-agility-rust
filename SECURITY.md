@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-The library has not been released yet. Security fixes are made on the `main` branch only. Once releases begin, this section lists the release lines that receive fixes.
+Fixes, security fixes included, go into the next release; older betas get no fix releases. A security advisory names the affected versions and the version that fixes the problem, and advises upgrading. See [stability and versioning](https://github.com/pqc-agility/spec/blob/main/docs/stability-and-versioning.md).
 
 ## Reporting a vulnerability
 
@@ -27,7 +27,7 @@ In scope:
 * Erasure and retention: a subject key surviving erasure, a tombstone bypassed, a cleared blind index restored.
 * Storage adapters: SQL injection, privilege beyond the documented roles, audit-chain tampering that verification does not detect.
 * Panics, unbounded memory, or excessive work on untrusted input (wire envelopes, files, stored values).
-* Unsafe code in `pqc-agility-provider-openssl/src/ffi.rs`.
+* Unsafe code in `pqc-agility-provider-openssl/src/ffi.rs` and in the C ABI, `pqc-agility-ffi/src/abi.rs` (handles, strings and buffers passed by the language packages).
 
 Out of scope:
 
@@ -37,7 +37,7 @@ Out of scope:
 
 ## Security practices
 
-* Library code may not panic, index without checks, or use `unsafe` outside the OpenSSL FFI module; Clippy enforces these rules in CI.
+* Library code may not panic, index without checks, or use `unsafe` outside the OpenSSL FFI module and the C ABI module; Clippy enforces these rules in CI.
 * Every SQL statement is prepared; a source scan enforces it in CI.
 * Dependencies are checked in CI with `cargo deny` (RustSec advisories, licenses, sources, duplicate versions) and `cargo audit`; CI generates a CycloneDX SBOM for every crate on each run, and releases will carry it.
 * The rules every implementation follows are in the specification's [engineering standards](https://github.com/pqc-agility/spec/blob/main/docs/engineering-standards.md); the threat model is in the blueprint.
