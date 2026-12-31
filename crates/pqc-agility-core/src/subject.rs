@@ -223,16 +223,3 @@ impl KeyWrapper for LocalKeyWrapper {
 fn store(e: StoreError) -> CryptoError {
     CryptoError::new(e.kind().reason())
 }
-
-/// Result of an erasure request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErasureOutcome {
-    /// The subject's keys were deleted; the caller clears the subject's blind indexes in its
-    /// stores and appends the erasure event to the audit log.
-    Executed {
-        /// Number of deleted subject keys.
-        deleted: u64,
-    },
-    /// A legal hold applies: the request is recorded (`erasure_deferred`) and runs once released.
-    DeferredLegalHold,
-}

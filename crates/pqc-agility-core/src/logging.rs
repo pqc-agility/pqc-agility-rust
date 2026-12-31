@@ -185,15 +185,7 @@ impl SecurityCounts {
 }
 
 /// Operations whose success is recorded (they change protection state).
-pub const AUDITED_OPERATIONS: &[&str] = &[
-    "erase_data_subject",
-    "reinstate_data_subject",
-    "set_legal_hold",
-    "release_legal_hold",
-    "rewrap_subject_keys",
-    "rotate_batch",
-    "validate_batch",
-];
+pub const AUDITED_OPERATIONS: &[&str] = &["rewrap_subject_keys", "rotate_batch", "validate_batch"];
 
 #[cfg(test)]
 mod tests {

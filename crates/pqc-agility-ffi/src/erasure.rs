@@ -165,11 +165,14 @@ impl ErasureHandle {
                 json!({ "reinstated": n }).to_string()
             }
             "verify_event_chain" => {
-                // A report saved from an earlier verification: both fields or neither.
+                // A report saved from an earlier verification: both fields or neither. A field
+                // given as null is refused, never read as "no earlier report".
                 let events = crate::core_form::opt_u64_any(&req, "previous_events")?;
                 let hash = opt_str(&req, "previous_last_row_hash")?;
+                let named = req.get("previous_events").is_some()
+                    || req.get("previous_last_row_hash").is_some();
                 let r = match (events, hash) {
-                    (None, None) => e.verify_event_chain()?,
+                    (None, None) if !named => e.verify_event_chain()?,
                     (Some(events), Some(hash)) => e.verify_event_chain_with(&EventChainReport {
                         events,
                         unchained_before_upgrade: 0,
@@ -178,7 +181,7 @@ impl ErasureHandle {
                     })?,
                     _ => {
                         return Err(FfiError::request(
-                            "previous_events and previous_last_row_hash are given together",
+                            "previous_events and previous_last_row_hash are given together, neither null",
                         ));
                     }
                 };

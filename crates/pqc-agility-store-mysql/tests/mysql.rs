@@ -23,12 +23,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, FieldContext, KeyStatus, Reason};
 use pqc_agility_core::engine::{
-    Clock, CounterpartyRepository, Engine, KeyMetadataRepository, ReplayGuardStore, SubjectPorts,
-    WirePorts, WireReceiveContext, WireSendRequest,
+    Clock, CounterpartyRepository, Engine, KeyMetadataRepository, ReplayGuardStore, StoreErrorKind,
+    SubjectPorts, WirePorts, WireReceiveContext, WireSendRequest,
 };
 use pqc_agility_core::memory::KeySetSpec;
 use pqc_agility_core::provider::CryptoProvider;
-use pqc_agility_core::subject::{DataSubjectKeyRepository, ErasureOutcome, LocalKeyWrapper};
+use pqc_agility_core::subject::{DataSubjectKeyRepository, LocalKeyWrapper};
 use pqc_agility_core::wire::Channel;
 use pqc_agility_provider_aws_lc::AwsLcProvider;
 use pqc_agility_store_mysql::dev::{DevProvisioner, DevSecretStore};
@@ -51,7 +51,6 @@ struct Env {
     prov_store: Arc<MySqlStore>,
     prov_secrets: Arc<DevSecretStore>,
     erase: Arc<MySqlStore>,
-    erase_secrets: Arc<DevSecretStore>,
     clock: Arc<ManualClock>,
 }
 
@@ -80,7 +79,7 @@ fn env() -> Option<Env> {
     };
     let (_, rt_secrets, rt) = open("pqca_rt", "rt-test-only");
     let (prov_pool, prov_secrets, prov_store) = open("pqca_prov", "prov-test-only");
-    let (_, erase_secrets, erase) = open("pqca_erase", "erase-test-only");
+    let (_, _, erase) = open("pqca_erase", "erase-test-only");
     let prov = DevProvisioner::new(
         prov_pool,
         "security_keys",
@@ -97,7 +96,6 @@ fn env() -> Option<Env> {
         prov_store,
         prov_secrets,
         erase,
-        erase_secrets,
         clock: Arc::new(ManualClock(AtomicU64::new(now_ms()))),
     })
 }
@@ -510,7 +508,6 @@ fn concurrent_sequence_advance_accepts_one() {
     );
 }
 
-#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
 fn mode_c_with_role_separation() {
     let e = require_env!();
@@ -560,18 +557,22 @@ fn mode_c_with_role_separation() {
 
     // The runtime role may not re-wrap, place holds, or erase (UPDATE/DELETE not granted): a
     // missing grant, reported as such and not as an outage.
-    assert_eq!(
-        app.set_legal_hold(Some(&org), &alice, "AML retention")
-            .unwrap_err()
-            .reason(),
-        Reason::StoreRefused
-    );
-    assert_eq!(
-        app.erase_data_subject(Some(&org), &alice)
-            .unwrap_err()
-            .reason(),
-        Reason::StoreRefused
-    );
+    let refused = |r: Result<u64, pqc_agility_core::engine::StoreError>| {
+        assert_eq!(r.unwrap_err().kind(), StoreErrorKind::Refused);
+    };
+    refused(DataSubjectKeyRepository::set_legal_hold(
+        &*e.rt,
+        Some(&org),
+        &alice,
+        Some("AML retention"),
+    ));
+    refused(DataSubjectKeyRepository::delete(
+        &*e.rt,
+        Some(&org),
+        &alice,
+        None,
+        &uuid(),
+    ));
 
     // Rotation: the provisioning role re-wraps under version 2's KEK.
     e.prov
@@ -603,28 +604,30 @@ fn mode_c_with_role_separation() {
         b"1990-04-01"
     );
 
-    // Legal hold and erasure through the erasure-operator role.
-    let eraser = e.engine(&e.erase, &e.erase_secrets, &service);
+    // Legal hold and erasure through the erasure-operator role (the store operations the
+    // erasure service uses; tests/erasure.rs covers the service itself).
+    let eraser = &*e.erase;
     assert_eq!(
-        eraser
-            .set_legal_hold(Some(&org), &alice, "AML retention")
+        DataSubjectKeyRepository::set_legal_hold(eraser, Some(&org), &alice, Some("AML retention"))
             .unwrap(),
         1
     );
     assert_eq!(
-        eraser.erase_data_subject(Some(&org), &alice).unwrap(),
-        ErasureOutcome::DeferredLegalHold
+        DataSubjectKeyRepository::delete(eraser, Some(&org), &alice, None, &uuid()).unwrap(),
+        0,
+        "a held key is kept"
     );
+    DataSubjectKeyRepository::mark_erasure_deferred(eraser, Some(&org), &alice).unwrap();
     assert!(
         DataSubjectKeyRepository::find(&*e.rt, Some(&org), &alice, "patient-pii")
             .unwrap()
             .unwrap()
             .erasure_deferred
     );
-    eraser.release_legal_hold(Some(&org), &alice).unwrap();
+    DataSubjectKeyRepository::set_legal_hold(eraser, Some(&org), &alice, None).unwrap();
     assert_eq!(
-        eraser.erase_data_subject(Some(&org), &alice).unwrap(),
-        ErasureOutcome::Executed { deleted: 1 }
+        DataSubjectKeyRepository::delete(eraser, Some(&org), &alice, None, &uuid()).unwrap(),
+        1
     );
     assert_eq!(
         e.engine(&e.rt, &e.rt_secrets, &service)

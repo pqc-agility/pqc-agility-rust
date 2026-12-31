@@ -94,7 +94,6 @@ fn ctx(column: &str, row: &str) -> FieldContext {
     }
 }
 
-#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
 fn failures_are_recorded_under_the_callers_correlation_id() {
     let (store, chain) = setup();
@@ -140,11 +139,11 @@ fn failures_are_recorded_under_the_callers_correlation_id() {
     // Changes of protection state are recorded on success.
     e.protect_subject_field(&ctx("dob", "1"), b"1990-04-01", ALICE, Some(ORG))
         .unwrap();
-    e.erase_data_subject(Some(ORG), ALICE).unwrap();
+    e.rewrap_subject_keys(Some(ORG), "pii", 10).unwrap();
     let last = sink.events().pop().unwrap();
     assert_eq!(
         (last.operation, last.outcome, last.reason),
-        ("erase_data_subject", Outcome::Success, None)
+        ("rewrap_subject_keys", Outcome::Success, None)
     );
 }
 

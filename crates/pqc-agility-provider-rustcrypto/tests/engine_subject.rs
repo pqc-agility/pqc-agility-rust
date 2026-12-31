@@ -29,7 +29,7 @@ use pqc_agility_core::memory::{KeySetSpec, MemoryStore};
 use pqc_agility_core::provider::CryptoProvider;
 use pqc_agility_core::signed_inputs::{DbField, DbSubjectField, KeyBinding, Payload};
 use pqc_agility_core::storage::{MemoryStorageBinding, StorageBinding};
-use pqc_agility_core::subject::{DataSubjectKeyRepository, ErasureOutcome, LocalKeyWrapper};
+use pqc_agility_core::subject::{DataSubjectKeyRepository, LocalKeyWrapper};
 use pqc_agility_provider_aws_lc::AwsLcProvider;
 use pqc_agility_provider_rustcrypto::RustCryptoProvider;
 
@@ -211,7 +211,31 @@ fn subject_identifier_is_bound() {
     );
 }
 
-#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
+/// Erasure as the erasure service performs it (`pqc_agility::Erasure`): the wrapped key is deleted
+/// and the label tombstoned in the store. Engines drop the cached key through their key change
+/// check or `invalidate_keys`, and otherwise when the key-cache lifetime ends.
+fn erase(store: &MemoryStore, subject: &str, n: u8) -> u64 {
+    let deleted = store
+        .delete(
+            Some(ORG),
+            subject,
+            None,
+            &format!("0190f1a2-0000-7000-8000-0000000000{n:02x}"),
+        )
+        .unwrap();
+    if deleted > 0 {
+        store
+            .tombstone(
+                Some(ORG),
+                subject,
+                LABEL,
+                &format!("0190f1a2-0000-7000-8000-0000000001{n:02x}"),
+            )
+            .unwrap();
+    }
+    deleted
+}
+
 #[test]
 fn erasure_and_cache_lifetime() {
     let s = setup();
@@ -229,10 +253,8 @@ fn erasure_and_cache_lifetime() {
             .is_ok()
     );
 
-    assert_eq!(
-        writer.erase_data_subject(Some(ORG), ALICE).unwrap(),
-        ErasureOutcome::Executed { deleted: 1 }
-    );
+    assert_eq!(erase(&s.store, ALICE, 1), 1);
+    writer.invalidate_keys(Some(LABEL), Some(ORG));
     assert_eq!(
         reason(writer.open_subject_field(&ctx(ROW_A), &va, ALICE)),
         Reason::KeyNotFound
@@ -258,12 +280,7 @@ fn erasure_and_cache_lifetime() {
         reason(writer.protect_subject_field(&ctx(ROW_A), b"2000-01-01", ALICE, Some(ORG))),
         Reason::SubjectErased
     );
-    assert_eq!(
-        writer
-            .reinstate_data_subject(Some(ORG), ALICE, LABEL)
-            .unwrap(),
-        1
-    );
+    assert_eq!(s.store.reinstate(Some(ORG), ALICE, LABEL).unwrap(), 1);
     // After reinstatement a new write creates a new key. Old values name the erased key's
     // identifier, so they fail verification instead of decrypting to wrong plaintext.
     let fresh = writer
@@ -288,38 +305,35 @@ fn erasure_and_cache_lifetime() {
     );
 }
 
-#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
-fn legal_hold_defers_erasure() {
+fn held_key_is_not_deleted() {
     let s = setup();
     let e = s.engine();
     let v = e
         .protect_subject_field(&ctx(ROW_A), b"1990-04-01", ALICE, Some(ORG))
         .unwrap();
     assert_eq!(
-        reason(e.set_legal_hold(Some(ORG), ALICE, " ")),
-        Reason::InvalidInput
-    );
-    assert_eq!(
-        e.set_legal_hold(Some(ORG), ALICE, "AML record retention")
+        s.store
+            .set_legal_hold(Some(ORG), ALICE, Some("AML record retention"))
             .unwrap(),
         1
     );
-    assert_eq!(
-        e.erase_data_subject(Some(ORG), ALICE).unwrap(),
-        ErasureOutcome::DeferredLegalHold
+    assert_eq!(erase(&s.store, ALICE, 2), 0, "a held key is kept");
+    assert!(
+        s.store
+            .find(Some(ORG), ALICE, LABEL)
+            .unwrap()
+            .unwrap()
+            .legal_hold
     );
-    let rec = s.store.find(Some(ORG), ALICE, LABEL).unwrap().unwrap();
-    assert!(rec.legal_hold && rec.erasure_deferred);
+    e.invalidate_keys(Some(LABEL), Some(ORG));
     assert!(
         e.open_subject_field(&ctx(ROW_A), &v, ALICE).is_ok(),
         "retained while held"
     );
-    e.release_legal_hold(Some(ORG), ALICE).unwrap();
-    assert_eq!(
-        e.erase_data_subject(Some(ORG), ALICE).unwrap(),
-        ErasureOutcome::Executed { deleted: 1 }
-    );
+    s.store.set_legal_hold(Some(ORG), ALICE, None).unwrap();
+    assert_eq!(erase(&s.store, ALICE, 3), 1);
+    e.invalidate_keys(Some(LABEL), Some(ORG));
     assert_eq!(
         reason(e.open_subject_field(&ctx(ROW_A), &v, ALICE)),
         Reason::KeyNotFound
@@ -525,7 +539,6 @@ fn as_v1(s: &Setup, e: &Engine, v2: &ProtectedValue, row: &str, subject: &str) -
     }
 }
 
-#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
 fn count_subject_values_by_format() {
     let s = setup();
@@ -569,7 +582,8 @@ fn count_subject_values_by_format() {
         };
         put(row, subject, &value);
     }
-    e.erase_data_subject(Some(ORG), CAROL).unwrap();
+    erase(&s.store, CAROL, 4);
+    e.invalidate_keys(Some(LABEL), Some(ORG));
     // Pages of three, as an operator would page through a large column.
     let source: Arc<dyn pqc_agility_core::storage::RotationSource> = table.clone();
     let mut total = SubjectValueCount::default();

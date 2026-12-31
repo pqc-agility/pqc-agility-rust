@@ -23,7 +23,7 @@ use pqc_agility_core::engine::{
 };
 use pqc_agility_core::memory::{KeySetSpec, MemoryStore};
 use pqc_agility_core::provider::CryptoProvider;
-use pqc_agility_core::subject::{DataSubjectKeyRepository, ErasureOutcome, KekBinding, KeyWrapper};
+use pqc_agility_core::subject::{DataSubjectKeyRepository, KekBinding, KeyWrapper};
 use pqc_agility_keywrap_awskms::{ALGORITHM, AwsKmsConfig, AwsKmsKeyWrapper, Credentials};
 use pqc_agility_provider_aws_lc::AwsLcProvider;
 use zeroize::Zeroizing;
@@ -92,7 +92,6 @@ fn provision(store: &MemoryStore, chain: &ProviderChain, v: u32, kms_key: &str) 
     store.put_records(enc, sig, None);
 }
 
-#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
 fn mode_c_with_aws_kms() {
     let Some(ep) = endpoint() else {
@@ -207,10 +206,17 @@ fn mode_c_with_aws_kms() {
         b"1990-04-01"
     );
 
-    // Erasure.
+    // Erasure: the erasure service deletes the wrapped subject key in the store.
     assert_eq!(
-        e.erase_data_subject(Some(ORG), ALICE).unwrap(),
-        ErasureOutcome::Executed { deleted: 1 }
+        store
+            .delete(
+                Some(ORG),
+                ALICE,
+                None,
+                "0190f1a2-0000-7000-8000-0000000000e1"
+            )
+            .unwrap(),
+        1
     );
     assert_eq!(
         engine()

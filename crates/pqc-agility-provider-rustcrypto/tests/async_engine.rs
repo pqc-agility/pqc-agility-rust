@@ -237,7 +237,6 @@ async fn concurrent_tasks_and_interoperability() {
     );
 }
 
-#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mode_c_and_wire_asynchronously() {
     let s = setup();
@@ -260,7 +259,20 @@ async fn mode_c_and_wire_asynchronously() {
             .unwrap(),
         b"1990-04-01"
     );
-    engine.erase_data_subject(Some(ORG), alice).await.unwrap();
+    // Erased as the erasure service does it: the wrapped key is deleted in the store.
+    use pqc_agility_core::subject::DataSubjectKeyRepository;
+    assert_eq!(
+        s.store
+            .delete(
+                Some(ORG),
+                alice,
+                None,
+                "0190f1a2-0000-7000-8000-0000000000e1"
+            )
+            .unwrap(),
+        1
+    );
+    engine.invalidate_keys(None, None);
     assert_eq!(
         engine
             .open_subject_field(&ctx("date_of_birth", 1), &v, alice)

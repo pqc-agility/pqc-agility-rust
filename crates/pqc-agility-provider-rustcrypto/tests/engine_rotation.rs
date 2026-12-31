@@ -105,7 +105,6 @@ fn run_pass(
     }
 }
 
-#[allow(deprecated)] // the deprecated engine erasure is tested until it is removed
 #[test]
 fn rotation_batches() {
     let chain = Arc::new(ProviderChain::new(
@@ -210,7 +209,13 @@ fn rotation_batches() {
             .write(&c, &engine.to_stored(&v).unwrap(), Some(subject))
             .unwrap();
     }
-    engine.erase_data_subject(Some(ORG), CAROL).unwrap();
+    // Carol is erased as the erasure service does it: her wrapped key is deleted in the store.
+    {
+        use pqc_agility_core::subject::DataSubjectKeyRepository;
+        let id = "0190f1a2-0000-7000-8000-0000000000e1";
+        assert_eq!(store.delete(Some(ORG), CAROL, None, id).unwrap(), 1);
+    }
+    engine.invalidate_keys(None, None);
 
     // Refused until the target version is the label's active version.
     let refuse = |b: RotationBatch| {

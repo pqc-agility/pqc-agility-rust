@@ -37,14 +37,14 @@ What to check when updating:
   keys held) instead of a number, and `release_legal_hold` returns the holds and keys released
   instead of a number. The C library's responses only gain fields (`legal_hold_id`,
   `holds_released`).
-- Rust: `Engine::set_legal_hold` and `Engine::release_legal_hold` (and their `AsyncEngine` forms)
-  are deprecated; they record no erasure event. Use `pqc_agility::Erasure::set_legal_hold` and
-  `release_legal_hold`. They are removed before 1.0.
-- Rust: `Engine::erase_data_subject` and `Engine::reinstate_data_subject` (and their
-  `AsyncEngine` forms) are deprecated too: they record no erasure event, and the erasure applies
-  no retention constraint. Use `pqc_agility::Erasure::request_erasure` and `reinstate`. Until they
-  are removed, the engine's erasure keeps held keys and keys of a subject with an open hold
-  record, and tombstones only the labels it really deleted.
+- Rust: `Engine::set_legal_hold`, `Engine::release_legal_hold`, `Engine::erase_data_subject` and
+  `Engine::reinstate_data_subject`, and their `AsyncEngine` forms, are removed (see Removed). Use
+  the erasure service: `pqc_agility::Erasure::set_legal_hold`, `release_legal_hold`,
+  `request_erasure` and `reinstate`. The enum `ErasureOutcome`, which only the engine's erasure
+  returned, is removed too.
+- **Breaking (Rust):** `Erasure::release_legal_hold` takes a fourth argument, `legal_hold_id:
+  Option<&str>`: `None` releases every open hold of the subject, as before; a hold identifier
+  releases that hold only.
 - Update every service that writes erasure data (the erasure service, and engines that erase)
   together, before the first erasure event of this version is written. An older library writing
   afterwards adds an event without a hash, and `verify_event_chain` (and so the replay) then fails
@@ -107,11 +107,11 @@ What to check when updating:
   hold; without it, every open hold of the subject. `ERASURE_EVENT:v1` includes the hold
   identifier, so the chain covers which hold each event placed or released.
 - `verify_event_chain_with(previous)` (Rust `Erasure`; C library: `verify_event_chain` with
-  `previous_events` and `previous_last_row_hash`): checks the chain against a report kept from an
+  `previous_events` and `previous_last_row_hash`, both or neither, neither null): checks the chain against a report kept from an
   earlier verification. Its last hash must still be the hash of event number `events`, so events
   removed and the head set back to match fail. Verification also fails when a legal hold record
   has no `hold_placed` event for its tenant and data subject, a closed one no `hold_released`
-  event with its releasing actor and reference, or an open one a `hold_released` event (a record
+  event with its releasing actor and reference (compared exactly), or an open one a `hold_released` event (a record
   inserted, closed, re-opened or changed outside the library). Events after the saved position
   can still be removed without trace, and a matching well-formed event appended by someone with
   write access passes until signed checkpoints cover the erasure chain.
@@ -120,10 +120,14 @@ What to check when updating:
   every key erased since the backup, and every key with a tombstone, and sets legal holds again
   from the hold records. Returns the keys deleted and the hold changes.
 
-### Deprecated
+### Removed
 
-- Rust: `Engine::set_legal_hold` and `Engine::release_legal_hold`, and the `AsyncEngine` forms
-  (see What to check).
+- Rust: `Engine::set_legal_hold`, `Engine::release_legal_hold`, `Engine::erase_data_subject`,
+  `Engine::reinstate_data_subject` and their `AsyncEngine` forms, with `subject::ErasureOutcome`.
+  They recorded no erasure event, so their holds and erasures had no history, were not replayed
+  after a restore, and applied no retention constraint. The erasure service (`pqc_agility::Erasure`,
+  and the C library's erasure handle used by every package) does all four with events. The engine
+  no longer records audit events named after them.
 
 ### Changed
 

@@ -197,14 +197,6 @@ fn retention_aware_erasure() {
             Some(&org),
         )
         .unwrap();
-    // The runtime role may not place holds (UPDATE not granted): reported as a missing grant.
-    assert_eq!(
-        engine()
-            .set_legal_hold(Some(&org), &alice, "AML retention")
-            .unwrap_err()
-            .reason(),
-        pqc_agility_core::crypto_core::Reason::StoreRefused
-    );
     svc.set_retention(
         Some(&org),
         &alice,
@@ -1085,12 +1077,43 @@ fn fixes_after_review(
             &[&jack_hold, &by, &reference],
         )
     };
-    set(Some(by), Some("changed reference"));
-    let err = svc.verify_event_chain().unwrap_err().to_string();
-    assert!(err.contains("matching hold_released event"), "{err}");
+    // A changed reference, the same reference in another case, or another releasing actor.
+    let flipped = if reference.to_uppercase() == reference {
+        reference.to_lowercase()
+    } else {
+        reference.to_uppercase()
+    };
+    assert_ne!(flipped, reference);
+    let other_actor = uuid();
+    for (who, what) in [
+        (by, "changed reference"),
+        (by, flipped.as_str()),
+        (other_actor.as_str(), reference),
+    ] {
+        set(Some(who), Some(what));
+        let err = svc.verify_event_chain().unwrap_err().to_string();
+        assert!(
+            err.contains("matching hold_released event"),
+            "{who} {what}: {err}"
+        );
+    }
     set(None, None);
     let err = svc.verify_event_chain().unwrap_err().to_string();
     assert!(err.contains("re-opened"), "{err}");
     set(Some(by), Some(reference));
+    svc.verify_event_chain().unwrap();
+    // A hold record moved to another data subject directly has no event for that subject.
+    let move_to = |subject: &str| {
+        exec(
+            tamper,
+            "UPDATE security_keys.data_subject_legal_holds SET data_subject_id = $2::text::uuid \
+             WHERE legal_hold_id = $1::text::uuid",
+            &[&jack_hold, &subject],
+        )
+    };
+    move_to(&uuid());
+    let err = svc.verify_event_chain().unwrap_err().to_string();
+    assert!(err.contains("without a hold_placed event"), "{err}");
+    move_to(&jack);
     svc.verify_event_chain().unwrap();
 }

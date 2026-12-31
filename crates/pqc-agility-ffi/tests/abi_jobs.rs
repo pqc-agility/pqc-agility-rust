@@ -583,6 +583,22 @@ fn jobs(db: Db, host: &str, port: &str) {
         .unwrap_err()["reason"],
         "invalid_request"
     );
+    // A saved report with a null or missing field is refused, never read as "no report".
+    let chain = h.erasure("verify_event_chain", &json!({})).unwrap();
+    for bad in [
+        json!({"previous_events": null, "previous_last_row_hash": null}),
+        json!({"previous_events": null, "previous_last_row_hash": chain["last_row_hash"]}),
+        json!({"previous_events": chain["events"], "previous_last_row_hash": null}),
+        json!({"previous_events": chain["events"]}),
+    ] {
+        assert_eq!(
+            h.erasure("verify_event_chain", &bad).unwrap_err()["reason"],
+            "invalid_request",
+            "{bad}"
+        );
+    }
+    let same = json!({"previous_events": chain["events"], "previous_last_row_hash": chain["last_row_hash"]});
+    h.erasure("verify_event_chain", &same).unwrap();
 
     // Each handle reports its operations, and handles every one it reports: an empty request
     // gets some answer other than "unknown operation" (usually a missing field).

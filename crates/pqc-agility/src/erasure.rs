@@ -179,7 +179,7 @@ impl Erasure {
     /// Releases the legal hold `legal_hold_id` of a data subject, or every open hold of the
     /// subject when `None`. The keys stay held while another hold is open; otherwise a deferred
     /// erasure runs at the next [`Self::process_due`]. Releasing every hold also releases keys
-    /// held with no hold record (placed by the deprecated `Engine::set_legal_hold`, or before
+    /// held with no hold record (placed before
     /// 0.1.0-beta.14).
     pub fn release_legal_hold(
         &self,

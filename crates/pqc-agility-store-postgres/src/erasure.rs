@@ -499,11 +499,10 @@ impl PgErasureService {
         })
     }
 
-    /// Keys held with no open hold record (held before 0.1.0-beta.14, or by the deprecated
-    /// `Engine::set_legal_hold`) get a record of their own before another hold is placed, with
-    /// the reason, time and actor of their last update and a `hold_placed` event; from then on
-    /// every held key is explained by a record, so releasing one hold by its identifier never
-    /// releases a hold that has none. Called with the chain head locked.
+    /// Keys held with no open hold record (held before 0.1.0-beta.14) get a record of their own
+    /// before another hold is placed, with the reason, time and actor of their last update and a
+    /// `hold_placed` event; from then on every held key is explained by a record, so releasing
+    /// one hold by its identifier never releases a hold that has none. Called with the chain head locked.
     fn record_unrecorded_hold(
         &self,
         tx: &mut Transaction<'_>,
@@ -554,7 +553,7 @@ impl PgErasureService {
     /// `None`; records `hold_released` for each. While another hold stays open, the keys stay
     /// held, with that hold's reason. Otherwise they are released, and a deferred erasure runs at
     /// the next [`Self::process_due`]. Releasing every hold also releases keys held with no hold
-    /// record (placed by the deprecated `Engine::set_legal_hold`, or before 0.1.0-beta.14), with
+    /// record (placed before 0.1.0-beta.14), with
     /// one `hold_released` event that names no hold. A `legal_hold_id` that is not an open hold
     /// of this subject is not found.
     pub fn release_legal_hold(
@@ -1542,7 +1541,8 @@ impl PgErasureService {
         // Every hold record was placed, and every closed one released, through the library: each
         // has its erasure event, for the same tenant and data subject, and a closed one the
         // releasing actor and reference of its event (a record inserted, closed or changed directly
-        // has none); and no open record has a release event (a released hold re-opened).
+        // has none); and no open record has a release event (a released hold re-opened). The
+        // reference is compared byte for byte: the column's collation ignores case and accents.
         let holds = client
             .query_one(
                 &format!(
@@ -1552,7 +1552,7 @@ impl PgErasureService {
                      (SELECT COUNT(*) FROM {k}.data_subject_legal_holds h WHERE h.released_datetime IS NOT NULL \
                      AND NOT EXISTS (SELECT 1 FROM {k}.data_subject_erasure_events e \
                      WHERE e.outcome = 'hold_released' AND e.legal_hold_id = h.legal_hold_id AND e.data_subject_id = h.data_subject_id AND e.org_id IS NOT DISTINCT FROM h.org_id \
-                     AND e.actor_sm_memb_id = h.released_by_sm_memb_id AND e.request_ref = h.release_ref)), \
+                     AND e.actor_sm_memb_id = h.released_by_sm_memb_id AND e.request_ref COLLATE \"C\" = h.release_ref COLLATE \"C\")), \
                      (SELECT COUNT(*) FROM {k}.data_subject_legal_holds h WHERE h.released_datetime IS NULL \
                      AND EXISTS (SELECT 1 FROM {k}.data_subject_erasure_events e \
                      WHERE e.outcome = 'hold_released' AND e.legal_hold_id = h.legal_hold_id))"
