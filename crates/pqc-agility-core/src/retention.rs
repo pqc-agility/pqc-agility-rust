@@ -134,8 +134,8 @@ pub fn check_not_after_today(today: &str, now_epoch_secs: u64) -> Result<(), &'s
     if day > clock_day.saturating_add(1) {
         return Err(
             "today is after the clock's date (UTC, with one day of tolerance): a later day \
-would erase data before its retention ends; pass today's date from the clock (only a test that \
-moves time forward allows a future day, explicitly)",
+would erase data before its retention ends; pass today's date from the clock (a test that \
+moves time forward passes a later date with simulate_future_date)",
         );
     }
     Ok(())
@@ -232,8 +232,8 @@ ignores daylight saving; {hint}"
         match (days_from_civil(today), days_from_civil(zone_today)) {
             (Some(day), Some(now)) if day > now => Err(
                 "today is after today's date in the configured erasure time zone: a later day \
-would erase data before its retention ends; pass today's date (or use process_due_today; only a \
-test that moves time forward allows a future day, explicitly)",
+would erase data before its retention ends; pass today's date (or use process_due_today; a test \
+that moves time forward passes a later date with simulate_future_date)",
             ),
             _ => Ok(()),
         }

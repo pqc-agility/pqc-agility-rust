@@ -153,7 +153,7 @@ impl Erasure {
 
     /// [`Self::request_erasure`] on any day, a future one included: only for tests and
     /// simulations that move time forward, never for real data.
-    pub fn request_erasure_allow_future_day(
+    pub fn request_erasure_simulate_future_date(
         &self,
         org_id: Option<&str>,
         data_subject_id: &str,
@@ -162,7 +162,7 @@ impl Erasure {
         today: &str,
         actor: &ActorContext,
     ) -> ProvisioningResult<ErasureDecision> {
-        both!(self, s => s.request_erasure_allow_future_day(org_id, data_subject_id, key_label, request_ref, today, actor))
+        both!(self, s => s.request_erasure_simulate_future_date(org_id, data_subject_id, key_label, request_ref, today, actor))
     }
 
     /// The scheduled job: erases deferred labels whose retention has ended (at most `limit`
@@ -209,13 +209,13 @@ impl Erasure {
 
     /// [`Self::process_due`] on any day, a future one included: only for tests and simulations
     /// that move time forward, never for real data.
-    pub fn process_due_allow_future_day(
+    pub fn process_due_simulate_future_date(
         &self,
         today: &str,
         limit: u32,
         actor: &ActorContext,
     ) -> ProvisioningResult<Vec<ErasedLabel>> {
-        both!(self, s => s.process_due_allow_future_day(today, limit, actor))
+        both!(self, s => s.process_due_simulate_future_date(today, limit, actor))
     }
 
     /// Cancels a pending request.

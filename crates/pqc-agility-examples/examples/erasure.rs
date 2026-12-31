@@ -139,7 +139,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // `process_due_today` (today's date in `erasure.time_zone`, UTC without one); `process_due`
     // with a date refuses a later day, and this example moves time forward to 2032, so it says so
     // explicitly.
-    let done = erasure.process_due_allow_future_day("2032-01-01", 100, &actor("JOB"))?;
+    let done = erasure.process_due_simulate_future_date("2032-01-01", 100, &actor("JOB"))?;
     let labels: Vec<&str> = done
         .iter()
         .filter(|e| e.data_subject_id == customer)

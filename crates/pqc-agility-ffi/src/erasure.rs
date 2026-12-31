@@ -115,9 +115,9 @@ impl ErasureHandle {
                 json!({ "released": n }).to_string()
             }
             "request_erasure" => {
-                // A future day only on request (tests that move time forward).
-                let request = if bool_field(&req, "allow_future_day", false)? {
-                    Erasure::request_erasure_allow_future_day
+                // A later date only with simulate_future_date (tests that move time forward).
+                let request = if bool_field(&req, "simulate_future_date", false)? {
+                    Erasure::request_erasure_simulate_future_date
                 } else {
                     Erasure::request_erasure
                 };
@@ -140,17 +140,17 @@ impl ErasureHandle {
             }
             "process_due" => {
                 let limit = opt_u32(&req, "limit")?.unwrap_or(100);
-                let allow = bool_field(&req, "allow_future_day", false)?;
+                let allow = bool_field(&req, "simulate_future_date", false)?;
                 // Without `today`: today's date in the configured erasure time zone.
                 let erased = match opt_str(&req, "today")? {
                     None if allow => {
                         return Err(FfiError::request(
-                            "process_due: allow_future_day needs today (the day to process)",
+                            "process_due: simulate_future_date needs today (the day to process)",
                         ));
                     }
                     None => e.process_due_today(limit, &actor(&req)?)?,
                     Some(today) if allow => {
-                        e.process_due_allow_future_day(today, limit, &actor(&req)?)?
+                        e.process_due_simulate_future_date(today, limit, &actor(&req)?)?
                     }
                     Some(today) => e.process_due(today, limit, &actor(&req)?)?,
                 };

@@ -52,8 +52,8 @@ says what to check when you update.
 - An erasure on a future day is refused: `request_erasure` and `process_due` (the stores' and
   `Erasure`'s) refuse a `today` more than one day after the clock's UTC date with
   `invalid_request`, as it would erase data before its retention ends. Tests and simulations that
-  move time forward call `request_erasure_allow_future_day` and `process_due_allow_future_day`;
-  C library: `allow_future_day: true` on `request_erasure` and `process_due`.
+  move time forward call `request_erasure_simulate_future_date` and `process_due_simulate_future_date`;
+  C library: `simulate_future_date: true` on `request_erasure` and `process_due`.
 - Checking the erasure chain against checkpoints with none to check is refused:
   `verify_event_chain_with_checkpoints` with an empty list, and C `verify_event_chain` whose
   `checkpoints`/`include_stored` end with none, answer `invalid_request`, so a missing set of

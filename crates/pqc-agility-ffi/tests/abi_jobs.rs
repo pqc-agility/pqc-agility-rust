@@ -604,13 +604,13 @@ fn jobs(db: Db, host: &str, port: &str) {
     assert_eq!(
         h.erasure(
             "process_due",
-            &json!({"today": "2032-01-01", "actor": operator, "allow_future_day": "yes"}),
+            &json!({"today": "2032-01-01", "actor": operator, "simulate_future_date": "yes"}),
         )
         .unwrap_err()["reason"],
         "invalid_request"
     );
     // Today's date in the erasure time zone (none configured: the UTC date), and the daily job
-    // without a date; allow_future_day without a day is refused.
+    // without a date; simulate_future_date without a day is refused.
     let today = h.erasure("today", &json!({})).unwrap();
     assert_eq!(
         today,
@@ -623,7 +623,7 @@ fn jobs(db: Db, host: &str, port: &str) {
     assert_eq!(
         h.erasure(
             "process_due",
-            &json!({"actor": operator, "allow_future_day": true})
+            &json!({"actor": operator, "simulate_future_date": true})
         )
         .unwrap_err()["reason"],
         "invalid_request"
@@ -670,7 +670,7 @@ fn jobs(db: Db, host: &str, port: &str) {
         .erasure(
             "process_due",
             &json!({"today": "2032-01-01", "limit": 1000, "actor": operator,
-                    "allow_future_day": true}),
+                    "simulate_future_date": true}),
         )
         .unwrap();
     assert!(

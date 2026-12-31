@@ -558,12 +558,12 @@ pub mod operations {
                 "key_label",
                 "request_ref",
                 "today",
-                "allow_future_day",
+                "simulate_future_date",
             ],
         ),
         (
             "process_due",
-            &["actor", "today", "limit", "allow_future_day"],
+            &["actor", "today", "limit", "simulate_future_date"],
         ),
         ("cancel_request", &["actor", "request_id", "reason"]),
         (

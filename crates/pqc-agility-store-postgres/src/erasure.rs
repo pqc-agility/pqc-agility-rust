@@ -719,7 +719,7 @@ impl PgErasureService {
     ///
     /// `today` is today's date from the clock, in the configured erasure time zone (UTC without one): a
     /// later day is refused (without a zone, a day more than one day after the clock's UTC date) (`invalid_request`), as it would erase data before its retention ends
-    /// ([`Self::request_erasure_allow_future_day`] for tests).
+    /// ([`Self::request_erasure_simulate_future_date`] for tests).
     pub fn request_erasure(
         &self,
         org_id: Option<&str>,
@@ -730,7 +730,7 @@ impl PgErasureService {
         actor: &ActorContext,
     ) -> ProvisioningResult<ErasureDecision> {
         self.check_today(today)?;
-        self.request_erasure_allow_future_day(
+        self.request_erasure_simulate_future_date(
             org_id,
             data_subject_id,
             key_label,
@@ -742,7 +742,7 @@ impl PgErasureService {
 
     /// [`Self::request_erasure`] on any day, a future one included: only for tests and simulations that
     /// move time forward, never for real data.
-    pub fn request_erasure_allow_future_day(
+    pub fn request_erasure_simulate_future_date(
         &self,
         org_id: Option<&str>,
         data_subject_id: &str,
@@ -858,7 +858,7 @@ impl PgErasureService {
     ///
     /// `today` is today's date from the clock, in the configured erasure time zone (UTC without one): a
     /// later day is refused (without a zone, a day more than one day after the clock's UTC date) (`invalid_request`), as it would erase data before its retention ends
-    /// ([`Self::process_due_allow_future_day`] for tests).
+    /// ([`Self::process_due_simulate_future_date`] for tests).
     pub fn process_due(
         &self,
         today: &str,
@@ -866,7 +866,7 @@ impl PgErasureService {
         actor: &ActorContext,
     ) -> ProvisioningResult<Vec<ErasedLabel>> {
         self.check_today(today)?;
-        self.process_due_allow_future_day(today, limit, actor)
+        self.process_due_simulate_future_date(today, limit, actor)
     }
 
     /// [`Self::process_due`] for today's date in the configured erasure time zone (UTC without one):
@@ -876,12 +876,12 @@ impl PgErasureService {
         limit: u32,
         actor: &ActorContext,
     ) -> ProvisioningResult<Vec<ErasedLabel>> {
-        self.process_due_allow_future_day(&self.today(), limit, actor)
+        self.process_due_simulate_future_date(&self.today(), limit, actor)
     }
 
     /// [`Self::process_due`] on any day, a future one included: only for tests and simulations that
     /// move time forward, never for real data.
-    pub fn process_due_allow_future_day(
+    pub fn process_due_simulate_future_date(
         &self,
         today: &str,
         limit: u32,
