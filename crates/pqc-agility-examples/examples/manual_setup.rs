@@ -7,7 +7,6 @@
 
 use std::error::Error;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::FieldContext;
@@ -16,6 +15,7 @@ use pqc_agility_core::provisioning::{
     ActorContext, AssignmentSubject, FieldPolicySpec, KeyVersionRequest, ProvisioningConfig,
 };
 use pqc_agility_core::storage::StoredValue;
+use pqc_agility_core::time::UtcMicros;
 use pqc_agility_provider_aws_lc::AwsLcProvider;
 use pqc_agility_store_postgres::dev::{DevSecretStore, DevSecretWriter};
 use pqc_agility_store_postgres::provisioning::PgProvisioning;
@@ -34,7 +34,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         vec![Arc::new(AwsLcProvider::new()?)],
         false,
     ));
-    let new_id = || chain.new_uuid_v7(now_ms()).ok_or("no identifier");
+    let new_id = || {
+        chain
+            .new_uuid_v7(UtcMicros::now().uuid_ms())
+            .ok_or("no identifier")
+    };
     let org = new_id()?; // the tenant
     let person = new_id()?; // who makes the changes, for the audit log
     let actor = ActorContext {
@@ -136,7 +140,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "INSERT INTO app_service_example.customers_example (customer_id, org_id, display_name, \
          email, email_ds, email_bi, key_label, key_version, created_datetime, \
          created_datetime_epoch) VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, \
-         to_timestamp($9::bigint / 1000.0) AT TIME ZONE 'UTC', $9)",
+         TIMESTAMP 'epoch' + $9::bigint * INTERVAL '1 microsecond', $9)",
         &[
             &customer,
             &org,
@@ -146,7 +150,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &stored.blind_index,
             &stored.binding.key_label,
             &i64::from(stored.binding.key_version),
-            &i64::try_from(now_ms())?,
+            &UtcMicros::now().epoch_us_i64(),
         ],
     )?;
 
@@ -226,10 +230,4 @@ fn dev_writer(
         chain.clone(),
         DEV_SECRETS,
     )?))
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }

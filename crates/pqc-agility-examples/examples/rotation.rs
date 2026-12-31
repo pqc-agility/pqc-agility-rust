@@ -102,7 +102,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "INSERT INTO app_service_example.customers_example (customer_id, org_id, \
              display_name, email, email_ds, email_bi, key_label, key_version, created_datetime, \
              created_datetime_epoch) VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, \
-             $8, now() AT TIME ZONE 'UTC', CAST(EXTRACT(EPOCH FROM now()) * 1000 AS bigint))",
+             $8, now() AT TIME ZONE 'UTC', CAST(EXTRACT(EPOCH FROM now()) * 1000000 AS bigint))",
             &[
                 &customer,
                 &org,
