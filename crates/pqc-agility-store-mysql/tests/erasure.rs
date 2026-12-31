@@ -561,7 +561,7 @@ fn retention_aware_erasure() {
         )
         .unwrap()
         .unwrap();
-    let since = now_ms();
+    let since = pqc_agility_core::time::UtcMicros::now().epoch_us();
     svc.request_erasure_simulate_future_date(
         Some(&org),
         &dave,
@@ -665,9 +665,12 @@ fn retention_aware_erasure() {
         )
         .unwrap();
     assert!(
-        svc.replay_erasure_events(now_ms(), &actor("RESTORE-2"))
-            .unwrap()
-            .keys_deleted
+        svc.replay_erasure_events(
+            pqc_agility_core::time::UtcMicros::now().epoch_us(),
+            &actor("RESTORE-2")
+        )
+        .unwrap()
+        .keys_deleted
             >= 1
     );
     assert_eq!(
@@ -1035,7 +1038,13 @@ fn fixes_after_review(
     );
 
     // L2: `since` must be milliseconds and not in the future.
-    for bad in [1_700_000_000, now_ms().saturating_add(3_600_000)] {
+    // Milliseconds (as before 0.2.0) and a later time are refused.
+    for bad in [
+        1_766_016_000_000,
+        pqc_agility_core::time::UtcMicros::now()
+            .epoch_us()
+            .saturating_add(3_600_000_000),
+    ] {
         let err = svc
             .replay_erasure_events(bad, &actor("RESTORE-3"))
             .unwrap_err();
@@ -1046,7 +1055,7 @@ fn fixes_after_review(
     }
     // L2: a key created after its label was erased and reinstated is kept by the replay.
     let ivy = uuid();
-    let since = now_ms();
+    let since = pqc_agility_core::time::UtcMicros::now().epoch_us();
     new_key(&ivy, "kyc-pii");
     let first = svc
         .request_erasure_simulate_future_date(
@@ -1340,7 +1349,7 @@ fn erasure_checkpoints(svc: &MySqlErasureService, tamper: &MySqlPool) {
     // and rebuilds its hash and the head:
     // the hash chain alone verifies, the checkpoint does not.
     let last = cp.last_audit_event_id.clone().unwrap();
-    let rebuild = |epoch_ms: Option<u64>| -> u64 {
+    let rebuild = |epoch_us: Option<u64>| -> u64 {
         type Row = (
             Option<String>,
             String,
@@ -1362,7 +1371,7 @@ fn erasure_checkpoints(svc: &MySqlErasureService, tamper: &MySqlPool) {
             )
             .unwrap()
             .unwrap();
-        let epoch = epoch_ms.unwrap_or(r.7);
+        let epoch = epoch_us.unwrap_or(r.7);
         let hash = ErasureEvent {
             erasure_event_id: &last,
             org_id: r.0.as_deref(),

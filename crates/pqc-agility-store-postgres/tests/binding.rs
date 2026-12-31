@@ -336,18 +336,15 @@ fn storage_binding_adapters() {
             (c, v, ty)
         })
         .collect();
-    let ms = now_ms();
+    let now = pqc_agility_core::time::UtcMicros::now();
+    let epoch_us = now.epoch_us();
     for (c, v, ty) in [
         ("customer_id", customer.clone(), "uuid"),
         ("org_id", org.clone(), "uuid"),
         ("data_subject_id", alice.clone(), "uuid"),
         ("display_name", "Carol".to_owned(), "text"),
-        (
-            "created_datetime",
-            "2026-12-20 10:00:00.000000".to_owned(),
-            "timestamp",
-        ),
-        ("created_datetime_epoch", ms.to_string(), "bigint"),
+        ("created_datetime", now.datetime(), "timestamp"),
+        ("created_datetime_epoch", epoch_us.to_string(), "bigint"),
     ] {
         cols.push((c.to_owned(), Some(v), ty.to_owned()));
     }

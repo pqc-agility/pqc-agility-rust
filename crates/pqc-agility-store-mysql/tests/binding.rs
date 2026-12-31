@@ -330,17 +330,15 @@ fn storage_binding_adapters() {
         )
         .unwrap();
     let mut cols: Vec<(String, Value)> = inline.columns(&e_ctx, &email).unwrap();
-    let ms = now_ms();
+    let now = pqc_agility_core::time::UtcMicros::now();
+    let epoch_us = now.epoch_us();
     cols.extend([
         ("customer_id".to_owned(), Value::from(customer.as_str())),
         ("org_id".to_owned(), Value::from(org.as_str())),
         ("data_subject_id".to_owned(), Value::from(alice.as_str())),
         ("display_name".to_owned(), Value::from("Carol")),
-        (
-            "created_datetime".to_owned(),
-            Value::from("2026-12-20 10:00:00.000000"),
-        ),
-        ("created_datetime_epoch".to_owned(), Value::from(ms)),
+        ("created_datetime".to_owned(), Value::from(now.datetime())),
+        ("created_datetime_epoch".to_owned(), Value::from(epoch_us)),
     ]);
     let names = cols
         .iter()
