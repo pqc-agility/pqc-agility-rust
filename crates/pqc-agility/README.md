@@ -31,8 +31,9 @@ without rewriting applications or data.
 * Rust workspace and the list of crates:
   <https://github.com/pqc-agility/pqc-agility-rust>
 
-**Status:** a pre-release for evaluation. Interfaces and byte formats may change before 1.0; do
-not protect production data with it yet.
+**Status:** a pre-release for evaluation. APIs may change before 1.0;
+byte formats stay readable ([stability and versioning](https://github.com/pqc-agility/spec/blob/main/docs/stability-and-versioning.md)). Do not
+protect production data with it yet.
 
 Security issues: report privately through
 <https://github.com/pqc-agility/pqc-agility-rust/security>.

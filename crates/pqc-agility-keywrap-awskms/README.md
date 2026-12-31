@@ -13,8 +13,9 @@ without rewriting applications or data.
   <https://github.com/pqc-agility/pqc-agility-rust>
 * Python package: <https://github.com/pqc-agility/pqc-agility-python>
 
-**Status:** `0.1.0-beta.13`, a pre-release for evaluation. Interfaces and byte formats may change before
-1.0; do not protect production data with it yet.
+**Status:** `0.1.0-beta.14`, a pre-release for evaluation. APIs may change before 1.0;
+byte formats stay readable ([stability and versioning](https://github.com/pqc-agility/spec/blob/main/docs/stability-and-versioning.md)). Do not
+protect production data with it yet.
 
 Security issues: report privately through
 <https://github.com/pqc-agility/pqc-agility-rust/security>.

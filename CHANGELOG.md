@@ -7,6 +7,14 @@ says what to check when you update.
 
 ## [Unreleased]
 
+## [0.1.0-beta.14] - 2026-12-31
+
+Users of 0.1.0-beta.13 and earlier should upgrade. This release fixes legal hold weaknesses: with
+two holds on one data subject, releasing one lifted both, so a scheduled erasure could run under
+the other; and a hold placed after a backup was lost when that backup was restored. Fixes go
+into new releases only (see the specification's
+[stability and versioning](https://github.com/pqc-agility/spec/blob/main/docs/stability-and-versioning.md)).
+
 What to check when updating:
 
 - Run the schema upgrade `upgrades/2026-12-hold-placed.sql` (MySQL, MariaDB or PostgreSQL) before
@@ -153,9 +161,9 @@ What to check when updating:
   `last_erasure_event_id` in the result is that event's.
 - `set_retention`, `record_trigger` and `release_retention` lock the erasure chain head first,
   like the other erasure operations.
-- MySQL and MariaDB: deleting a data subject's keys (the deprecated engine erasure) reads the
-  open hold records with a shared lock before it locks the key rows, so it cannot deadlock with
-  placing a hold. The engine erasure decides which labels to tombstone by label, not by count.
+- MySQL and MariaDB: deleting a data subject's keys (`DataSubjectKeyRepository::delete`) reads
+  the open hold records with a shared lock before it locks the key rows, so it cannot deadlock
+  with placing a hold.
 - `cancel_request` and `reinstate` lock the erasure chain head first, as the other erasure
   transactions do.
 - Error messages: an engine that cannot read the database at open reports the database's own
@@ -176,7 +184,7 @@ What to check when updating:
 - The legal hold transactions lock the erasure event chain head before the subject keys, as
   every other erasure transaction does, so two of them can no longer deadlock.
 - `replay_erasure_events` also deletes every subject key that still has a tombstone (one not
-  reinstated). Before, a key erased through `Engine::erase_data_subject`, which writes a tombstone
+  reinstated). Before, a key erased through the former `Engine::erase_data_subject`, which wrote a tombstone
   but no erasure event, came back with a restore and stayed.
 
 ## [0.1.0-beta.13] - 2026-12-30
@@ -455,7 +463,8 @@ listed here, with that fixed.
 
 First public beta.
 
-[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.13...HEAD
+[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.14...HEAD
+[0.1.0-beta.14]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.13...v0.1.0-beta.14
 [0.1.0-beta.13]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.12...v0.1.0-beta.13
 [0.1.0-beta.12]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.11...v0.1.0-beta.12
 [0.1.0-beta.11]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.9...v0.1.0-beta.11
