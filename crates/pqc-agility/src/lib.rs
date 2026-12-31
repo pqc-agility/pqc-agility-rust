@@ -652,6 +652,9 @@ struct Deployment {
     /// `erasure.time_zone`: the IANA zone in which erasure dates are reckoned (none: UTC, with one
     /// day of tolerance in the future-day refusal).
     erasure_time_zone: Option<pqc_agility_core::retention::ErasureTimeZone>,
+    /// `erasure.allow_simulated_dates`: allows erasure as of a later date (tests only; off by
+    /// default).
+    erasure_allow_simulated_dates: bool,
     provisioning: Value,
     /// The language and runtime of the part, for the provider inventory (set by each language
     /// package; `Rust` otherwise).
@@ -993,7 +996,9 @@ impl Deployment {
         let audit_checkpoints = c.get("audit_checkpoints").cloned().unwrap_or(Value::Null);
         AuditCheckpoints::check(&audit_checkpoints)?;
         let erasure = c.get("erasure").cloned().unwrap_or(Value::Null);
-        only_keys(&erasure, "erasure", &["time_zone"])?;
+        only_keys(&erasure, "erasure", &["time_zone", "allow_simulated_dates"])?;
+        let erasure_allow_simulated_dates =
+            cfg(bool_field(&erasure, "allow_simulated_dates", false))?;
         let erasure_time_zone = cfg(opt_str(&erasure, "time_zone"))?
             .map(|name| {
                 pqc_agility_core::retention::ErasureTimeZone::parse(name)
@@ -1034,6 +1039,7 @@ impl Deployment {
             accept_v1_subject_values,
             audit_checkpoints,
             erasure_time_zone,
+            erasure_allow_simulated_dates,
             provisioning,
             language_runtime,
             connections: std::cell::RefCell::new(Vec::new()),

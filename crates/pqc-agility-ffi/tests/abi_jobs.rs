@@ -666,13 +666,29 @@ fn jobs(db: Db, host: &str, port: &str) {
             "{zone}: {e}"
         );
     }
-    let due = h
-        .erasure(
-            "process_due",
-            &json!({"today": "2032-01-01", "limit": 1000, "actor": operator,
-                    "simulate_future_date": true}),
-        )
-        .unwrap();
+    // A simulated date only where erasure.allow_simulated_dates is true (tests only).
+    let simulated = json!({"today": "2032-01-01", "limit": 1000, "actor": operator,
+                           "simulate_future_date": true});
+    let e = h.erasure("process_due", &simulated).unwrap_err();
+    assert!(
+        e["reason"] == "invalid_request"
+            && e["message"]
+                .as_str()
+                .unwrap()
+                .contains("erasure.allow_simulated_dates"),
+        "{e}"
+    );
+    let mut bad = erasure_config.clone();
+    bad["erasure"] = json!({"allow_simulated_dates": "true"});
+    assert!(
+        open_err(pqca_erasure_open as Open, &bad).contains("erasure.allow_simulated_dates"),
+        "a string is not a boolean"
+    );
+    let mut allowed = erasure_config.clone();
+    allowed["erasure"] = json!({"allow_simulated_dates": true});
+    let sim = open(pqca_erasure_open as Open, &allowed);
+    let due = call(pqca_erasure_call, sim, "process_due", &simulated).unwrap();
+    pqca_erasure_close(sim);
     assert!(
         due["erased"]
             .as_array()

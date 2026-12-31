@@ -163,7 +163,9 @@ fn retention_aware_erasure() {
         "security_subject_keys",
         chain.clone(),
     )
-    .unwrap();
+    .unwrap()
+    // These tests move time forward (retention ends, holds); production never sets this.
+    .with_simulated_dates(true);
     let today = "2026-12-20";
 
     // ---- Alice: marketing erasable now; KYC kept for AML and until the loan is settled + 7 years.
@@ -803,7 +805,29 @@ fn today_guards(svc: &MySqlErasureService, fresh: impl Fn() -> MySqlErasureServi
     );
     zoned.process_due(&today, 1, &actor("JOB")).unwrap();
     zoned.process_due_today(1, &actor("JOB")).unwrap();
-    zoned
+    // A simulated date is refused unless erasure.allow_simulated_dates allowed it.
+    refused(
+        zoned
+            .process_due_simulate_future_date(&add_days(&today, 1).unwrap(), 1, &actor("JOB"))
+            .map(|_| ()),
+        "erasure.allow_simulated_dates",
+    );
+    refused(
+        zoned
+            .request_erasure_simulate_future_date(
+                None,
+                &uuid(),
+                None,
+                "DSR-FUTURE",
+                &add_days(&today, 1).unwrap(),
+                &actor("DSR"),
+            )
+            .map(|_| ()),
+        "erasure.allow_simulated_dates",
+    );
+    fresh()
+        .with_time_zone(zone)
+        .with_simulated_dates(true)
         .process_due_simulate_future_date(&add_days(&today, 1).unwrap(), 1, &actor("JOB"))
         .unwrap();
 }

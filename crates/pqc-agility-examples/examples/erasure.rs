@@ -100,7 +100,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         "security_keys",
         "security_subject_keys",
         CryptoSettings::parse(&config)?.chain()?,
-    )?;
+    )?
+    // This example moves time forward to 2032 below; a real deployment leaves this off
+    // (configuration erasure.allow_simulated_dates).
+    .with_simulated_dates(true);
     erasure.set_retention(
         Some(&org),
         &customer,
@@ -137,8 +140,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // The scheduled job, run on the first day after the retention ends, erases the rest and
     // reports the labels, so the application can clear their blind indexes. A real job calls
     // `process_due_today` (today's date in `erasure.time_zone`, UTC without one); `process_due`
-    // with a date refuses a later day, and this example moves time forward to 2032, so it says so
-    // explicitly.
+    // with a date refuses a later day, and this example moves time forward to 2032, which only a
+    // service with simulated dates allowed accepts.
     let done = erasure.process_due_simulate_future_date("2032-01-01", 100, &actor("JOB"))?;
     let labels: Vec<&str> = done
         .iter()

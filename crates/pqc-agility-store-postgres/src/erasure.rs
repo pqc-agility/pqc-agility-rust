@@ -75,6 +75,7 @@ pub struct PgErasureService {
     s: String,
     chain: Arc<ProviderChain>,
     time_zone: Option<ErasureTimeZone>,
+    allow_simulated_dates: bool,
 }
 
 impl std::fmt::Debug for PgErasureService {
@@ -98,7 +99,29 @@ impl PgErasureService {
             s: ident(subject_schema)?.to_owned(),
             chain,
             time_zone: None,
+            allow_simulated_dates: false,
         })
+    }
+
+    /// Allows the `*_simulate_future_date` methods (configuration `erasure.allow_simulated_dates`):
+    /// only for tests and simulations that move time forward. Off by default.
+    #[must_use]
+    pub fn with_simulated_dates(mut self, allow: bool) -> Self {
+        self.allow_simulated_dates = allow;
+        self
+    }
+
+    /// Refuses a simulated date unless [`Self::with_simulated_dates`] allowed it (configuration
+    /// `erasure.allow_simulated_dates`, off by default).
+    fn check_simulation(&self) -> ProvisioningResult<()> {
+        if self.allow_simulated_dates {
+            Ok(())
+        } else {
+            Err(ProvisioningError::Invalid(
+                "simulate_future_date is refused: erasure.allow_simulated_dates is not set (set it to \
+true only for tests and simulations that move time forward, never for real data)",
+            ))
+        }
     }
 
     /// Reckons erasure dates in `time_zone` (an IANA name, see [`ErasureTimeZone::parse`]): [`Self::today`]
@@ -730,7 +753,7 @@ impl PgErasureService {
         actor: &ActorContext,
     ) -> ProvisioningResult<ErasureDecision> {
         self.check_today(today)?;
-        self.request_erasure_simulate_future_date(
+        self.request_erasure_on(
             org_id,
             data_subject_id,
             key_label,
@@ -741,8 +764,30 @@ impl PgErasureService {
     }
 
     /// [`Self::request_erasure`] on any day, a future one included: only for tests and simulations that
-    /// move time forward, never for real data.
+    /// move time forward, never for real data. Refused unless [`Self::with_simulated_dates`]
+    /// allowed it.
     pub fn request_erasure_simulate_future_date(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: Option<&str>,
+        request_ref: &str,
+        today: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<ErasureDecision> {
+        self.check_simulation()?;
+        self.request_erasure_on(
+            org_id,
+            data_subject_id,
+            key_label,
+            request_ref,
+            today,
+            actor,
+        )
+    }
+
+    /// The erasure request on `today`, after the caller checked the day.
+    fn request_erasure_on(
         &self,
         org_id: Option<&str>,
         data_subject_id: &str,
@@ -866,7 +911,7 @@ impl PgErasureService {
         actor: &ActorContext,
     ) -> ProvisioningResult<Vec<ErasedLabel>> {
         self.check_today(today)?;
-        self.process_due_simulate_future_date(today, limit, actor)
+        self.process_due_on(today, limit, actor)
     }
 
     /// [`Self::process_due`] for today's date in the configured erasure time zone (UTC without one):
@@ -876,12 +921,24 @@ impl PgErasureService {
         limit: u32,
         actor: &ActorContext,
     ) -> ProvisioningResult<Vec<ErasedLabel>> {
-        self.process_due_simulate_future_date(&self.today(), limit, actor)
+        self.process_due_on(&self.today(), limit, actor)
     }
 
     /// [`Self::process_due`] on any day, a future one included: only for tests and simulations that
-    /// move time forward, never for real data.
+    /// move time forward, never for real data. Refused unless [`Self::with_simulated_dates`]
+    /// allowed it.
     pub fn process_due_simulate_future_date(
+        &self,
+        today: &str,
+        limit: u32,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<Vec<ErasedLabel>> {
+        self.check_simulation()?;
+        self.process_due_on(today, limit, actor)
+    }
+
+    /// The due erasures on `today`, after the caller checked the day.
+    fn process_due_on(
         &self,
         today: &str,
         limit: u32,

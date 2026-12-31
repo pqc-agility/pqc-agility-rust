@@ -68,7 +68,8 @@ impl Erasure {
         let erasure = match d.erasure_time_zone.clone() {
             Some(zone) => erasure.with_time_zone(zone),
             None => erasure,
-        };
+        }
+        .with_simulated_dates(d.erasure_allow_simulated_dates);
         d.warn_tls12("erasure");
         Ok(erasure)
     }
@@ -198,6 +199,13 @@ impl Erasure {
     /// The configured erasure time zone (`erasure.time_zone`), if any.
     pub fn time_zone(&self) -> Option<&str> {
         both!(self, s => s.time_zone().map(|z| z.name()))
+    }
+
+    fn with_simulated_dates(self, allow: bool) -> Self {
+        match self {
+            Self::Postgres(s) => Self::Postgres(s.with_simulated_dates(allow)),
+            Self::MySql(s) => Self::MySql(s.with_simulated_dates(allow)),
+        }
     }
 
     fn with_time_zone(self, zone: pqc_agility_core::retention::ErasureTimeZone) -> Self {
