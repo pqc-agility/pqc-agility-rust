@@ -1637,3 +1637,44 @@ fn two_engines_see_each_change_at_their_next_operation() {
         None
     );
 }
+
+/// Every audit event's `event_datetime` and `event_datetime_epoch` record the same instant to the
+/// microsecond (one clock reading, `timestamp(6)` kept exactly: no rounding).
+#[test]
+fn datetime_and_epoch_agree_to_the_microsecond() {
+    let _g = serial();
+    let e = require_env!();
+    let p = e.dev();
+    for _ in 0..5 {
+        p.register_counterparty(Some(&uuid()), &uuid(), "Clock Bank", &actor())
+            .unwrap();
+    }
+    let tamper = config(&e.host, e.port, "pqca_tamper", "tamper-test-only")
+        .pool()
+        .unwrap();
+    let mut conn = tamper.get().unwrap();
+    let rows: Vec<(String, i64)> = conn
+        .client()
+        .unwrap()
+        .query(
+            "SELECT to_char(event_datetime, 'YYYY-MM-DD HH24:MI:SS.US'), event_datetime_epoch \
+             FROM security_keys.key_lifecycle_audit_log ORDER BY event_datetime_epoch DESC LIMIT 50",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert!(rows.len() >= 5);
+    for (datetime, epoch) in &rows {
+        assert_eq!(
+            &pqc_agility_core::time::UtcMicros::from_epoch_us(u64::try_from(*epoch).unwrap())
+                .datetime(),
+            datetime
+        );
+    }
+    assert!(
+        rows.iter().any(|(_, epoch)| epoch % 1000 != 0),
+        "every epoch a whole millisecond: {rows:?}"
+    );
+}
