@@ -16,12 +16,18 @@
 //! The application clears the subject's blind indexes in its own stores and erases its own
 //! mapping data (e.g., email to identifier).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use mysql::prelude::Queryable;
 use mysql::{Transaction, TxOpts};
 use pqc_agility_core::audit::{ErasureEvent, GENESIS};
 use pqc_agility_core::chain::ProviderChain;
+use pqc_agility_core::checkpoint::{
+    AuditCheckpoint, CheckpointHead, CheckpointSigner, CheckpointWalk, sign_checkpoint_for,
+};
 use pqc_agility_core::engine::StoreError;
 use pqc_agility_core::erasure::{
     ERASURE_CHAIN, UNKNOWN_SUBJECT, check_optional_label, check_ref, check_replay_since,
@@ -1390,7 +1396,7 @@ impl MySqlErasureService {
     /// and `events` with a copy kept outside the database. The head's last event identifier
     /// must be the last event the walk reaches, and the whole check reads one snapshot.
     pub fn verify_event_chain(&self) -> ProvisioningResult<EventChainReport> {
-        self.verify(None)
+        self.verify(None, &[], &HashMap::new())
     }
 
     /// [`Self::verify_event_chain`], and also checks the chain against a report saved from an
@@ -1402,12 +1408,149 @@ impl MySqlErasureService {
         &self,
         previous: &EventChainReport,
     ) -> ProvisioningResult<EventChainReport> {
-        self.verify(Some(previous))
+        self.verify(Some(previous), &[], &HashMap::new())
     }
 
-    fn verify(&self, previous: Option<&EventChainReport>) -> ProvisioningResult<EventChainReport> {
+    /// [`Self::verify_event_chain`] (or [`Self::verify_event_chain_with`] when `previous` is
+    /// given), and checks the chain against signed checkpoints (`AUDIT_CHECKPOINT:v1` with
+    /// chain name `data_subject_erasure_events`, contracts Section 4.5): each signature under the
+    /// trusted public key of its signer (from configuration, never from the database), and that
+    /// the chain after each checkpoint's event count ends at its hash and event. A rebuilt chain,
+    /// removed events, a checkpoint of another chain, or one past the end of the chain fail.
+    pub fn verify_event_chain_with_checkpoints(
+        &self,
+        previous: Option<&EventChainReport>,
+        checkpoints: &[AuditCheckpoint],
+        trusted_keys: &HashMap<String, Vec<u8>>,
+    ) -> ProvisioningResult<EventChainReport> {
+        self.verify(previous, checkpoints, trusted_keys)
+    }
+
+    /// Writes a signed checkpoint of the erasure event chain (erasure operator role; contracts
+    /// Section 4.5). The head is read under the chain lock, so the count, hash, and last event
+    /// belong together; no erasure event is appended. Copy the result (`to_json`) outside the
+    /// database. On a chain with no event yet this creates the chain head, as the first event
+    /// would.
+    pub fn write_checkpoint(
+        &self,
+        signer: &dyn CheckpointSigner,
+    ) -> ProvisioningResult<AuditCheckpoint> {
+        let k = &self.k;
+        let checkpoint_id = self.uuid()?;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut tx = self.begin(&mut conn)?;
+        let last_row_hash = self.lock_chain(&mut tx)?;
+        let last: Option<Option<String>> = tx
+            .exec_first(
+                format!(
+                    "SELECT last_erasure_event_id FROM {k}.data_subject_erasure_chain_head WHERE chain_name = ?"
+                ),
+                (ERASURE_CHAIN,),
+            )
+            .map_err(dbe)?;
+        let count: Option<u64> = tx
+            .exec_first(
+                format!("SELECT COUNT(row_hash) FROM {k}.data_subject_erasure_events"),
+                (),
+            )
+            .map_err(dbe)?;
+        let now_ms = time::now_ms();
+        let cp = sign_checkpoint_for(
+            ERASURE_CHAIN,
+            signer,
+            CheckpointHead {
+                checkpoint_id,
+                event_count: count
+                    .ok_or(ProvisioningError::Store(StoreError::data("event count")))?,
+                last_row_hash,
+                last_audit_event_id: last.flatten(),
+                created_epoch_ms: now_ms,
+            },
+        )?;
+        tx.exec_drop(
+            format!(
+                "INSERT INTO {k}.data_subject_erasure_checkpoints (checkpoint_id, chain_name, event_count, \
+                 last_row_hash, last_erasure_event_id, created_epoch_ms, signature_algorithm, signer_key_id, \
+                 signature, created_datetime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
+            Vec::<mysql::Value>::from([
+                cp.checkpoint_id.clone().into(),
+                cp.chain_name.clone().into(),
+                cp.event_count.into(),
+                hex(&cp.last_row_hash).into(),
+                cp.last_audit_event_id.clone().into(),
+                cp.created_epoch_ms.into(),
+                cp.signature_algorithm.clone().into(),
+                cp.signer_key_id.clone().into(),
+                STANDARD.encode(&cp.signature).into(),
+                time::datetime(now_ms).into(),
+            ]),
+        )
+        .map_err(dbe)?;
+        tx.commit().map_err(dbe)?;
+        Ok(cp)
+    }
+
+    /// The checkpoints stored in `data_subject_erasure_checkpoints`, oldest first. Verify
+    /// against the external copies too: a row can be deleted by someone with database write
+    /// access.
+    pub fn checkpoints(&self) -> ProvisioningResult<Vec<AuditCheckpoint>> {
+        type Row = (
+            String,
+            String,
+            u64,
+            String,
+            Option<String>,
+            u64,
+            String,
+            String,
+            String,
+        );
+        let k = &self.k;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let rows: Vec<Row> = conn
+            .exec(
+                format!(
+                    "SELECT checkpoint_id, chain_name, event_count, last_row_hash, last_erasure_event_id, \
+                     created_epoch_ms, signature_algorithm, signer_key_id, signature \
+                     FROM {k}.data_subject_erasure_checkpoints WHERE chain_name = ? \
+                     ORDER BY event_count, created_epoch_ms"
+                ),
+                (ERASURE_CHAIN,),
+            )
+            .map_err(dbe)?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(AuditCheckpoint {
+                    checkpoint_id: r.0,
+                    chain_name: r.1,
+                    event_count: r.2,
+                    last_row_hash: unhex32(&r.3)?,
+                    last_audit_event_id: r.4,
+                    created_epoch_ms: r.5,
+                    signature_algorithm: r.6,
+                    signer_key_id: r.7,
+                    signature: STANDARD.decode(&r.8).map_err(|_| {
+                        ProvisioningError::Store(StoreError::data("checkpoint signature"))
+                    })?,
+                })
+            })
+            .collect()
+    }
+
+    fn verify(
+        &self,
+        previous: Option<&EventChainReport>,
+        checkpoints: &[AuditCheckpoint],
+        trusted_keys: &HashMap<String, Vec<u8>>,
+    ) -> ProvisioningResult<EventChainReport> {
         let saved = saved_position(previous)?;
         let tampered = |m: String| ProvisioningError::Store(StoreError::data(m));
+        // Every signature is checked before the walk; each checkpoint is then compared with the
+        // chain at its event count.
+        let mut walk =
+            CheckpointWalk::new_for(ERASURE_CHAIN, &self.chain, checkpoints, trusted_keys)
+                .map_err(tampered)?;
         type Row = (
             String,
             Option<String>,
@@ -1546,8 +1689,9 @@ impl MySqlErasureService {
                     return Err(tampered(format!("erasure event {id} was altered")));
                 }
                 prev = computed;
-                walked_id = Some(id);
                 count = count.saturating_add(1);
+                walk.at(count, &prev, Some(&id)).map_err(tampered)?;
+                walked_id = Some(id);
                 if let Some((n, hash)) = saved
                     && count == n
                     && prev != hash
@@ -1561,6 +1705,7 @@ impl MySqlErasureService {
                 break;
             }
         }
+        walk.finish(count).map_err(tampered)?;
         if prev != head {
             return Err(tampered(
                 "the erasure event chain does not end at the recorded head".to_owned(),

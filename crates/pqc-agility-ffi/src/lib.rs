@@ -211,6 +211,8 @@ pub mod operations {
         "reinstate",
         "verify_event_chain",
         "replay_erasure_events",
+        "write_erasure_checkpoint",
+        "erasure_checkpoints",
     ];
     /// The core handle.
     pub const CORE: &[&str] = &[
@@ -565,9 +567,16 @@ pub mod operations {
         ),
         (
             "verify_event_chain",
-            &["previous_events", "previous_last_row_hash"],
+            &[
+                "previous_events",
+                "previous_last_row_hash",
+                "checkpoints",
+                "include_stored",
+            ],
         ),
         ("replay_erasure_events", &["actor", "since_epoch_ms"]),
+        ("write_erasure_checkpoint", &[]),
+        ("erasure_checkpoints", &[]),
     ];
     pub(crate) const CORE_FIELDS: &[(&str, &[&str])] = &[
         (
@@ -905,7 +914,22 @@ fn u32_field(v: &Value, key: &str) -> FfiResult<u32> {
     opt_u32(v, key)?.ok_or_else(|| FfiError::request(format!("{key} is required")))
 }
 
-fn bool_field(v: &Value, key: &str, default: bool) -> FfiResult<bool> {
+/// The `checkpoints` field of a verification request: checkpoints the caller kept outside the
+/// database (absent or null: none).
+pub(crate) fn checkpoint_list(req: &Value) -> FfiResult<Vec<pqca::checkpoint::AuditCheckpoint>> {
+    let mut list = Vec::new();
+    if let Some(given) = req.get("checkpoints").filter(|v| !v.is_null()) {
+        for c in given
+            .as_array()
+            .ok_or_else(|| FfiError::request("checkpoints must be a list"))?
+        {
+            list.push(pqca::checkpoint::AuditCheckpoint::from_json(c).map_err(FfiError::request)?);
+        }
+    }
+    Ok(list)
+}
+
+pub(crate) fn bool_field(v: &Value, key: &str, default: bool) -> FfiResult<bool> {
     match v.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
@@ -1556,18 +1580,7 @@ impl ProvisioningHandle {
             "verify_audit_chain" => {
                 // Checkpoints to check: the copies the caller kept outside the database, and
                 // optionally the stored rows; signatures under the configured trusted keys.
-                let mut list = Vec::new();
-                if let Some(given) = req.get("checkpoints").filter(|v| !v.is_null()) {
-                    for c in given
-                        .as_array()
-                        .ok_or_else(|| FfiError::request("checkpoints must be a list"))?
-                    {
-                        list.push(
-                            pqca::checkpoint::AuditCheckpoint::from_json(c)
-                                .map_err(FfiError::request)?,
-                        );
-                    }
-                }
+                let mut list = checkpoint_list(&req)?;
                 if bool_field(&req, "include_stored", false)? {
                     list.extend(both!(self, p => p.checkpoints())?);
                 }

@@ -9,6 +9,18 @@ says what to check when you update.
 
 ### Added
 
+- Signed checkpoints of the erasure event chain (`AUDIT_CHECKPOINT:v1` with chain name
+  `data_subject_erasure_events`, contracts Section 4.5; vector `erasure-checkpoint-001`).
+  `Erasure::write_checkpoint` signs the chain head with the `audit_checkpoints` signer, which
+  serves both chains, and stores it in `data_subject_erasure_checkpoints`; `Erasure::checkpoints`
+  lists them; `Erasure::verify_event_chain_with_checkpoints` checks every signature under the
+  configured trusted keys, then the chain at each checkpoint's event count. A chain rebuilt with
+  valid hashes, removed events, an unknown key, a checkpoint of the audit chain, or one past the
+  end of the chain fail. C library: `write_erasure_checkpoint`, `erasure_checkpoints`, and
+  `verify_event_chain` with `checkpoints` and `include_stored` (its response adds
+  `checkpoints_checked`). Needs the schema upgrade `2027-01-erasure-checkpoints.sql`; the erasure
+  operator's credentials need permission to sign with the checkpoint key.
+
 - C library: on Linux and macOS the library records its versioned name, `libpqc_agility.so.2`
   (SONAME) and `@rpath/libpqc_agility.2.dylib` (install name), from the C ABI major version. A C
   program linked with `-lpqc_agility` records that name, so it never loads a library of another
@@ -17,6 +29,8 @@ says what to check when you update.
 
 ### Changed
 
+- A checkpoint of another chain is refused with a message that names both chains (it was
+  "unsupported algorithm or chain").
 - Erasure event chain: `verify_event_chain` and `verify_event_chain_with` (PostgreSQL, MySQL and
   MariaDB) read the chain 500 linked events per query instead of one, in the same read-only
   snapshot. Each event is still checked on its own and the result is the same; a long chain

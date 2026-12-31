@@ -713,6 +713,7 @@ fn retention_aware_erasure() {
     let long = uuid();
     new_key(&long, "kyc-pii");
     long_chain(&svc, &tamper, &org, &long);
+    erasure_checkpoints(&svc, &tamper);
 }
 
 fn exec<P: Into<mysql::Params>>(pool: &MySqlPool, sql: &str, params: P) -> u64 {
@@ -1117,4 +1118,155 @@ fn long_chain(svc: &MySqlErasureService, tamper: &MySqlPool, org: &str, subject:
     set_ref("LC-1");
     assert!(err.contains("was altered"), "{err}");
     assert_eq!(svc.verify_event_chain().unwrap(), report);
+}
+
+/// Signed checkpoints of the erasure event chain (`AUDIT_CHECKPOINT:v1`, chain name
+/// `data_subject_erasure_events`): written by the erasure operator, verified under trusted keys;
+/// a forged, unknown-key, audit-chain, or past-the-end checkpoint fails, and a chain rebuilt with
+/// valid hashes, which the hash chain alone accepts, fails against the checkpoint.
+fn erasure_checkpoints(svc: &MySqlErasureService, tamper: &MySqlPool) {
+    use std::collections::HashMap;
+
+    use pqc_agility_core::audit::ErasureEvent;
+    use pqc_agility_core::checkpoint::{
+        AuditCheckpoint, CheckpointHead, CheckpointSigner, KeyFileSigner, sign_checkpoint,
+        sign_checkpoint_for,
+    };
+    use pqc_agility_core::erasure::ERASURE_CHAIN;
+    let chain = Arc::new(ProviderChain::new(
+        vec![Arc::new(AwsLcProvider::new().unwrap())],
+        false,
+    ));
+    let (signer, _file) = KeyFileSigner::generate(chain.clone()).unwrap();
+    let trusted = HashMap::from([(signer.key_id().to_owned(), signer.public_key().unwrap())]);
+    let report = svc.verify_event_chain().unwrap();
+    let cp = svc.write_checkpoint(&signer).unwrap();
+    assert_eq!(cp.chain_name, ERASURE_CHAIN);
+    assert_eq!(cp.event_count, report.events);
+    assert_eq!(cp.last_audit_event_id, report.last_erasure_event_id);
+    let copy = AuditCheckpoint::from_json(&cp.to_json()).unwrap(); // kept outside the database
+    assert!(svc.checkpoints().unwrap().contains(&cp));
+    let check = |list: &[AuditCheckpoint], keys: &HashMap<String, Vec<u8>>| {
+        svc.verify_event_chain_with_checkpoints(None, list, keys)
+    };
+    assert_eq!(
+        check(std::slice::from_ref(&copy), &trusted).unwrap(),
+        report
+    );
+    assert_eq!(
+        svc.verify_event_chain_with_checkpoints(
+            Some(&report),
+            &svc.checkpoints().unwrap(),
+            &trusted
+        )
+        .unwrap(),
+        report
+    );
+    let head = |count: u64| CheckpointHead {
+        checkpoint_id: uuid(),
+        event_count: count,
+        last_row_hash: cp.last_row_hash,
+        last_audit_event_id: cp.last_audit_event_id.clone(),
+        created_epoch_ms: cp.created_epoch_ms,
+    };
+    // Unknown signer key; a signature by another key under the trusted key's id.
+    let err = check(std::slice::from_ref(&copy), &HashMap::new())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("trusted"), "{err}");
+    let (other, _) = KeyFileSigner::generate(chain.clone()).unwrap();
+    let mut forged = sign_checkpoint_for(ERASURE_CHAIN, &other, head(cp.event_count)).unwrap();
+    forged.signer_key_id = signer.key_id().to_owned();
+    assert!(check(&[forged], &trusted).is_err());
+    // A checkpoint of the audit chain, signed by the trusted key with the same head: refused.
+    let audit = sign_checkpoint(&signer, head(cp.event_count)).unwrap();
+    let err = check(&[audit], &trusted).unwrap_err().to_string();
+    assert!(err.contains("not of data_subject_erasure_events"), "{err}");
+    // A checkpoint past the end of the chain: events were removed.
+    let past = sign_checkpoint_for(
+        ERASURE_CHAIN,
+        &signer,
+        head(cp.event_count.saturating_add(1)),
+    )
+    .unwrap();
+    let err = check(&[past], &trusted).unwrap_err().to_string();
+    assert!(err.contains("events were removed"), "{err}");
+
+    // An attacker with write access changes the last event's time (a field no hold record repeats)
+    // and rebuilds its hash and the head:
+    // the hash chain alone verifies, the checkpoint does not.
+    let last = cp.last_audit_event_id.clone().unwrap();
+    let rebuild = |epoch_ms: Option<u64>| -> u64 {
+        type Row = (
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            String,
+            u64,
+            String,
+        );
+        let mut c = tamper.get_conn().unwrap();
+        let r: Row = c
+            .exec_first(
+                "SELECT org_id, data_subject_id, key_label, legal_hold_id, outcome, request_ref, \
+                 actor_sm_memb_id, event_datetime_epoch, prev_row_hash \
+                 FROM security_keys.data_subject_erasure_events WHERE erasure_event_id = ?",
+                (&last,),
+            )
+            .unwrap()
+            .unwrap();
+        let epoch = epoch_ms.unwrap_or(r.7);
+        let hash = ErasureEvent {
+            erasure_event_id: &last,
+            org_id: r.0.as_deref(),
+            data_subject_id: &r.1,
+            key_label: r.2.as_deref(),
+            legal_hold_id: r.3.as_deref(),
+            outcome: &r.4,
+            request_ref: &r.5,
+            actor: &r.6,
+            event_datetime_epoch: epoch,
+        }
+        .row_hash(&pqc_agility_core::provisioning::unhex32(&r.8).unwrap())
+        .unwrap();
+        let hash = pqc_agility_core::provisioning::hex(&hash);
+        c.exec_drop(
+            "UPDATE security_keys.data_subject_erasure_events SET event_datetime_epoch = ?, row_hash = ? \
+             WHERE erasure_event_id = ?",
+            (epoch, &hash, &last),
+        )
+        .unwrap();
+        c.exec_drop(
+            "UPDATE security_keys.data_subject_erasure_chain_head SET last_row_hash = ? WHERE chain_name = ?",
+            (&hash, ERASURE_CHAIN),
+        )
+        .unwrap();
+        r.7
+    };
+    let old_epoch = rebuild(None);
+    rebuild(Some(old_epoch.saturating_add(1)));
+    let rebuilt = svc.verify_event_chain();
+    let checked = check(std::slice::from_ref(&copy), &trusted);
+    // ... and deletes the stored checkpoint: only the external copy still catches it.
+    assert_eq!(
+        exec(
+            tamper,
+            "DELETE FROM security_keys.data_subject_erasure_checkpoints WHERE checkpoint_id = ?",
+            (&cp.checkpoint_id,),
+        ),
+        1
+    );
+    let stored_only = check(&svc.checkpoints().unwrap(), &trusted);
+    let external = check(std::slice::from_ref(&copy), &trusted);
+    // Restore before asserting, so a failure leaves the shared database consistent.
+    assert_eq!(rebuild(Some(old_epoch)), old_epoch.saturating_add(1));
+    assert!(rebuilt.is_ok(), "{rebuilt:?}");
+    let err = checked.unwrap_err().to_string();
+    assert!(err.contains("differs from checkpoint"), "{err}");
+    assert!(stored_only.is_ok(), "{stored_only:?}");
+    assert!(external.is_err());
+    assert_eq!(check(&[copy], &trusted).unwrap(), report);
 }

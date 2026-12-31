@@ -256,6 +256,31 @@ fn jobs(db: Db, host: &str, port: &str) {
         .as_object_mut()
         .unwrap()
         .remove("provisioning");
+    // A checkpoint key for the erasure handle: one audit_checkpoints section serves both chains.
+    let key = {
+        let p = open(pqca_provisioning_open as Open, &config(&p_prov));
+        let k = call(
+            pqca_provisioning_call,
+            p,
+            "generate_checkpoint_key",
+            &json!({}),
+        )
+        .unwrap();
+        pqca_provisioning_close(p);
+        k
+    };
+    let key_path =
+        std::env::temp_dir().join(format!("pqca-erasure-ckpt-{}.json", std::process::id()));
+    std::fs::write(&key_path, key["key_file"].as_str().unwrap()).unwrap();
+    let mut trusted = serde_json::Map::new();
+    trusted.insert(
+        key["signer_key_id"].as_str().unwrap().to_owned(),
+        key["public_key_b64"].clone(),
+    );
+    erasure_config["audit_checkpoints"] = json!({
+        "signer": {"kind": "key_file", "path": key_path.to_str().unwrap()},
+        "trusted_keys": trusted,
+    });
     let h = Handles {
         prov: open(pqca_provisioning_open as Open, &config(&p_prov)),
         engine: open(pqca_engine_open as Open, &engine_config),
@@ -599,6 +624,36 @@ fn jobs(db: Db, host: &str, port: &str) {
     }
     let same = json!({"previous_events": chain["events"], "previous_last_row_hash": chain["last_row_hash"]});
     h.erasure("verify_event_chain", &same).unwrap();
+
+    // Signed checkpoints of the erasure event chain: written, listed, and checked, from the
+    // external copy and from the stored rows; a malformed list is refused.
+    let cp = h.erasure("write_erasure_checkpoint", &json!({})).unwrap();
+    std::fs::remove_file(&key_path).unwrap();
+    assert_eq!(cp["chain_name"], "data_subject_erasure_events");
+    assert_eq!(cp["event_count"], chain["events"].to_string());
+    assert_eq!(cp["last_audit_event_id"], chain["last_erasure_event_id"]);
+    let stored = h.erasure("erasure_checkpoints", &json!({})).unwrap();
+    assert!(stored["checkpoints"].as_array().unwrap().contains(&cp));
+    let checked = h
+        .erasure(
+            "verify_event_chain",
+            &json!({"checkpoints": [cp], "include_stored": true}),
+        )
+        .unwrap();
+    assert_eq!(checked["checkpoints_checked"], 2);
+    assert_eq!(checked["events"], chain["events"]);
+    let mut forged = cp.clone();
+    forged["event_count"] = json!((chain["events"].as_u64().unwrap() + 1).to_string());
+    assert_eq!(
+        h.erasure("verify_event_chain", &json!({"checkpoints": [forged]}))
+            .unwrap_err()["reason"],
+        "store_data_invalid"
+    );
+    assert_eq!(
+        h.erasure("verify_event_chain", &json!({"checkpoints": {}}))
+            .unwrap_err()["reason"],
+        "invalid_request"
+    );
 
     // Each handle reports its operations, and handles every one it reports: an empty request
     // gets some answer other than "unknown operation" (usually a missing field).

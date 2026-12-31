@@ -157,6 +157,17 @@ pub fn sign_checkpoint(
     signer: &dyn CheckpointSigner,
     head: CheckpointHead,
 ) -> Result<AuditCheckpoint, StoreError> {
+    sign_checkpoint_for(AUDIT_CHAIN, signer, head)
+}
+
+/// Signs a checkpoint of the chain `chain_name` ([`AUDIT_CHAIN`] or
+/// [`crate::erasure::ERASURE_CHAIN`]; the name is part of the signed input). For the erasure
+/// chain, `last_audit_event_id` carries the last erasure event's id.
+pub fn sign_checkpoint_for(
+    chain_name: &str,
+    signer: &dyn CheckpointSigner,
+    head: CheckpointHead,
+) -> Result<AuditCheckpoint, StoreError> {
     if signer.algorithm() != CHECKPOINT_ALGORITHM
         || signer.key_id().is_empty()
         || signer.key_id().len() > MAX_SIGNER_KEY_ID
@@ -168,7 +179,7 @@ pub fn sign_checkpoint(
     }
     let mut cp = AuditCheckpoint {
         checkpoint_id: head.checkpoint_id,
-        chain_name: AUDIT_CHAIN.into(),
+        chain_name: chain_name.into(),
         event_count: head.event_count,
         last_row_hash: head.last_row_hash,
         last_audit_event_id: head.last_audit_event_id,
@@ -184,15 +195,33 @@ pub fn sign_checkpoint(
     Ok(cp)
 }
 
-/// Verifies one checkpoint's signature under the trusted public key of its signer.
+/// Verifies one checkpoint of [`AUDIT_CHAIN`]: its signature under the trusted public key of its
+/// signer.
 pub fn verify_checkpoint(
     chain: &ProviderChain,
     cp: &AuditCheckpoint,
     trusted_keys: &HashMap<String, Vec<u8>>,
 ) -> Result<(), String> {
+    verify_checkpoint_for(AUDIT_CHAIN, chain, cp, trusted_keys)
+}
+
+/// Verifies one checkpoint of the chain `chain_name`: a checkpoint of another chain is refused,
+/// so one chain's checkpoint never stands for the other's.
+pub fn verify_checkpoint_for(
+    chain_name: &str,
+    chain: &ProviderChain,
+    cp: &AuditCheckpoint,
+    trusted_keys: &HashMap<String, Vec<u8>>,
+) -> Result<(), String> {
     let id = &cp.checkpoint_id;
-    if cp.signature_algorithm != CHECKPOINT_ALGORITHM || cp.chain_name != AUDIT_CHAIN {
-        return Err(format!("checkpoint {id}: unsupported algorithm or chain"));
+    if cp.chain_name != chain_name {
+        return Err(format!(
+            "checkpoint {id} is a checkpoint of the chain {}, not of {chain_name}",
+            cp.chain_name
+        ));
+    }
+    if cp.signature_algorithm != CHECKPOINT_ALGORITHM {
+        return Err(format!("checkpoint {id}: unsupported algorithm"));
     }
     let public_key = trusted_keys
         .get(&cp.signer_key_id)
@@ -221,14 +250,25 @@ pub struct CheckpointWalk {
 }
 
 impl CheckpointWalk {
-    /// Verifies the signatures and prepares the walk; the empty-chain point is checked at once.
+    /// Verifies the signatures and prepares the walk of [`AUDIT_CHAIN`]; the empty-chain point is
+    /// checked at once.
     pub fn new(
         chain: &ProviderChain,
         checkpoints: &[AuditCheckpoint],
         trusted_keys: &HashMap<String, Vec<u8>>,
     ) -> Result<Self, String> {
+        Self::new_for(AUDIT_CHAIN, chain, checkpoints, trusted_keys)
+    }
+
+    /// [`CheckpointWalk::new`] for the chain `chain_name`.
+    pub fn new_for(
+        chain_name: &str,
+        chain: &ProviderChain,
+        checkpoints: &[AuditCheckpoint],
+        trusted_keys: &HashMap<String, Vec<u8>>,
+    ) -> Result<Self, String> {
         for cp in checkpoints {
-            verify_checkpoint(chain, cp, trusted_keys)?;
+            verify_checkpoint_for(chain_name, chain, cp, trusted_keys)?;
         }
         let mut pending = checkpoints.to_vec();
         pending.sort_by_key(|c| c.event_count);

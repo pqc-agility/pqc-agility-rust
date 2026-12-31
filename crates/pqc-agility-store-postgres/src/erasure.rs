@@ -17,12 +17,19 @@
 //! The application clears the subject's blind indexes in its own stores and erases its own
 //! mapping data (e.g., email to identifier).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 
 use postgres::{Row, Transaction};
 use pqc_agility_core::audit::{ErasureEvent, GENESIS};
 use pqc_agility_core::chain::ProviderChain;
+use pqc_agility_core::checkpoint::{
+    AuditCheckpoint, CheckpointHead, CheckpointSigner, CheckpointWalk, sign_checkpoint_for,
+};
 use pqc_agility_core::engine::StoreError;
 pub use pqc_agility_core::erasure::{
     Deferral, ErasedLabel, ErasureDecision, EventChainReport, HoldRelease, LegalHold, ReplayReport,
@@ -1388,7 +1395,7 @@ impl PgErasureService {
     /// and `events` with a copy kept outside the database. The head's last event identifier
     /// must be the last event the walk reaches, and the whole check reads one snapshot.
     pub fn verify_event_chain(&self) -> ProvisioningResult<EventChainReport> {
-        self.verify(None)
+        self.verify(None, &[], &HashMap::new())
     }
 
     /// [`Self::verify_event_chain`], and also checks the chain against a report saved from an
@@ -1400,12 +1407,145 @@ impl PgErasureService {
         &self,
         previous: &EventChainReport,
     ) -> ProvisioningResult<EventChainReport> {
-        self.verify(Some(previous))
+        self.verify(Some(previous), &[], &HashMap::new())
     }
 
-    fn verify(&self, previous: Option<&EventChainReport>) -> ProvisioningResult<EventChainReport> {
+    /// [`Self::verify_event_chain`] (or [`Self::verify_event_chain_with`] when `previous` is
+    /// given), and checks the chain against signed checkpoints (`AUDIT_CHECKPOINT:v1` with
+    /// chain name `data_subject_erasure_events`, contracts Section 4.5): each signature under the
+    /// trusted public key of its signer (from configuration, never from the database), and that
+    /// the chain after each checkpoint's event count ends at its hash and event. A rebuilt chain,
+    /// removed events, a checkpoint of another chain, or one past the end of the chain fail.
+    pub fn verify_event_chain_with_checkpoints(
+        &self,
+        previous: Option<&EventChainReport>,
+        checkpoints: &[AuditCheckpoint],
+        trusted_keys: &HashMap<String, Vec<u8>>,
+    ) -> ProvisioningResult<EventChainReport> {
+        self.verify(previous, checkpoints, trusted_keys)
+    }
+
+    /// Writes a signed checkpoint of the erasure event chain (erasure operator role; contracts
+    /// Section 4.5). The head is read under the chain lock, so the count, hash, and last event
+    /// belong together; no erasure event is appended. Copy the result (`to_json`) outside the
+    /// database. On a chain with no event yet this creates the chain head, as the first event
+    /// would.
+    pub fn write_checkpoint(
+        &self,
+        signer: &dyn CheckpointSigner,
+    ) -> ProvisioningResult<AuditCheckpoint> {
+        let k = &self.k;
+        let checkpoint_id = self.uuid()?;
+        let mut conn = self.pool.get()?;
+        let mut tx = conn.client()?.transaction().map_err(dbe)?;
+        let last_row_hash = self.lock_chain(&mut tx)?;
+        let head = tx
+            .query_one(
+                &format!(
+                    "SELECT last_erasure_event_id::text FROM {k}.data_subject_erasure_chain_head WHERE chain_name = $1"
+                ),
+                &[&ERASURE_CHAIN],
+            )
+            .map_err(dbe)?;
+        let count = tx
+            .query_one(
+                &format!("SELECT COUNT(row_hash) FROM {k}.data_subject_erasure_events"),
+                &[],
+            )
+            .map_err(dbe)?;
+        let event_count = u64::try_from(col::<i64>(&count, 0)?)
+            .map_err(|_| ProvisioningError::Store(StoreError::data("event count")))?;
+        let (now, now_ms) = Self::now();
+        let cp = sign_checkpoint_for(
+            ERASURE_CHAIN,
+            signer,
+            CheckpointHead {
+                checkpoint_id,
+                event_count,
+                last_row_hash,
+                last_audit_event_id: opt_text(&head, 0)?,
+                created_epoch_ms: u64::try_from(now_ms).unwrap_or(0),
+            },
+        )?;
+        tx.execute(
+            &format!(
+                "INSERT INTO {k}.data_subject_erasure_checkpoints (checkpoint_id, chain_name, event_count, \
+                 last_row_hash, last_erasure_event_id, created_epoch_ms, signature_algorithm, signer_key_id, \
+                 signature, created_datetime) \
+                 VALUES ($1::text::uuid, $2, $3, $4, $5::text::uuid, $6, $7, $8, $9, $10)"
+            ),
+            &[
+                &cp.checkpoint_id,
+                &cp.chain_name,
+                &i64::try_from(cp.event_count)
+                    .map_err(|_| ProvisioningError::Store(StoreError::data("event count")))?,
+                &hex(&cp.last_row_hash),
+                &cp.last_audit_event_id,
+                &now_ms,
+                &cp.signature_algorithm,
+                &cp.signer_key_id,
+                &STANDARD.encode(&cp.signature),
+                &now,
+            ],
+        )
+        .map_err(dbe)?;
+        tx.commit().map_err(dbe)?;
+        Ok(cp)
+    }
+
+    /// The checkpoints stored in `data_subject_erasure_checkpoints`, oldest first. Verify
+    /// against the external copies too: a row can be deleted by someone with database write
+    /// access.
+    pub fn checkpoints(&self) -> ProvisioningResult<Vec<AuditCheckpoint>> {
+        let k = &self.k;
+        let mut conn = self.pool.get()?;
+        let client = conn.client()?;
+        client
+            .query(
+                &format!(
+                    "SELECT checkpoint_id::text, chain_name, event_count, last_row_hash::text, \
+                     last_erasure_event_id::text, created_epoch_ms, signature_algorithm, signer_key_id, signature \
+                     FROM {k}.data_subject_erasure_checkpoints WHERE chain_name = $1 \
+                     ORDER BY event_count, created_epoch_ms"
+                ),
+                &[&ERASURE_CHAIN],
+            )
+            .map_err(dbe)?
+            .iter()
+            .map(|r| {
+                let bad = |what: &str| {
+                    ProvisioningError::Store(StoreError::data(format!("checkpoint {what}")))
+                };
+                Ok(AuditCheckpoint {
+                    checkpoint_id: text(r, 0)?,
+                    chain_name: text(r, 1)?,
+                    event_count: u64::try_from(col::<i64>(r, 2)?)
+                        .map_err(|_| bad("event_count"))?,
+                    last_row_hash: unhex32(&text(r, 3)?)?,
+                    last_audit_event_id: opt_text(r, 4)?,
+                    created_epoch_ms: u64::try_from(col::<i64>(r, 5)?)
+                        .map_err(|_| bad("created_epoch_ms"))?,
+                    signature_algorithm: text(r, 6)?,
+                    signer_key_id: text(r, 7)?,
+                    signature: STANDARD.decode(text(r, 8)?).map_err(|_| bad("signature"))?,
+                })
+            })
+            .collect()
+    }
+
+    fn verify(
+        &self,
+        previous: Option<&EventChainReport>,
+        checkpoints: &[AuditCheckpoint],
+        trusted_keys: &HashMap<String, Vec<u8>>,
+    ) -> ProvisioningResult<EventChainReport> {
         let saved = saved_position(previous)?;
         let tampered = |m: String| ProvisioningError::Store(StoreError::data(m));
+        // Every signature is checked before the walk; each checkpoint is then compared with the
+        // chain at its event count.
+        let mut walk =
+            CheckpointWalk::new_for(ERASURE_CHAIN, &self.chain, checkpoints, trusted_keys)
+                .map_err(tampered)?;
         let k = &self.k;
         let mut conn = self.pool.get()?;
         // One snapshot for the head, the counts and the walk: an event appended meanwhile is
@@ -1535,8 +1675,9 @@ impl PgErasureService {
                     return Err(tampered(format!("erasure event {id} was altered")));
                 }
                 prev = computed;
-                walked_id = Some(id);
                 count = count.saturating_add(1);
+                walk.at(count, &prev, Some(&id)).map_err(tampered)?;
+                walked_id = Some(id);
                 if let Some((n, hash)) = saved
                     && count == n
                     && prev != hash
@@ -1550,6 +1691,7 @@ impl PgErasureService {
                 break;
             }
         }
+        walk.finish(count).map_err(tampered)?;
         if prev != head {
             return Err(tampered(
                 "the erasure event chain does not end at the recorded head".to_owned(),

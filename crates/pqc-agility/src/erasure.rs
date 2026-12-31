@@ -4,6 +4,9 @@
 //! configuration's `database.env_prefix` names that user's settings. Retention comes first:
 //! a label is erased only when no retention rule and no legal hold keeps it.
 
+use std::collections::HashMap;
+
+use pqc_agility_core::checkpoint::{AuditCheckpoint, CheckpointSigner};
 use pqc_agility_core::provisioning::{ActorContext, ProvisioningResult};
 
 pub use pqc_agility_core::erasure::{
@@ -221,12 +224,64 @@ impl Erasure {
     /// hash of event number `events` (only those two fields are used). Fails if events were
     /// removed and the head set back to match, which the database alone cannot show. An event
     /// added at the end with a valid hash by someone who can write to the database still passes:
-    /// only signed checkpoints would show that.
+    /// signed checkpoints ([`Self::verify_event_chain_with_checkpoints`]) close that up to the
+    /// latest checkpoint.
     pub fn verify_event_chain_with(
         &self,
         previous: &EventChainReport,
     ) -> ProvisioningResult<EventChainReport> {
         both!(self, s => s.verify_event_chain_with(previous))
+    }
+
+    /// Writes a signed checkpoint of the erasure event chain (`AUDIT_CHECKPOINT:v1` with chain
+    /// name `data_subject_erasure_events`; contracts Section 4.5) with the signer of the
+    /// configuration's `audit_checkpoints` section, which serves both chains. The erasure
+    /// operator's credentials need permission to sign with that key. Copy the result
+    /// ([`AuditCheckpoint::to_json`]) outside the database: a write-once bucket, a ticket, or a
+    /// log service.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use pqc_agility::AuditCheckpoints;
+    /// # use pqc_agility::erasure::Erasure;
+    /// # fn example(erasure: &Erasure, config_json: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// let settings = AuditCheckpoints::from_config(config_json)?;
+    /// let checkpoint = erasure.write_checkpoint(settings.signer()?.as_ref())?;
+    /// println!("{}", checkpoint.to_json()); // keep this copy outside the database
+    /// // Later: the chain must match every checkpoint, external copies included.
+    /// let report =
+    ///     erasure.verify_event_chain_with_checkpoints(None, &[checkpoint], settings.trusted_keys())?;
+    /// println!("{} erasure events, chain intact", report.events);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn write_checkpoint(
+        &self,
+        signer: &dyn CheckpointSigner,
+    ) -> ProvisioningResult<AuditCheckpoint> {
+        both!(self, s => s.write_checkpoint(signer))
+    }
+
+    /// The checkpoints stored in `data_subject_erasure_checkpoints`, oldest first. A row can be
+    /// deleted by someone with database write access: verify against the external copies too.
+    pub fn checkpoints(&self) -> ProvisioningResult<Vec<AuditCheckpoint>> {
+        both!(self, s => s.checkpoints())
+    }
+
+    /// [`Self::verify_event_chain`] (with `previous`: [`Self::verify_event_chain_with`]), and
+    /// checks the chain against signed checkpoints under `trusted_keys` (from configuration,
+    /// never from the database): every signature first, then the chain's hash and last event at
+    /// each checkpoint's event count. A rebuilt chain, removed events, a checkpoint of the audit
+    /// chain, or one past the end of the chain fail. Events appended after the latest checkpoint
+    /// are checked only by the hash chain.
+    pub fn verify_event_chain_with_checkpoints(
+        &self,
+        previous: Option<&EventChainReport>,
+        checkpoints: &[AuditCheckpoint],
+        trusted_keys: &HashMap<String, Vec<u8>>,
+    ) -> ProvisioningResult<EventChainReport> {
+        both!(self, s => s.verify_event_chain_with_checkpoints(previous, checkpoints, trusted_keys))
     }
 
     /// After a restore of the subject keys (`security_subject_keys`) from a backup taken at

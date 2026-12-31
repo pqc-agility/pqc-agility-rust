@@ -5,11 +5,16 @@ use pqca::erasure::{Deferral, ErasedLabel, Erasure, EventChainReport, RetentionR
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use crate::{FfiError, FfiResult, actor, opt_str, opt_u32, parse, str_field, u32_field};
+use crate::{
+    FfiError, FfiResult, actor, bool_field, checkpoint_list, opt_str, opt_u32, parse, str_field,
+    u32_field,
+};
 
 /// The erasure handle (erasure operator credential).
 pub struct ErasureHandle {
     inner: Erasure,
+    /// The `audit_checkpoints` section: its signer and trusted keys serve both chains.
+    checkpoints: pqca::AuditCheckpoints,
 }
 
 impl std::fmt::Debug for ErasureHandle {
@@ -59,14 +64,15 @@ impl ErasureHandle {
     /// the erasure operator's database settings.
     pub fn open(config_json: &str) -> FfiResult<Self> {
         Ok(Self {
+            checkpoints: pqca::AuditCheckpoints::from_config(config_json)?,
             inner: Erasure::from_config(config_json)?,
         })
     }
 
     /// Runs an operation: `set_retention`, `record_trigger`, `release_retention`,
     /// `set_legal_hold`, `release_legal_hold`, `request_erasure`, `process_due`,
-    /// `cancel_request`, `reinstate`, `verify_event_chain`, `replay_erasure_events`. Returns the
-    /// response JSON.
+    /// `cancel_request`, `reinstate`, `verify_event_chain`, `replay_erasure_events`,
+    /// `write_erasure_checkpoint`, `erasure_checkpoints`. Returns the response JSON.
     pub fn call(&self, operation: &str, request_json: &str) -> FfiResult<Zeroizing<String>> {
         if let Some(out) = crate::operations::gate(crate::operations::ERASURE, operation)? {
             return Ok(out);
@@ -171,27 +177,48 @@ impl ErasureHandle {
                 let hash = opt_str(&req, "previous_last_row_hash")?;
                 let named = req.get("previous_events").is_some()
                     || req.get("previous_last_row_hash").is_some();
-                let r = match (events, hash) {
-                    (None, None) if !named => e.verify_event_chain()?,
-                    (Some(events), Some(hash)) => e.verify_event_chain_with(&EventChainReport {
+                let previous = match (events, hash) {
+                    (None, None) if !named => None,
+                    (Some(events), Some(hash)) => Some(EventChainReport {
                         events,
                         unchained_before_upgrade: 0,
                         last_row_hash: hash.to_owned(),
                         last_erasure_event_id: None,
-                    })?,
+                    }),
                     _ => {
                         return Err(FfiError::request(
                             "previous_events and previous_last_row_hash are given together, neither null",
                         ));
                     }
                 };
+                // Signed checkpoints: the copies the caller kept outside the database, and
+                // optionally the stored rows; signatures under the configured trusted keys.
+                let mut list = checkpoint_list(&req)?;
+                if bool_field(&req, "include_stored", false)? {
+                    list.extend(e.checkpoints()?);
+                }
+                let r = e.verify_event_chain_with_checkpoints(
+                    previous.as_ref(),
+                    &list,
+                    self.checkpoints.trusted_keys(),
+                )?;
                 json!({
+                    "checkpoints_checked": list.len(),
                     "events": r.events,
                     "unchained_before_upgrade": r.unchained_before_upgrade,
                     "last_row_hash": r.last_row_hash,
                     "last_erasure_event_id": r.last_erasure_event_id,
                 })
                 .to_string()
+            }
+            "write_erasure_checkpoint" => {
+                let signer = self.checkpoints.signer()?;
+                e.write_checkpoint(signer.as_ref())?.to_json().to_string()
+            }
+            "erasure_checkpoints" => {
+                let list = e.checkpoints()?;
+                json!({ "checkpoints": list.iter().map(pqca::checkpoint::AuditCheckpoint::to_json).collect::<Vec<_>>() })
+                    .to_string()
             }
             "replay_erasure_events" => {
                 let since = crate::core_form::opt_u64_any(&req, "since_epoch_ms")?

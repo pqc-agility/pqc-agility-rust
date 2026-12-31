@@ -14,8 +14,10 @@
 //!
 //! Run: `crates/pqc-agility-examples/run.sh erasure` (see the README).
 
+use std::collections::HashMap;
 use std::error::Error;
 
+use pqc_agility::checkpoint::{CheckpointSigner, KeyFileSigner};
 use pqc_agility::pqc_agility_core::retention::RetentionRule;
 use pqc_agility::{
     ActorContext, AssignmentSubject, CryptoSettings, Engine, FieldContext, FieldPolicySpec,
@@ -145,6 +147,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         Err(e) => println!("tax ID: refused ({})", e.reason().as_str()),
         Ok(_) => return Err("an erased value opened".into()),
     }
+
+    // ---- Evidence: a signed checkpoint of the erasure event chain
+    // Every erasure and hold is an event in a hash chain. A checkpoint signs the chain's position
+    // with a key the database cannot use, so someone with database access cannot rebuild or
+    // shorten the chain unnoticed. In production the signer is a KMS key (`audit_checkpoints` in
+    // the configuration, `AuditCheckpoints::signer`); this example signs with a key in memory.
+    let (signer, _key_file) = KeyFileSigner::generate(CryptoSettings::parse(&config)?.chain()?)?;
+    let trusted = HashMap::from([(signer.key_id().to_owned(), signer.public_key()?)]);
+    let checkpoint = erasure.write_checkpoint(&signer)?; // keep checkpoint.to_json() outside the database
+    let report = erasure.verify_event_chain_with_checkpoints(None, &[checkpoint], &trusted)?;
+    println!(
+        "erasure event chain intact: {} events, 1 checkpoint checked",
+        report.events
+    );
     Ok(())
 }
 
