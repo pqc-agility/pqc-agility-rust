@@ -42,6 +42,9 @@ use pqc_agility_core::retention::{
 use crate::policy::dbe;
 use crate::{PgPool, col, epoch_ms, ident};
 
+/// Events read per query while verifying the erasure event chain.
+const CHAIN_PAGE: u64 = 500;
+
 fn text(row: &Row, i: usize) -> ProvisioningResult<String> {
     Ok(col::<String>(row, i)?)
 }
@@ -1475,10 +1478,20 @@ impl PgErasureService {
             }
             None => {}
         }
+        // A page of linked events per query, walked from the last hash checked: each event is
+        // still checked on its own, in one round trip per page instead of one per event.
         let sql = format!(
-            "SELECT erasure_event_id::text, org_id::text, data_subject_id::text, key_label, outcome, request_ref, \
-             actor_sm_memb_id::text, event_datetime_epoch, row_hash::text, legal_hold_id::text \
-             FROM {k}.data_subject_erasure_events WHERE prev_row_hash = $1"
+            "WITH RECURSIVE walk AS ( \
+             SELECT e.erasure_event_id, e.org_id, e.data_subject_id, e.key_label, e.outcome, e.request_ref, \
+             e.actor_sm_memb_id, e.event_datetime_epoch, e.row_hash, e.legal_hold_id, 1::bigint AS n \
+             FROM {k}.data_subject_erasure_events e WHERE e.prev_row_hash = $1 \
+             UNION ALL \
+             SELECT e.erasure_event_id, e.org_id, e.data_subject_id, e.key_label, e.outcome, e.request_ref, \
+             e.actor_sm_memb_id, e.event_datetime_epoch, e.row_hash, e.legal_hold_id, w.n + 1 \
+             FROM walk w JOIN {k}.data_subject_erasure_events e ON e.prev_row_hash = w.row_hash \
+             WHERE w.n < $2::bigint) \
+             SELECT erasure_event_id::text, org_id::text, data_subject_id::text, key_label, outcome, request_ref, \
+             actor_sm_memb_id::text, event_datetime_epoch, row_hash::text, legal_hold_id::text FROM walk ORDER BY n"
         );
         let mut prev = GENESIS;
         let mut walked_id: Option<String> = None;
@@ -1486,41 +1499,55 @@ impl PgErasureService {
         // The unique key on prev_row_hash keeps the walk linear; a cycle needs a hash collision,
         // but the walk stops after the number of chained events anyway.
         while count <= chained {
-            let Some(r) = client.query_opt(&sql, &[&hex(&prev)]).map_err(dbe)? else {
-                break;
-            };
-            let id = text(&r, 0)?;
-            let (org_id, subject, key_label) = (opt_text(&r, 1)?, text(&r, 2)?, opt_text(&r, 3)?);
-            let (outcome, request_ref, actor) = (text(&r, 4)?, text(&r, 5)?, text(&r, 6)?);
-            let legal_hold_id = opt_text(&r, 9)?;
-            let epoch = u64::try_from(col::<i64>(&r, 7)?)
+            let page = chained
+                .saturating_add(1)
+                .saturating_sub(count)
+                .min(CHAIN_PAGE);
+            let rows = client
+                .query(
+                    &sql,
+                    &[&hex(&prev), &i64::try_from(page).unwrap_or(i64::MAX)],
+                )
+                .map_err(dbe)?;
+            let fetched = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+            for r in rows {
+                let id = text(&r, 0)?;
+                let (org_id, subject, key_label) =
+                    (opt_text(&r, 1)?, text(&r, 2)?, opt_text(&r, 3)?);
+                let (outcome, request_ref, actor) = (text(&r, 4)?, text(&r, 5)?, text(&r, 6)?);
+                let legal_hold_id = opt_text(&r, 9)?;
+                let epoch = u64::try_from(col::<i64>(&r, 7)?)
+                    .map_err(|_| tampered(format!("erasure event {id} was altered")))?;
+                let computed = ErasureEvent {
+                    erasure_event_id: &id,
+                    org_id: org_id.as_deref(),
+                    data_subject_id: &subject,
+                    key_label: key_label.as_deref(),
+                    legal_hold_id: legal_hold_id.as_deref(),
+                    outcome: &outcome,
+                    request_ref: &request_ref,
+                    actor: &actor,
+                    event_datetime_epoch: epoch,
+                }
+                .row_hash(&prev)
                 .map_err(|_| tampered(format!("erasure event {id} was altered")))?;
-            let computed = ErasureEvent {
-                erasure_event_id: &id,
-                org_id: org_id.as_deref(),
-                data_subject_id: &subject,
-                key_label: key_label.as_deref(),
-                legal_hold_id: legal_hold_id.as_deref(),
-                outcome: &outcome,
-                request_ref: &request_ref,
-                actor: &actor,
-                event_datetime_epoch: epoch,
+                if opt_text(&r, 8)?.as_deref() != Some(hex(&computed).as_str()) {
+                    return Err(tampered(format!("erasure event {id} was altered")));
+                }
+                prev = computed;
+                walked_id = Some(id);
+                count = count.saturating_add(1);
+                if let Some((n, hash)) = saved
+                    && count == n
+                    && prev != hash
+                {
+                    return Err(tampered(format!(
+                        "the saved hash is not the hash of event {n} of the chain: events were removed or the chain was rebuilt"
+                    )));
+                }
             }
-            .row_hash(&prev)
-            .map_err(|_| tampered(format!("erasure event {id} was altered")))?;
-            if opt_text(&r, 8)?.as_deref() != Some(hex(&computed).as_str()) {
-                return Err(tampered(format!("erasure event {id} was altered")));
-            }
-            prev = computed;
-            walked_id = Some(id);
-            count = count.saturating_add(1);
-            if let Some((n, hash)) = saved
-                && count == n
-                && prev != hash
-            {
-                return Err(tampered(format!(
-                    "the saved hash is not the hash of event {n} of the chain: events were removed or the chain was rebuilt"
-                )));
+            if fetched < page {
+                break;
             }
         }
         if prev != head {

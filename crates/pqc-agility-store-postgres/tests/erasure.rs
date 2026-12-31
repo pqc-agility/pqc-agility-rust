@@ -730,26 +730,24 @@ fn retention_aware_erasure() {
     set_head(&saved);
     assert!(err.contains("does not end at the recorded head"), "{err}");
     assert_eq!(svc.verify_event_chain().unwrap(), report);
-    fixes_after_review(
-        &svc,
-        &erase_pool,
-        &config(&host, port, "pqca_tamper", "tamper-test-only")
-            .pool()
-            .unwrap(),
-        &org,
-        today,
-        &|subject: &str, label: &str| {
-            let column = if label == "kyc-pii" {
-                "pan_number"
-            } else {
-                "newsletter_email"
-            };
-            engine()
-                .protect_subject_field(&ctx(column, subject), b"value", subject, Some(&org))
-                .map(|_| ())
-                .unwrap();
-        },
-    );
+    let tamper = config(&host, port, "pqca_tamper", "tamper-test-only")
+        .pool()
+        .unwrap();
+    let new_key = |subject: &str, label: &str| {
+        let column = if label == "kyc-pii" {
+            "pan_number"
+        } else {
+            "newsletter_email"
+        };
+        engine()
+            .protect_subject_field(&ctx(column, subject), b"value", subject, Some(&org))
+            .map(|_| ())
+            .unwrap();
+    };
+    fixes_after_review(&svc, &erase_pool, &tamper, &org, today, &new_key);
+    let long = uuid();
+    new_key(&long, "kyc-pii");
+    long_chain(&svc, &tamper, &org, &long);
 }
 
 fn exec(pool: &PgPool, sql: &str, params: &[&(dyn postgres::types::ToSql + Sync)]) -> u64 {
@@ -1116,4 +1114,46 @@ fn fixes_after_review(
     assert!(err.contains("without a hold_placed event"), "{err}");
     move_to(&jack);
     svc.verify_event_chain().unwrap();
+}
+
+/// A chain longer than two pages of the verification walk (500 events a page): a report saved in
+/// the middle of the chain still checks out, and an event altered in the last page is caught.
+fn long_chain(svc: &PgErasureService, tamper: &PgPool, org: &str, subject: &str) {
+    let hold_and_release = |n: usize| {
+        for _ in 0..n {
+            let hold = svc
+                .set_legal_hold(Some(org), subject, "long chain", &actor("LC-1"))
+                .unwrap();
+            svc.release_legal_hold(
+                Some(org),
+                subject,
+                Some(&hold.legal_hold_id),
+                &actor("LC-1"),
+            )
+            .unwrap();
+        }
+    };
+    hold_and_release(260);
+    let middle = svc.verify_event_chain().unwrap();
+    hold_and_release(400);
+    let report = svc.verify_event_chain().unwrap();
+    assert!(
+        report.events > 1000 && report.events >= middle.events.saturating_add(800),
+        "{middle:?} {report:?}"
+    );
+    assert_eq!(svc.verify_event_chain_with(&middle).unwrap(), report);
+    // The last event, in the third page: altered, the chain fails; restored, it checks out.
+    let last = report.last_erasure_event_id.clone().unwrap();
+    let set_ref = |r: &str| {
+        exec(
+            tamper,
+            "UPDATE security_keys.data_subject_erasure_events SET request_ref = $1 WHERE erasure_event_id = $2::text::uuid",
+            &[&r, &last.as_str()],
+        )
+    };
+    assert_eq!(set_ref("LC-2"), 1);
+    let err = svc.verify_event_chain().unwrap_err().to_string();
+    set_ref("LC-1");
+    assert!(err.contains("was altered"), "{err}");
+    assert_eq!(svc.verify_event_chain().unwrap(), report);
 }

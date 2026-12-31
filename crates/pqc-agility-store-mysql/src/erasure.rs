@@ -37,6 +37,9 @@ use crate::provisioning::{ActorContext, ProvisioningError, ProvisioningResult};
 
 // The result types are shared with the other store adapters.
 use crate::{ident, time};
+
+/// Events read per query while verifying the erasure event chain.
+const CHAIN_PAGE: u64 = 500;
 pub use pqc_agility_core::erasure::{
     Deferral, ErasedLabel, ErasureDecision, EventChainReport, HoldRelease, LegalHold, ReplayReport,
 };
@@ -1483,9 +1486,21 @@ impl MySqlErasureService {
             }
             None => {}
         }
+        // A page of linked events per query, walked from the last hash checked: each event is
+        // still checked on its own, in one round trip per page instead of one per event (a page
+        // stays below MySQL's default recursion limit of 1000).
         let sql = format!(
-            "SELECT erasure_event_id, org_id, data_subject_id, key_label, outcome, request_ref, actor_sm_memb_id, \
-             event_datetime_epoch, row_hash, legal_hold_id FROM {k}.data_subject_erasure_events WHERE prev_row_hash = ?"
+            "WITH RECURSIVE walk AS ( \
+             SELECT e.erasure_event_id, e.org_id, e.data_subject_id, e.key_label, e.outcome, e.request_ref, \
+             e.actor_sm_memb_id, e.event_datetime_epoch, e.row_hash, e.legal_hold_id, CAST(1 AS UNSIGNED) AS n \
+             FROM {k}.data_subject_erasure_events e WHERE e.prev_row_hash = ? \
+             UNION ALL \
+             SELECT e.erasure_event_id, e.org_id, e.data_subject_id, e.key_label, e.outcome, e.request_ref, \
+             e.actor_sm_memb_id, e.event_datetime_epoch, e.row_hash, e.legal_hold_id, w.n + 1 \
+             FROM walk w JOIN {k}.data_subject_erasure_events e ON e.prev_row_hash = w.row_hash \
+             WHERE w.n < ?) \
+             SELECT erasure_event_id, org_id, data_subject_id, key_label, outcome, request_ref, actor_sm_memb_id, \
+             event_datetime_epoch, row_hash, legal_hold_id FROM walk ORDER BY n"
         );
         let mut prev = GENESIS;
         let mut walked_id: Option<String> = None;
@@ -1493,39 +1508,57 @@ impl MySqlErasureService {
         // The unique key on prev_row_hash keeps the walk linear; a cycle needs a hash collision,
         // but the walk stops after the number of chained events anyway.
         while count <= chained {
-            let Some(r): Option<Row> = conn.exec_first(&sql, (hex(&prev),)).map_err(dbe)? else {
-                break;
-            };
-            let (id, org_id, subject, key_label, outcome, request_ref, actor, epoch, stored, hold) =
-                r;
-            let epoch = u64::try_from(epoch)
+            let page = chained
+                .saturating_add(1)
+                .saturating_sub(count)
+                .min(CHAIN_PAGE);
+            let rows: Vec<Row> = conn.exec(&sql, (hex(&prev), page)).map_err(dbe)?;
+            let fetched = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+            for r in rows {
+                let (
+                    id,
+                    org_id,
+                    subject,
+                    key_label,
+                    outcome,
+                    request_ref,
+                    actor,
+                    epoch,
+                    stored,
+                    hold,
+                ) = r;
+                let epoch = u64::try_from(epoch)
+                    .map_err(|_| tampered(format!("erasure event {id} was altered")))?;
+                let computed = ErasureEvent {
+                    erasure_event_id: &id,
+                    org_id: org_id.as_deref(),
+                    data_subject_id: &subject,
+                    key_label: key_label.as_deref(),
+                    legal_hold_id: hold.as_deref(),
+                    outcome: &outcome,
+                    request_ref: &request_ref,
+                    actor: &actor,
+                    event_datetime_epoch: epoch,
+                }
+                .row_hash(&prev)
                 .map_err(|_| tampered(format!("erasure event {id} was altered")))?;
-            let computed = ErasureEvent {
-                erasure_event_id: &id,
-                org_id: org_id.as_deref(),
-                data_subject_id: &subject,
-                key_label: key_label.as_deref(),
-                legal_hold_id: hold.as_deref(),
-                outcome: &outcome,
-                request_ref: &request_ref,
-                actor: &actor,
-                event_datetime_epoch: epoch,
+                if stored.as_deref() != Some(hex(&computed).as_str()) {
+                    return Err(tampered(format!("erasure event {id} was altered")));
+                }
+                prev = computed;
+                walked_id = Some(id);
+                count = count.saturating_add(1);
+                if let Some((n, hash)) = saved
+                    && count == n
+                    && prev != hash
+                {
+                    return Err(tampered(format!(
+                        "the saved hash is not the hash of event {n} of the chain: events were removed or the chain was rebuilt"
+                    )));
+                }
             }
-            .row_hash(&prev)
-            .map_err(|_| tampered(format!("erasure event {id} was altered")))?;
-            if stored.as_deref() != Some(hex(&computed).as_str()) {
-                return Err(tampered(format!("erasure event {id} was altered")));
-            }
-            prev = computed;
-            walked_id = Some(id);
-            count = count.saturating_add(1);
-            if let Some((n, hash)) = saved
-                && count == n
-                && prev != hash
-            {
-                return Err(tampered(format!(
-                    "the saved hash is not the hash of event {n} of the chain: events were removed or the chain was rebuilt"
-                )));
+            if fetched < page {
+                break;
             }
         }
         if prev != head {

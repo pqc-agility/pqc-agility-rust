@@ -15,6 +15,13 @@ says what to check when you update.
   major version. The release archives carry the versioned name as a link to the library, whose
   own file name is unchanged; the language packages load the library by its path, as before.
 
+### Changed
+
+- Erasure event chain: `verify_event_chain` and `verify_event_chain_with` (PostgreSQL, MySQL and
+  MariaDB) read the chain 500 linked events per query instead of one, in the same read-only
+  snapshot. Each event is still checked on its own and the result is the same; a long chain
+  needs far fewer round trips to the database.
+
 ## [0.1.0-beta.14] - 2026-12-31
 
 Users of 0.1.0-beta.13 and earlier should upgrade. This release fixes legal hold weaknesses: with

@@ -28,3 +28,4 @@ GRANT SELECT, DELETE ON security_keys.audit_checkpoints TO pqca_tamper;
 -- The erasure chain head and hold records, beyond what the erasure operator may change.
 GRANT SELECT, UPDATE ON security_keys.data_subject_erasure_chain_head TO pqca_tamper;
 GRANT SELECT, UPDATE ON security_keys.data_subject_legal_holds TO pqca_tamper;
+GRANT SELECT, UPDATE ON security_keys.data_subject_erasure_events TO pqca_tamper;
