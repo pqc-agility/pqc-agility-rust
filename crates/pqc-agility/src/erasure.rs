@@ -65,6 +65,10 @@ impl Erasure {
                 chain,
             )?)
         };
+        let erasure = match d.erasure_time_zone.clone() {
+            Some(zone) => erasure.with_time_zone(zone),
+            None => erasure,
+        };
         d.warn_tls12("erasure");
         Ok(erasure)
     }
@@ -131,9 +135,10 @@ impl Erasure {
     }
 
     /// Requests erasure (`key_label` `None`: every label): erases what no rule or legal hold
-    /// keeps, and defers the rest. `today` is today's date (UTC) from the clock: a day more than
-    /// one day after the clock's date is refused (`invalid_request`), as it would erase data
-    /// before its retention ends.
+    /// keeps, and defers the rest. `today` is today's date ([`Self::today`]): a later day is refused
+    /// (`invalid_request`), as it would erase data before its retention ends. With
+    /// `erasure.time_zone` the refusal is exact; without it, today is the UTC date and one day of
+    /// tolerance allows a local date ahead of UTC.
     pub fn request_erasure(
         &self,
         org_id: Option<&str>,
@@ -162,8 +167,9 @@ impl Erasure {
 
     /// The scheduled job: erases deferred labels whose retention has ended (at most `limit`
     /// requests); returns the labels erased, so the application can clear their blind indexes.
-    /// `today` is today's date (UTC) from the clock: a day more than one day after the clock's
-    /// date is refused (`invalid_request`), as it would erase data before its retention ends.
+    /// `today` is today's date: a later day is refused (`invalid_request`), as for
+    /// [`Self::request_erasure`]. A daily job calls [`Self::process_due_today`] instead; a date
+    /// is for catching up a missed day.
     pub fn process_due(
         &self,
         today: &str,
@@ -171,6 +177,34 @@ impl Erasure {
         actor: &ActorContext,
     ) -> ProvisioningResult<Vec<ErasedLabel>> {
         both!(self, s => s.process_due(today, limit, actor))
+    }
+
+    /// [`Self::process_due`] for today's date in the configured erasure time zone
+    /// (`erasure.time_zone`; UTC without one): what a daily job calls, so it never passes a date.
+    pub fn process_due_today(
+        &self,
+        limit: u32,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<Vec<ErasedLabel>> {
+        both!(self, s => s.process_due_today(limit, actor))
+    }
+
+    /// Today's date (`YYYY-MM-DD`) in the configured erasure time zone (`erasure.time_zone`; UTC
+    /// without one): the date to pass to [`Self::request_erasure`] and to retention rules.
+    pub fn today(&self) -> String {
+        both!(self, s => s.today())
+    }
+
+    /// The configured erasure time zone (`erasure.time_zone`), if any.
+    pub fn time_zone(&self) -> Option<&str> {
+        both!(self, s => s.time_zone().map(|z| z.name()))
+    }
+
+    fn with_time_zone(self, zone: pqc_agility_core::retention::ErasureTimeZone) -> Self {
+        match self {
+            Self::Postgres(s) => Self::Postgres(s.with_time_zone(zone)),
+            Self::MySql(s) => Self::MySql(s.with_time_zone(zone)),
+        }
     }
 
     /// [`Self::process_due`] on any day, a future one included: only for tests and simulations

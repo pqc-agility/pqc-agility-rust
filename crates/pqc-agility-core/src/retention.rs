@@ -149,6 +149,97 @@ pub fn check_not_after_clock_today(today: &str) -> Result<(), &'static str> {
     check_not_after_today(today, now)
 }
 
+/// The time zone in which erasure dates (retention ends, `today`) are reckoned: an IANA name such as
+/// `Asia/Kolkata` or `America/New_York`, whose rules include daylight saving. Times are still
+/// stored in UTC; only the calendar date of "today" depends on the zone.
+#[derive(Clone, Debug)]
+pub struct ErasureTimeZone {
+    tz: jiff::tz::TimeZone,
+    name: String,
+}
+
+impl ErasureTimeZone {
+    /// UTC, the default.
+    pub fn utc() -> Self {
+        Self {
+            tz: jiff::tz::TimeZone::UTC,
+            name: "UTC".to_owned(),
+        }
+    }
+
+    /// Parses an IANA time zone name. Refused: an unknown name; a bare abbreviation or rule name
+    /// (`IST` is India, Israel or Ireland; `EST` never observes daylight saving); a fixed offset
+    /// (`+05:30`, `Etc/GMT-5`); a name in other letter case than the database's (`asia/kolkata`),
+    /// so the same name works in every language.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        if name == "UTC" || name == "Etc/UTC" {
+            return Ok(Self::utc());
+        }
+        let hint = "use an IANA name such as Asia/Kolkata, America/New_York or UTC";
+        if !name.contains('/') {
+            return Err(format!(
+                "time zone {name:?}: a bare abbreviation, rule name or offset is ambiguous or \
+ignores daylight saving; {hint}"
+            ));
+        }
+        if name.starts_with("Etc/") {
+            return Err(format!(
+                "time zone {name:?}: a fixed offset ignores daylight saving; {hint}"
+            ));
+        }
+        let tz = jiff::tz::db()
+            .get(name)
+            .map_err(|_| format!("time zone {name:?} is not in the time zone database; {hint}"))?;
+        match tz.iana_name() {
+            Some(found) if found == name => Ok(Self {
+                tz,
+                name: name.to_owned(),
+            }),
+            Some(found) => Err(format!("time zone {name:?}: write it as {found:?}")),
+            None => Err(format!("time zone {name:?}: {hint}")),
+        }
+    }
+
+    /// The IANA name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Today's date (`YYYY-MM-DD`) in this zone, from the system clock.
+    pub fn today(&self) -> String {
+        self.date_at(jiff::Timestamp::now())
+    }
+
+    /// The date (`YYYY-MM-DD`) in this zone at `epoch_secs` seconds after 1970-01-01T00:00Z.
+    pub fn today_at(&self, epoch_secs: i64) -> Option<String> {
+        jiff::Timestamp::from_second(epoch_secs)
+            .ok()
+            .map(|t| self.date_at(t))
+    }
+
+    fn date_at(&self, t: jiff::Timestamp) -> String {
+        self.tz.to_datetime(t).date().to_string()
+    }
+
+    /// Refuses a `today` after today's date in this zone (no tolerance: the zone is known). A
+    /// `today` that is not a date passes here; the erasure operation refuses it with its own
+    /// message.
+    pub fn check_not_after_today(&self, today: &str) -> Result<(), &'static str> {
+        self.check_at(today, &self.today())
+    }
+
+    fn check_at(&self, today: &str, zone_today: &str) -> Result<(), &'static str> {
+        match (days_from_civil(today), days_from_civil(zone_today)) {
+            (Some(day), Some(now)) if day > now => Err(
+                "today is after today's date in the configured erasure time zone: a later day \
+would erase data before its retention ends; pass today's date (or use process_due_today; only a \
+test that moves time forward allows a future day, explicitly)",
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// `date` plus `days` (negative to subtract).
 pub fn add_days(date: &str, days: i64) -> Option<String> {
     let (y, m, d) = civil_from_days(days_from_civil(date)?.checked_add(days)?);
@@ -223,6 +314,64 @@ mod tests {
             rule: RetentionRule::Until(d.into()),
             trigger_occurred_on: None,
         }
+    }
+
+    #[test]
+    fn erasure_time_zone_names() {
+        for good in [
+            "UTC",
+            "Etc/UTC",
+            "Asia/Kolkata",
+            "America/New_York",
+            "Europe/London",
+        ] {
+            assert!(super::ErasureTimeZone::parse(good).is_ok(), "{good}");
+        }
+        assert_eq!(
+            super::ErasureTimeZone::parse("Etc/UTC").unwrap().name(),
+            "UTC"
+        );
+        for (bad, says) in [
+            ("IST", "ambiguous"),
+            ("EST", "ambiguous"),
+            ("+05:30", "ambiguous"),
+            ("UTC+5:30", "ambiguous"),
+            ("", "ambiguous"),
+            ("Etc/GMT-5", "fixed offset"),
+            ("Asia/Bangalore", "not in the time zone database"),
+            ("asia/kolkata", "write it as \"Asia/Kolkata\""),
+            ("../../etc/passwd", "not in the time zone database"),
+        ] {
+            let e = super::ErasureTimeZone::parse(bad).unwrap_err();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn erasure_time_zone_dates() {
+        let z = |n| super::ErasureTimeZone::parse(n).unwrap();
+        let (utc, ist, ny) = (z("UTC"), z("Asia/Kolkata"), z("America/New_York"));
+        // 2026-12-31T18:29:59Z and 18:30:00Z: the day turns in India (UTC+05:30) at 18:30 UTC.
+        assert_eq!(ist.today_at(1_798_741_799).unwrap(), "2026-12-31");
+        assert_eq!(ist.today_at(1_798_741_800).unwrap(), "2027-01-01");
+        assert_eq!(utc.today_at(1_798_741_800).unwrap(), "2026-12-31");
+        // New York: midnight is 05:00Z in winter (EST) and 04:00Z in summer (EDT); clocks move on
+        // 2027-03-14 and 2027-11-07.
+        assert_eq!(ny.today_at(1_805_000_399).unwrap(), "2027-03-13"); // 2027-03-14T04:59:59Z
+        assert_eq!(ny.today_at(1_805_000_400).unwrap(), "2027-03-14"); // 05:00Z (EST midnight)
+        assert_eq!(ny.today_at(1_805_083_199).unwrap(), "2027-03-14"); // 2027-03-15T03:59:59Z
+        assert_eq!(ny.today_at(1_805_083_200).unwrap(), "2027-03-15"); // 04:00Z (EDT midnight)
+        assert_eq!(ny.today_at(1_825_559_999).unwrap(), "2027-11-06"); // 2027-11-07T03:59:59Z
+        assert_eq!(ny.today_at(1_825_560_000).unwrap(), "2027-11-07"); // 04:00Z (EDT midnight)
+        assert_eq!(ny.today_at(1_825_649_999).unwrap(), "2027-11-07"); // 2027-11-08T04:59:59Z
+        assert_eq!(ny.today_at(1_825_650_000).unwrap(), "2027-11-08"); // 05:00Z (EST midnight)
+        // The guard is exact in a zone: today passes, tomorrow is refused.
+        assert!(ist.check_at("2027-01-01", "2027-01-01").is_ok());
+        assert!(ist.check_at("2026-01-01", "2027-01-01").is_ok());
+        assert!(ist.check_at("2027-01-02", "2027-01-01").is_err());
+        assert!(ist.check_at("not-a-date", "2027-01-01").is_ok());
+        assert!(utc.check_not_after_today(&utc.today()).is_ok());
+        assert!(utc.check_not_after_today("2999-01-01").is_err());
     }
 
     fn after(

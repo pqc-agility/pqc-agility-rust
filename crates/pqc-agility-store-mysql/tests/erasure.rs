@@ -722,6 +722,90 @@ fn retention_aware_erasure() {
     new_key(&long, "kyc-pii");
     long_chain(&svc, &tamper, &org, &long);
     erasure_checkpoints(&svc, &tamper);
+    today_guards(&svc, || {
+        MySqlErasureService::new(
+            erase_pool.clone(),
+            "security_keys",
+            "security_subject_keys",
+            chain.clone(),
+        )
+        .unwrap()
+    });
+}
+
+/// A future day is refused (exactly with a time zone, with one day of tolerance without), a
+/// checkpoint check with no checkpoints is refused, and the job without a date uses the zone's
+/// today.
+fn today_guards(svc: &MySqlErasureService, fresh: impl Fn() -> MySqlErasureService) {
+    use pqc_agility_core::provisioning::ProvisioningResult;
+    use pqc_agility_core::retention::ErasureTimeZone;
+    use std::collections::HashMap;
+    let refused = |r: ProvisioningResult<()>, says: &str| {
+        let e = r.unwrap_err().to_string();
+        assert!(e.starts_with("invalid request") && e.contains(says), "{e}");
+    };
+    let utc = ErasureTimeZone::utc().today();
+    assert_eq!(svc.today(), utc);
+    assert!(svc.time_zone().is_none());
+    let after_tomorrow = add_days(&utc, 2).unwrap();
+    refused(
+        svc.process_due(&after_tomorrow, 1, &actor("JOB"))
+            .map(|_| ()),
+        "after the clock's date",
+    );
+    refused(
+        svc.request_erasure(
+            None,
+            &uuid(),
+            None,
+            "DSR-FUTURE",
+            &after_tomorrow,
+            &actor("DSR"),
+        )
+        .map(|_| ()),
+        "after the clock's date",
+    );
+    // One day of tolerance without a zone: tomorrow's UTC date passes the guard.
+    svc.process_due(&add_days(&utc, 1).unwrap(), 1, &actor("JOB"))
+        .unwrap();
+    refused(
+        svc.verify_event_chain_with_checkpoints(None, &[], &HashMap::new())
+            .map(|_| ()),
+        "no checkpoints to check",
+    );
+
+    let zone = ErasureTimeZone::parse("Pacific/Kiritimati").unwrap();
+    let zoned = fresh().with_time_zone(zone.clone());
+    assert_eq!(
+        zoned.time_zone().map(ErasureTimeZone::name),
+        Some("Pacific/Kiritimati")
+    );
+    let today = zoned.today();
+    assert_eq!(today, zone.today());
+    refused(
+        zoned
+            .process_due(&add_days(&today, 1).unwrap(), 1, &actor("JOB"))
+            .map(|_| ()),
+        "configured erasure time zone",
+    );
+    refused(
+        zoned
+            .request_erasure(
+                None,
+                &uuid(),
+                None,
+                "DSR-FUTURE",
+                &add_days(&today, 1).unwrap(),
+                &actor("DSR"),
+            )
+            .map(|_| ()),
+        "configured erasure time zone",
+    );
+    zoned.process_due(&today, 1, &actor("JOB")).unwrap();
+    zoned.process_due_today(1, &actor("JOB")).unwrap();
+    zoned
+        .process_due_allow_future_day(&add_days(&today, 1).unwrap(), 1, &actor("JOB"))
+        .unwrap();
 }
 
 fn exec<P: Into<mysql::Params>>(pool: &MySqlPool, sql: &str, params: P) -> u64 {
@@ -1302,7 +1386,11 @@ fn erasure_checkpoints(svc: &MySqlErasureService, tamper: &MySqlPool) {
     assert!(rebuilt.is_ok(), "{rebuilt:?}");
     let err = checked.unwrap_err().to_string();
     assert!(err.contains("differs from checkpoint"), "{err}");
-    assert!(stored_only.is_ok(), "{stored_only:?}");
+    // The stored rows alone do not catch it: an older checkpoint still passes, and with none left
+    // the check is refused (no checkpoints to check), never passed as checked.
+    if let Err(e) = &stored_only {
+        assert!(e.to_string().contains("no checkpoints to check"), "{e}");
+    }
     assert!(external.is_err());
     assert_eq!(check(&[copy], &trusted).unwrap(), report);
 }

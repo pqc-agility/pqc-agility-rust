@@ -98,6 +98,18 @@ fn open(f: Open, config: &Value) -> u64 {
     h
 }
 
+/// Opening that must fail: the error message.
+fn open_err(f: Open, config: &Value) -> String {
+    let cfg = c(&config.to_string());
+    let mut h: u64 = 0;
+    let mut err: *mut c_char = ptr::null_mut();
+    // SAFETY: NUL-terminated config; valid output pointers.
+    let rc = unsafe { f(cfg.as_ptr(), &mut h, &mut err) };
+    assert_ne!(rc, PQCA_OK);
+    assert!(!err.is_null());
+    take(err)
+}
+
 fn call(f: Call, h: u64, op: &str, req: &Value) -> Result<Value, Value> {
     let (op, req) = (c(op), c(&req.to_string()));
     let mut resp: *mut c_char = ptr::null_mut();
@@ -597,6 +609,63 @@ fn jobs(db: Db, host: &str, port: &str) {
         .unwrap_err()["reason"],
         "invalid_request"
     );
+    // Today's date in the erasure time zone (none configured: the UTC date), and the daily job
+    // without a date; allow_future_day without a day is refused.
+    let today = h.erasure("today", &json!({})).unwrap();
+    assert_eq!(
+        today,
+        json!({"today": pqc_agility_core::retention::ErasureTimeZone::utc().today(), "time_zone": null})
+    );
+    let none_due = h
+        .erasure("process_due", &json!({"limit": 1000, "actor": operator}))
+        .unwrap();
+    assert_eq!(none_due["erased"], json!([]), "{none_due}");
+    assert_eq!(
+        h.erasure(
+            "process_due",
+            &json!({"actor": operator, "allow_future_day": true})
+        )
+        .unwrap_err()["reason"],
+        "invalid_request"
+    );
+    // A named zone: today in that zone, and the refusal is exact (tomorrow there is refused).
+    let mut zoned = erasure_config.clone();
+    zoned["erasure"] = json!({"time_zone": "Pacific/Kiritimati"});
+    let z = open(pqca_erasure_open as Open, &zoned);
+    let kiritimati = pqc_agility_core::retention::ErasureTimeZone::parse("Pacific/Kiritimati")
+        .unwrap()
+        .today();
+    assert_eq!(
+        call(pqca_erasure_call, z, "today", &json!({})).unwrap(),
+        json!({"today": kiritimati, "time_zone": "Pacific/Kiritimati"})
+    );
+    let tomorrow = pqc_agility_core::retention::add_days(&kiritimati, 1).unwrap();
+    assert_eq!(
+        call(
+            pqca_erasure_call,
+            z,
+            "process_due",
+            &json!({"today": tomorrow, "actor": operator})
+        )
+        .unwrap_err()["reason"],
+        "invalid_request"
+    );
+    pqca_erasure_close(z);
+    for (zone, says) in [
+        ("IST", "ambiguous"),
+        ("+05:30", "ambiguous"),
+        ("Etc/GMT-5", "fixed offset"),
+        ("asia/kolkata", "Asia/Kolkata"),
+        ("Mars/Olympus_Mons", "not in the time zone database"),
+    ] {
+        let mut bad = erasure_config.clone();
+        bad["erasure"] = json!({"time_zone": zone});
+        let e = open_err(pqca_erasure_open as Open, &bad);
+        assert!(
+            e.contains("erasure.time_zone") && e.contains(says),
+            "{zone}: {e}"
+        );
+    }
     let due = h
         .erasure(
             "process_due",

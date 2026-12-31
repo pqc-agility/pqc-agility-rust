@@ -43,7 +43,8 @@ use pqc_agility_core::provisioning::{
     ActorContext, ProvisioningError, ProvisioningResult, hex, unhex32,
 };
 use pqc_agility_core::retention::{
-    LabelDecision, RetentionConstraint, RetentionRule, check_not_after_clock_today, decide, is_date,
+    ErasureTimeZone, LabelDecision, RetentionConstraint, RetentionRule,
+    check_not_after_clock_today, decide, is_date,
 };
 
 use crate::policy::dbe;
@@ -72,6 +73,7 @@ pub struct PgErasureService {
     k: String,
     s: String,
     chain: Arc<ProviderChain>,
+    time_zone: Option<ErasureTimeZone>,
 }
 
 impl std::fmt::Debug for PgErasureService {
@@ -94,7 +96,37 @@ impl PgErasureService {
             k: ident(keys_schema)?.to_owned(),
             s: ident(subject_schema)?.to_owned(),
             chain,
+            time_zone: None,
         })
+    }
+
+    /// Reckons erasure dates in `time_zone` (an IANA name, see [`ErasureTimeZone::parse`]): [`Self::today`]
+    /// and [`Self::process_due_today`] use it, and the future-day refusal becomes exact (no day of
+    /// tolerance). Without it, today is the UTC date and the refusal allows one day.
+    #[must_use]
+    pub fn with_time_zone(mut self, time_zone: ErasureTimeZone) -> Self {
+        self.time_zone = Some(time_zone);
+        self
+    }
+
+    /// The configured erasure time zone, if any.
+    pub fn time_zone(&self) -> Option<&ErasureTimeZone> {
+        self.time_zone.as_ref()
+    }
+
+    /// Today's date (`YYYY-MM-DD`) in the configured erasure time zone (UTC without one).
+    pub fn today(&self) -> String {
+        self.time_zone
+            .as_ref()
+            .map_or_else(|| ErasureTimeZone::utc().today(), ErasureTimeZone::today)
+    }
+
+    fn check_today(&self, today: &str) -> ProvisioningResult<()> {
+        match &self.time_zone {
+            Some(z) => z.check_not_after_today(today),
+            None => check_not_after_clock_today(today),
+        }
+        .map_err(ProvisioningError::Invalid)
     }
 
     fn now() -> (SystemTime, i64) {
@@ -685,8 +717,8 @@ impl PgErasureService {
     /// Records an erasure request (for one label, or all) and erases every label in scope whose
     /// constraints have passed on `today` (`YYYY-MM-DD`); the rest is deferred.
     ///
-    /// `today` is today's date (UTC) from the clock: a day more than one day after the clock's
-    /// date is refused (`invalid_request`), as it would erase data before its retention ends
+    /// `today` is today's date from the clock, in the configured erasure time zone (UTC without one): a
+    /// later day is refused (without a zone, a day more than one day after the clock's UTC date) (`invalid_request`), as it would erase data before its retention ends
     /// ([`Self::request_erasure_allow_future_day`] for tests).
     pub fn request_erasure(
         &self,
@@ -697,7 +729,7 @@ impl PgErasureService {
         today: &str,
         actor: &ActorContext,
     ) -> ProvisioningResult<ErasureDecision> {
-        check_not_after_clock_today(today).map_err(ProvisioningError::Invalid)?;
+        self.check_today(today)?;
         self.request_erasure_allow_future_day(
             org_id,
             data_subject_id,
@@ -824,8 +856,8 @@ impl PgErasureService {
     /// erased, so the application can clear the subject's blind indexes for those labels
     /// (`StorageBinding::clear_blind_indexes_for_subject`) and erase its own mapping data.
     ///
-    /// `today` is today's date (UTC) from the clock: a day more than one day after the clock's
-    /// date is refused (`invalid_request`), as it would erase data before its retention ends
+    /// `today` is today's date from the clock, in the configured erasure time zone (UTC without one): a
+    /// later day is refused (without a zone, a day more than one day after the clock's UTC date) (`invalid_request`), as it would erase data before its retention ends
     /// ([`Self::process_due_allow_future_day`] for tests).
     pub fn process_due(
         &self,
@@ -833,8 +865,18 @@ impl PgErasureService {
         limit: u32,
         actor: &ActorContext,
     ) -> ProvisioningResult<Vec<ErasedLabel>> {
-        check_not_after_clock_today(today).map_err(ProvisioningError::Invalid)?;
+        self.check_today(today)?;
         self.process_due_allow_future_day(today, limit, actor)
+    }
+
+    /// [`Self::process_due`] for today's date in the configured erasure time zone (UTC without one):
+    /// what a daily job calls, so it never passes a date.
+    pub fn process_due_today(
+        &self,
+        limit: u32,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<Vec<ErasedLabel>> {
+        self.process_due_allow_future_day(&self.today(), limit, actor)
     }
 
     /// [`Self::process_due`] on any day, a future one included: only for tests and simulations that

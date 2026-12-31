@@ -649,6 +649,9 @@ struct Deployment {
     key_ttl_by_label: Vec<(String, u64)>,
     accept_v1_subject_values: bool,
     audit_checkpoints: Value,
+    /// `erasure.time_zone`: the IANA zone in which erasure dates are reckoned (none: UTC, with one
+    /// day of tolerance in the future-day refusal).
+    erasure_time_zone: Option<pqc_agility_core::retention::ErasureTimeZone>,
     provisioning: Value,
     /// The language and runtime of the part, for the provider inventory (set by each language
     /// package; `Rust` otherwise).
@@ -784,6 +787,7 @@ impl Deployment {
                 "cache",
                 "subject_values",
                 "audit_checkpoints",
+                "erasure",
                 "provisioning",
                 "language_runtime",
             ],
@@ -988,6 +992,14 @@ impl Deployment {
         let accept_v1_subject_values = cfg(bool_field(&subject_values, "accept_v1", true))?;
         let audit_checkpoints = c.get("audit_checkpoints").cloned().unwrap_or(Value::Null);
         AuditCheckpoints::check(&audit_checkpoints)?;
+        let erasure = c.get("erasure").cloned().unwrap_or(Value::Null);
+        only_keys(&erasure, "erasure", &["time_zone"])?;
+        let erasure_time_zone = cfg(opt_str(&erasure, "time_zone"))?
+            .map(|name| {
+                pqc_agility_core::retention::ErasureTimeZone::parse(name)
+                    .map_err(|e| Error::config(format!("erasure.time_zone: {e}")))
+            })
+            .transpose()?;
 
         let language_runtime = match cfg(opt_str(&c, "language_runtime"))? {
             None => "Rust".to_owned(),
@@ -1021,6 +1033,7 @@ impl Deployment {
             key_ttl_by_label,
             accept_v1_subject_values,
             audit_checkpoints,
+            erasure_time_zone,
             provisioning,
             language_runtime,
             connections: std::cell::RefCell::new(Vec::new()),

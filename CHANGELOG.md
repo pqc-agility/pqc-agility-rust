@@ -9,6 +9,20 @@ says what to check when you update.
 
 ### Added
 
+- Erasure dates in a named time zone: configuration `erasure.time_zone`, an IANA name such as
+  `Asia/Kolkata` or `America/New_York`, default UTC. `Erasure::today` gives today's date there,
+  `Erasure::process_due_today` runs the daily job for it (the job no longer passes a date), and
+  the future-day refusal becomes exact (without a zone, one day of tolerance stays). An unknown
+  name, a bare abbreviation or rule name (`IST`, `EST`), a fixed offset (`+05:30`, `Etc/GMT-5`), or
+  other letter case than the time zone database's is refused at startup (`invalid_config`).
+  Stores: `with_time_zone`, `today`, `process_due_today`; core: `retention::ErasureTimeZone`. C
+  library: a `today` operation (`{today, time_zone}`), and `process_due` without `today`. Times
+  stay in UTC in the database. Design note: the zone is only for calendar dates (when a retention
+  period ends in a place); an application converts its users' times itself. IANA names carry the
+  daylight saving rules, which abbreviations and offsets do not; a zone per tenant may follow.
+  New dependency: `jiff` 1.1.1 (MIT OR Unlicense), reading the operating system's time zone
+  database and falling back to a bundled copy (`jiff-tzdb`) where there is none (Windows, slim
+  containers).
 - Signed checkpoints of the erasure event chain (`AUDIT_CHECKPOINT:v1` with chain name
   `data_subject_erasure_events`, contracts Section 4.5; vector `erasure-checkpoint-001`).
   `Erasure::write_checkpoint` signs the chain head with the `audit_checkpoints` signer, which

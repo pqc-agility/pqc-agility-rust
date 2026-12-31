@@ -213,6 +213,7 @@ pub mod operations {
         "replay_erasure_events",
         "write_erasure_checkpoint",
         "erasure_checkpoints",
+        "today",
     ];
     /// The core handle.
     pub const CORE: &[&str] = &[
@@ -581,6 +582,7 @@ pub mod operations {
         ("replay_erasure_events", &["actor", "since_epoch_ms"]),
         ("write_erasure_checkpoint", &[]),
         ("erasure_checkpoints", &[]),
+        ("today", &[]),
     ];
     pub(crate) const CORE_FIELDS: &[(&str, &[&str])] = &[
         (

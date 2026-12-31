@@ -340,12 +340,20 @@ impl CoreHandle {
                 "cache",
                 "subject_values",
                 "audit_checkpoints",
+                "erasure",
                 "provisioning",
             ],
         )?;
         let subject_values = c.get("subject_values").cloned().unwrap_or(Value::Null);
         only_keys(&subject_values, "subject_values", &["accept_v1"])?;
         let accept_v1_subject_values = cfg(bool_field(&subject_values, "accept_v1", true))?;
+        // Used by the erasure handle; checked here too, so one configuration fails the same way.
+        let erasure = c.get("erasure").cloned().unwrap_or(Value::Null);
+        only_keys(&erasure, "erasure", &["time_zone"])?;
+        if let Some(name) = cfg(opt_str(&erasure, "time_zone"))? {
+            pqc_agility_core::retention::ErasureTimeZone::parse(name)
+                .map_err(|e| FfiError::config(format!("erasure.time_zone: {e}")))?;
+        }
         if c.get("config_version").and_then(Value::as_u64) != Some(1) {
             return Err(FfiError::config("config_version must be 1"));
         }

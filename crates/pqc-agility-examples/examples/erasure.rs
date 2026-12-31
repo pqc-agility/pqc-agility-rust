@@ -135,9 +135,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("tax ID: {}", String::from_utf8_lossy(&kept));
 
     // The scheduled job, run on the first day after the retention ends, erases the rest and
-    // reports the labels, so the application can clear their blind indexes. A real job passes
-    // today's date from the clock to `process_due`, which refuses a later day; this example
-    // moves time forward to 2032, so it says so explicitly.
+    // reports the labels, so the application can clear their blind indexes. A real job calls
+    // `process_due_today` (today's date in `erasure.time_zone`, UTC without one); `process_due`
+    // with a date refuses a later day, and this example moves time forward to 2032, so it says so
+    // explicitly.
     let done = erasure.process_due_allow_future_day("2032-01-01", 100, &actor("JOB"))?;
     let labels: Vec<&str> = done
         .iter()

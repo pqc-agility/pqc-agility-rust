@@ -139,17 +139,21 @@ impl ErasureHandle {
                 .to_string()
             }
             "process_due" => {
-                let process = if bool_field(&req, "allow_future_day", false)? {
-                    Erasure::process_due_allow_future_day
-                } else {
-                    Erasure::process_due
+                let limit = opt_u32(&req, "limit")?.unwrap_or(100);
+                let allow = bool_field(&req, "allow_future_day", false)?;
+                // Without `today`: today's date in the configured erasure time zone.
+                let erased = match opt_str(&req, "today")? {
+                    None if allow => {
+                        return Err(FfiError::request(
+                            "process_due: allow_future_day needs today (the day to process)",
+                        ));
+                    }
+                    None => e.process_due_today(limit, &actor(&req)?)?,
+                    Some(today) if allow => {
+                        e.process_due_allow_future_day(today, limit, &actor(&req)?)?
+                    }
+                    Some(today) => e.process_due(today, limit, &actor(&req)?)?,
                 };
-                let erased = process(
-                    e,
-                    str_field(&req, "today")?,
-                    opt_u32(&req, "limit")?.unwrap_or(100),
-                    &actor(&req)?,
-                )?;
                 json!({ "erased": erased.iter().map(erased_json).collect::<Vec<_>>() }).to_string()
             }
             "set_legal_hold" => {
@@ -244,6 +248,7 @@ impl ErasureHandle {
                 let signer = self.checkpoints.signer()?;
                 e.write_checkpoint(signer.as_ref())?.to_json().to_string()
             }
+            "today" => json!({ "today": e.today(), "time_zone": e.time_zone() }).to_string(),
             "erasure_checkpoints" => {
                 let list = e.checkpoints()?;
                 json!({ "checkpoints": list.iter().map(pqca::checkpoint::AuditCheckpoint::to_json).collect::<Vec<_>>() })
