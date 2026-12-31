@@ -10,7 +10,7 @@ says what to check when you update.
 ### Added
 
 - Erasure dates in a named time zone: configuration `erasure.time_zone`, an IANA name such as
-  `Asia/Kolkata` or `America/New_York`, default UTC. `Erasure::today` gives today's date there,
+  `Asia/Kolkata` or `America/New_York`; none by default (the UTC date). `Erasure::today` gives today's date there,
   `Erasure::process_due_today` runs the daily job for it (the job no longer passes a date), and
   the future-day refusal becomes exact (without a zone, one day of tolerance stays). An unknown
   name, a bare abbreviation or rule name (`IST`, `EST`), a fixed offset (`+05:30`, `Etc/GMT-5`), or
