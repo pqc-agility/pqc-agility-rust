@@ -998,8 +998,8 @@ impl Deployment {
         AuditCheckpoints::check(&audit_checkpoints)?;
         let erasure = c.get("erasure").cloned().unwrap_or(Value::Null);
         only_keys(&erasure, "erasure", &["time_zone", "allow_simulated_dates"])?;
-        let erasure_allow_simulated_dates =
-            cfg(bool_field(&erasure, "allow_simulated_dates", false))?;
+        let erasure_allow_simulated_dates = bool_field(&erasure, "allow_simulated_dates", false)
+            .map_err(|_| Error::config("erasure.allow_simulated_dates must be true or false"))?;
         let erasure_time_zone = cfg(opt_str(&erasure, "time_zone"))?
             .map(|name| {
                 pqc_agility_core::retention::ErasureTimeZone::parse(name)
