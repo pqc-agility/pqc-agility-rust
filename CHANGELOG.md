@@ -7,6 +7,37 @@ says what to check when you update.
 
 ## [Unreleased]
 
+0.2.0 starts afresh: every stored time is in microseconds, and a 0.2.0 library needs a new
+database. Data written by 0.1.0 is not read (there is no upgrade script; we are in beta).
+
+### Fresh-start notes
+
+- Create a new database from the 0.2.0 schema, protect your data again with 0.2.0 (read it with
+  0.1.0-beta.15, write it with 0.2.0), and retire the old database. Keep the old backups only as
+  long as your retention rules require; 0.2.0 does not read them.
+- Chain verification reports an event written before 0.2.0 by name ("written before 0.2.0 ...
+  needs a new database") instead of as altered.
+
+### Changed
+
+- Times in microseconds, UTC: every `*_datetime` (`timestamp(6)`, `DATETIME(6)`) and its
+  `*_datetime_epoch` (microseconds since 1970-01-01T00:00Z) come from one clock reading, so they
+  agree to the microsecond. MySQL no longer pads milliseconds. UUIDv7 identifiers keep
+  milliseconds, as RFC 9562 defines them.
+- Chain formats `AUDIT_EVENT:v2`, `ERASURE_EVENT:v2` and `AUDIT_CHECKPOINT:v2` (field
+  `created_epoch_us`): the epoch in the hash is in microseconds. The new tags make an older
+  library refuse the new data instead of misreading it.
+- Erasure replay after a restore takes `since_epoch_us` (microseconds; a value in milliseconds or
+  later than now is refused).
+- Policy-pack imports write their epochs in microseconds.
+
+### Added
+
+- Configuration `erasure.allow_simulated_dates` (default false). A simulated future date
+  (`simulate_future_date`, the `*_simulate_future_date` methods) is refused unless it is true:
+  set it only for tests that move time forward, never where erasure runs on real data.
+- Fuzz target `core_requests`: core operations as JSON requests through the C library.
+
 ## [0.1.0-beta.15] - 2027-01-01
 
 The last 0.1.0 release. Users of 0.1.0-beta.14 and earlier should upgrade: erasure no longer
