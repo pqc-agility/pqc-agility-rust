@@ -7,6 +7,14 @@ says what to check when you update.
 
 ## [Unreleased]
 
+## [0.1.0-beta.15] - 2027-01-01
+
+The last 0.1.0 release. Users of 0.1.0-beta.14 and earlier should upgrade: erasure no longer
+runs on a future day by mistake, the erasure event chain can be certified by signed checkpoints,
+and its verification reads the chain in pages. 0.2.0 starts afresh, with times in microseconds
+and a fresh database (see the specification's
+[project status](https://github.com/pqc-agility/spec/blob/main/docs/project-status.md)).
+
 ### Added
 
 - Erasure dates in a named time zone: configuration `erasure.time_zone`, an IANA name such as
@@ -516,7 +524,8 @@ listed here, with that fixed.
 
 First public beta.
 
-[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.14...HEAD
+[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.15...HEAD
+[0.1.0-beta.15]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.14...v0.1.0-beta.15
 [0.1.0-beta.14]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.13...v0.1.0-beta.14
 [0.1.0-beta.13]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.12...v0.1.0-beta.13
 [0.1.0-beta.12]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.11...v0.1.0-beta.12
