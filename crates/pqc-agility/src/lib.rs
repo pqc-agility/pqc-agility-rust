@@ -279,8 +279,9 @@ fn change_marks_error(e: &StoreError) -> Error {
     };
     if code.is_some_and(|c| matches!(c.as_str(), "42P01" | "42S02" | "42703" | "42S22")) {
         return Error::config(format!(
-            "the key change check cannot read its marks ({}): apply the schema upgrade \
-             upgrades/2026-12-erasure-head.sql, or set cache.key_change_check to \"off\"",
+            "the key change check cannot read its marks ({}): the database was not created \
+             from the 0.2.0 schema (0.2.0 needs a new database), or set \
+             cache.key_change_check to \"off\"",
             e.message()
         ));
     }
