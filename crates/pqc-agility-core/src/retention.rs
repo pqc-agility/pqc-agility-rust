@@ -328,11 +328,13 @@ mod tests {
             assert!(super::TimeZone::parse(good).is_ok(), "{good}");
         }
         assert_eq!(super::TimeZone::parse("Etc/UTC").unwrap().name(), "UTC");
-        // A link (an older name) is accepted as written; the current name is preferred.
-        assert_eq!(
-            super::TimeZone::parse("Asia/Calcutta").unwrap().name(),
-            "Asia/Calcutta"
-        );
+        // A link (an older name) is accepted as written where the time zone database has it. On
+        // Linux the system database is used, and some distributions ship links separately
+        // (Ubuntu's tzdata-legacy); the bundled database elsewhere has them.
+        match super::TimeZone::parse("Asia/Calcutta") {
+            Ok(z) => assert_eq!(z.name(), "Asia/Calcutta"),
+            Err(e) => assert!(e.contains("not in the time zone database"), "{e}"),
+        }
         for (bad, says) in [
             ("Zulu", "ambiguous"),
             ("EST5EDT", "ambiguous"),
