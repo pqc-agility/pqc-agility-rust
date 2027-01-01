@@ -77,9 +77,10 @@ pub fn check_schema_series(found: &[String]) -> Result<(), String> {
     match found {
         [s] if s == SCHEMA_SERIES => Ok(()),
         [] => Err(format!(
-            "the database was not created from the {SCHEMA_SERIES} schema (security_keys.schema_versions \
-is missing or empty): 0.2.0 started afresh and needs a new database (see the fresh-start notes in \
-the 0.2.0 changelog)"
+            "the database was not created from the {SCHEMA_SERIES} schema (table schema_versions \
+is missing or empty in the keys schema): check that the configuration names the right database \
+and keys schema; 0.2.0 started afresh and needs a new database (see the fresh-start notes in the \
+0.2.0 changelog)"
         )),
         other => Err(format!(
             "the database was created from the {} schema; this library needs a database created \

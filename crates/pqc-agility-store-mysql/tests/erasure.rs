@@ -1037,7 +1037,7 @@ fn fixes_after_review(
         some(&["cancelled"])
     );
 
-    // L2: `since` must be milliseconds and not in the future.
+    // L2: `since` must be microseconds and not in the future.
     // Milliseconds (as before 0.2.0) and a later time are refused.
     for bad in [
         1_766_016_000_000,

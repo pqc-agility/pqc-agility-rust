@@ -11,7 +11,7 @@
 # =============================================================================
 set -euo pipefail
 PATTERN='unsafe \{|unsafe fn|unsafe extern|unsafe impl|unsafe trait|#\[unsafe\('
-ALLOWED='^(crates/pqc-agility-provider-openssl/src/ffi\.rs|crates/pqc-agility-ffi/src/abi\.rs|crates/pqc-agility-ffi/tests/[a-z_]+\.rs|fuzz/fuzz_targets/[a-z_]+\.rs)$'
+ALLOWED='^(crates/pqc-agility-provider-openssl/src/ffi\.rs|crates/pqc-agility-ffi/src/abi\.rs|crates/pqc-agility-ffi/tests/[a-z_]+\.rs|fuzz/fuzz_targets/(c_abi|core_requests)\.rs)$'
 
 found=$(grep -rlE "$PATTERN" --include='*.rs' crates fuzz 2>/dev/null | sort || true)
 outside=$(printf '%s\n' "$found" | grep -vE "$ALLOWED" | grep -v '^$' || true)

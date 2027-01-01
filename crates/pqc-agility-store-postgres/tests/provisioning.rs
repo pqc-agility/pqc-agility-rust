@@ -780,6 +780,30 @@ fn counterparties_and_tampered_audit_chain() {
         "UPDATE security_keys.key_lifecycle_audit_log SET details_json = jsonb_set(details_json, '{reason}', '\"contract ended\"') WHERE audit_event_id = $1::text::uuid",
     );
     assert_eq!(p.verify_audit_chain().unwrap(), before);
+
+    // An epoch in milliseconds (as before 0.2.0) is named as written before 0.2.0, or altered.
+    let epoch: i64 = c
+        .query_one(
+            "SELECT event_datetime_epoch FROM security_keys.key_lifecycle_audit_log WHERE audit_event_id = $1::text::uuid",
+            &[&id],
+        )
+        .unwrap()
+        .get(0);
+    let set_epoch = |c: &mut postgres::Client, v: i64| {
+        c.execute(
+            "UPDATE security_keys.key_lifecycle_audit_log SET event_datetime_epoch = $1 WHERE audit_event_id = $2::text::uuid",
+            &[&v, &id],
+        )
+        .unwrap();
+    };
+    set_epoch(c, epoch / 1000);
+    let err = p.verify_audit_chain().unwrap_err().to_string();
+    set_epoch(c, epoch);
+    assert!(
+        err.contains("before 0.2.0") && err.contains("new database"),
+        "{err}"
+    );
+    assert_eq!(p.verify_audit_chain().unwrap(), before);
 }
 
 #[test]

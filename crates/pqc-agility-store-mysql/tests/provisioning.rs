@@ -770,6 +770,24 @@ fn counterparties_and_tampered_audit_chain() {
     )
     .unwrap();
     assert_eq!(p.verify_audit_chain().unwrap(), before);
+
+    // An epoch in milliseconds (as before 0.2.0) is named as written before 0.2.0, or altered.
+    let epoch: i64 = c
+        .exec_first(
+            "SELECT event_datetime_epoch FROM security_keys.key_lifecycle_audit_log WHERE audit_event_id = ?",
+            (&id,),
+        )
+        .unwrap()
+        .unwrap();
+    let set_epoch = "UPDATE security_keys.key_lifecycle_audit_log SET event_datetime_epoch = ? WHERE audit_event_id = ?";
+    c.exec_drop(set_epoch, (epoch / 1000, &id)).unwrap();
+    let err = p.verify_audit_chain().unwrap_err().to_string();
+    c.exec_drop(set_epoch, (epoch, &id)).unwrap();
+    assert!(
+        err.contains("before 0.2.0") && err.contains("new database"),
+        "{err}"
+    );
+    assert_eq!(p.verify_audit_chain().unwrap(), before);
 }
 
 #[test]

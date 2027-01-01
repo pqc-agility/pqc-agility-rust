@@ -47,11 +47,14 @@ impl UtcMicros {
         self.0 / 1000
     }
 
-    /// The same instant as a system time, for a driver that binds one.
+    /// The same instant as a system time, for a driver that binds one. A time the platform cannot
+    /// hold becomes 9999-12-31T23:59:59Z (the latest database datetime), never 1970: an expiry
+    /// that overflows stays in the future.
     pub fn system_time(self) -> SystemTime {
         UNIX_EPOCH
             .checked_add(Duration::from_micros(self.0))
-            .unwrap_or(UNIX_EPOCH)
+            .or_else(|| UNIX_EPOCH.checked_add(Duration::from_secs(253_402_300_799)))
+            .unwrap_or(UNIX_EPOCH) // unreachable: every supported platform holds the year 9999
     }
 
     /// `YYYY-MM-DD HH:MM:SS.ffffff` (UTC), as a `DATETIME(6)` or `timestamp(6)` value.
@@ -101,8 +104,9 @@ pub const MIN_EPOCH_US: u64 = 100_000_000_000_000;
 pub fn chain_event_mismatch(kind: &str, id: &str, epoch: u64) -> String {
     if epoch < MIN_EPOCH_US {
         format!(
-            "{kind} event {id} was written before 0.2.0 (times in milliseconds); 0.2.0 starts \
-afresh and needs a new database (see the fresh-start notes in the 0.2.0 changelog)"
+            "{kind} event {id} has a time in milliseconds: it was written before 0.2.0, or \
+altered; 0.2.0 starts afresh and needs a new database (see the fresh-start notes in the 0.2.0 \
+changelog)"
         )
     } else {
         format!("{kind} event {id} was altered")

@@ -12,12 +12,40 @@ database. Data written by 0.1.0 is not read (there is no upgrade script; we are 
 
 ### Fresh-start notes
 
-- Create a new database from the 0.2.0 schema, protect your data again with 0.2.0 (read it with
-  0.1.0-beta.15, write it with 0.2.0), and retire the old database. Keep the old backups only as
-  long as your retention rules require; 0.2.0 does not read them.
-- Chain verification refuses an event written before 0.2.0 (an epoch in milliseconds, below
-  10^14) and names it ("written before 0.2.0 ... needs a new database"), even when its hash
-  matches.
+A 0.2.0 library opens only a database created from the 0.2.0 schema. Moving from 0.1.0:
+
+1. Reach 0.1.0-beta.15 first. From beta.13 or beta.14, run that release's upgrade scripts (they
+   are in the 0.1.0-beta.15 release, not in the 0.2.0 schema).
+2. Finish pending erasures in the old database, or note them to request again after the move:
+   an erasure requested in 0.2.0 does not reach the old database or its backups.
+3. Create a new database from the 0.2.0 schema: the files of your database's folder in
+   `spec/schema/` (`mysql`, `mariadb` or `postgresql`), in number order, `09_roles_and_grants.sql`
+   included. It holds the library's tables only; your application tables follow your own schema.
+4. Provision again with 0.2.0: key versions, field policies, counterparties and checkpoint signers.
+   New keys are created; keep the old keys and their secret store while you still hold data or
+   backups protected with them.
+5. Move the data: a process on 0.1.0-beta.15 opens each value from the old database, and a
+   process on 0.2.0 protects it into the new one. A package loads one library version per process,
+   so these are two processes; pass the plaintext only in memory or over a local channel you
+   trust, never through files or logs.
+6. Stop 0.1.0 senders and let queues drain: a 0.2.0 receiver refuses a 0.1.0 message as stale.
+   Then switch every service to 0.2.0 together.
+7. Check the move: open a few moved values, and verify the audit and erasure chains of the new
+   database.
+
+The old database keeps its audit and erasure chains as a record; 0.2.0 does not read it, and
+its backups follow your retention rules.
+
+What the library says when something is left over:
+
+- At startup, a database from before 0.2.0 is refused (`invalid_config`): "the database was not
+  created from the 0.2 schema (table schema_versions is missing or empty in the keys schema) ...".
+  Point the configuration at the new database, and check the keys schema it names.
+- Chain verification names an event written before 0.2.0 (an epoch in milliseconds, below
+  10^14), even when its hash matches: "... has a time in milliseconds: it was written before
+  0.2.0, or altered". It appears when old rows were copied into a 0.2.0 database (use a
+  database created from the 0.2.0 schema instead), or when an event was changed.
+- `erasure.time_zone` is refused as an unknown key: move it to the top-level `time_zone`.
 
 ### Changed
 
@@ -27,12 +55,13 @@ database. Data written by 0.1.0 is not read (there is no upgrade script; we are 
   milliseconds, as RFC 9562 defines them.
 - The labels stay as they are (`AUDIT_EVENT:v1`, `ERASURE_EVENT:v1`, `AUDIT_CHECKPOINT:v1`,
   `WIRE:v1`); only the epochs in them are now in microseconds, and the checkpoint field is
-  `created_datetime_epoch`. An older library does not refuse 0.2.0 data by its label: it would
-  read the times as milliseconds. Run one version against one database, and update every
+  `created_datetime_epoch`. An older library does not refuse 0.2.0 data by its label: it fails
+  where a column was renamed, and elsewhere it would read the times as milliseconds. Run one version against one database, and update every
   service together.
 - Messages: the envelope field `sent_datetime_epoch` (was `timestamp_epoch_ms`) is in
   microseconds. Opening takes `now_datetime_epoch` (microseconds) and `window_seconds` (was
-  `now_epoch_ms` and `window_ms`). A message from a 0.1.0 sender is refused as stale.
+  `now_epoch_ms` and `window_ms`; divide a window in milliseconds by 1000). A message from a
+  0.1.0 sender is refused as stale.
 - The `Clock` port (`now_datetime_epoch`), security log events (`event_datetime_epoch`, counts
   `since_datetime_epoch`) and the replay guard's expiry (`expires_datetime`) are in
   microseconds.
@@ -51,7 +80,8 @@ database. Data written by 0.1.0 is not read (there is no upgrade script; we are 
   names what was found. The erasure operator role reads the table (new grant).
 - Configuration `erasure.allow_simulated_dates` (default false). A simulated future date
   (`simulate_future_date`, the `*_simulate_future_date` methods) is refused unless it is true:
-  set it only for tests that move time forward, never where erasure runs on real data.
+  set it only for tests that move time forward, never where erasure runs on real data. Tests
+  that simulated dates in 0.1.0-beta.15 need this setting.
 - Fuzz target `core_requests`: core operations as JSON requests through the C library.
 
 ## [0.1.0-beta.15] - 2027-01-01

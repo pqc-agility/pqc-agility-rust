@@ -232,7 +232,7 @@ fn side(d: &Deployment, layout: &Layout) -> Result<Side> {
         use pqc_agility_store_postgres::binding::{PgInlineBinding, PgSidecarBinding};
         let cfg = d.pg_config()?;
         let schema = cfg.app_schema.clone().ok_or_else(missing_schema)?;
-        let pool = cfg.pool()?;
+        let pool = crate::pg_pool(&cfg)?;
         Ok(match layout {
             Layout::Inline(t) => {
                 let b = Arc::new(PgInlineBinding::new(pool, &schema, vec![t.clone()])?);
@@ -259,7 +259,7 @@ fn side(d: &Deployment, layout: &Layout) -> Result<Side> {
         use pqc_agility_store_mysql::binding::{MySqlInlineBinding, MySqlSidecarBinding};
         let cfg = d.mysql_config()?;
         let schema = cfg.app_schema.clone().ok_or_else(missing_schema)?;
-        let pool = cfg.pool()?;
+        let pool = crate::mysql_pool(&cfg)?;
         Ok(match layout {
             Layout::Inline(t) => {
                 let b = Arc::new(MySqlInlineBinding::new(pool, &schema, vec![t.clone()])?);

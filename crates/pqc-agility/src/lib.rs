@@ -267,9 +267,6 @@ fn clean_name(v: &str, max: usize) -> Option<String> {
     .then(|| v.to_owned())
 }
 
-/// Why an engine cannot read the key change marks at open. Only a missing table or column
-/// points to the schema upgrade; a connection, login or TLS failure keeps its own reason, so a
-/// wrong password is not reported as a missing upgrade.
 /// A PostgreSQL pool for a database created from this library's schema series.
 fn pg_pool(
     cfg: &pqc_agility_store_postgres::PgConfig,
@@ -290,6 +287,9 @@ fn mysql_pool(
     Ok(pool)
 }
 
+/// Why an engine cannot read the key change marks at open. Only a missing table or column
+/// points to the schema upgrade; a connection, login or TLS failure keeps its own reason, so a
+/// wrong password is not reported as a missing upgrade.
 fn change_marks_error(e: &StoreError) -> Error {
     use pqc_agility_core::crypto_core::StoreDetail;
     use pqc_agility_core::engine::StoreErrorKind;
