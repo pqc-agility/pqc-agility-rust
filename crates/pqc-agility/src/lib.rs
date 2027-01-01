@@ -124,8 +124,75 @@ fn record_inventory_once(
                 m.insert(key, now);
             }
         }
-        Err(e) => warn_line(&inventory_warning(part, &Error::from(e))),
+        Err(e) => {
+            // A provisioning or erasure part warns once per process (it may be opened often);
+            // the engine, opened once, warns on each failure.
+            if part == "engine" || first_warning(part) {
+                warn_line(&inventory_warning(part, &Error::from(e)));
+            }
+        }
     }
+}
+
+/// True the first time `part` asks in this process.
+fn first_warning(part: &str) -> bool {
+    static WARNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    WARNED.lock().is_ok_and(|mut w| {
+        let new = !w.iter().any(|p| p == part);
+        if new {
+            w.push(part.to_owned());
+        }
+        new
+    })
+}
+
+/// Records the provider inventory of a part that is not the engine (provisioning, erasure):
+/// its providers and its connections, once an hour at most. Without a node name or service name
+/// nothing is recorded, and one `inventory_not_recorded` line says why; the part still opens.
+fn record_part_inventory(
+    d: &Deployment,
+    part: &str,
+    database_key: &str,
+    write: impl FnOnce(&pqc_agility_core::chain::InventoryContext<'_>) -> ProvisioningResult<u64>,
+) {
+    let context = (|| -> Result<(String, String, Arc<ProviderChain>)> {
+        let service = d.service_name.clone().ok_or_else(|| {
+            Error::config("service_name is required to record the provider inventory")
+        })?;
+        Ok((service, d.node_id()?, d.chain()?))
+    })();
+    let (service, node_id, chain) = match context {
+        Ok(c) => c,
+        Err(e) => {
+            // Once per part and process: a service that opens parts often is not flooded.
+            if first_warning(part) {
+                warn_line(&inventory_warning(part, &e));
+            }
+            return;
+        }
+    };
+    let registry: Vec<&str> = pqc_agility_core::policy::registry_algorithms().collect();
+    let report = chain.check(&registry);
+    let connections = d.connections();
+    let key = format!(
+        "{part}|{database_key}|{service}|{node_id}|{}|{}|{report:?}",
+        d.language_runtime,
+        ConnectionTls::list_json(&connections),
+    );
+    let ctx = pqc_agility_core::chain::InventoryContext {
+        chain: &chain,
+        report: &report,
+        service_name: &service,
+        node_id: &node_id,
+        language_runtime: &d.language_runtime,
+        connections: &connections,
+    };
+    record_inventory_once(key, part, || {
+        write(&ctx).map_err(|e| match e {
+            ProvisioningError::Store(s) => s,
+            other => StoreError::invalid_input(other.to_string()),
+        })
+    });
 }
 
 /// How often a long-running engine records its inventory again (well within the evaluator's
@@ -670,6 +737,8 @@ struct Deployment {
     key_ttl_by_label: Vec<(String, u64)>,
     accept_v1_subject_values: bool,
     audit_checkpoints: Value,
+    /// `erasure_checkpoints`: the erasure chain's own signer and trusted keys, if present.
+    erasure_checkpoints: Option<Value>,
     /// `time_zone`: the IANA zone in which calendar dates are reckoned, for erasure and for the
     /// policy checks on new key versions (none: UTC, with one day of tolerance in the erasure
     /// future-day refusal). Stored times stay UTC.
@@ -767,6 +836,26 @@ impl Deployment {
         }
     }
 
+    /// The `time_zone_not_set` line: without `time_zone`, calendar dates (erasure days, policy
+    /// dates) are UTC dates, and the future-day refusal allows one day.
+    fn time_zone_warning(&self, part: &str) -> Option<String> {
+        self.time_zone.is_none().then(|| {
+            serde_json::json!({
+                "pqca_warning": "time_zone_not_set",
+                "part": part,
+                "message": "time_zone is not set: calendar dates are UTC dates, and a date one day \
+            ahead of UTC is still accepted; set time_zone to the IANA zone the dates are meant in",
+            })
+            .to_string()
+        })
+    }
+
+    fn warn_time_zone(&self, part: &str) {
+        if let Some(line) = self.time_zone_warning(part) {
+            warn_line(&line);
+        }
+    }
+
     /// The name of this node in the provider inventory: `<database prefix>_NODE_ID`, else
     /// `HOSTNAME`, else `COMPUTERNAME`, else the Linux host name. Refused in the production
     /// profile when none is set; `development` in the development profile.
@@ -812,6 +901,7 @@ impl Deployment {
                 "cache",
                 "subject_values",
                 "audit_checkpoints",
+                "erasure_checkpoints",
                 "erasure",
                 "provisioning",
                 "language_runtime",
@@ -1017,7 +1107,15 @@ impl Deployment {
         only_keys(&subject_values, "subject_values", &["accept_v1"])?;
         let accept_v1_subject_values = cfg(bool_field(&subject_values, "accept_v1", true))?;
         let audit_checkpoints = c.get("audit_checkpoints").cloned().unwrap_or(Value::Null);
-        AuditCheckpoints::check(&audit_checkpoints)?;
+        AuditCheckpoints::check(&audit_checkpoints, "audit_checkpoints")?;
+        let erasure_checkpoints = c
+            .get("erasure_checkpoints")
+            .filter(|v| !v.is_null())
+            .cloned();
+        if let Some(section) = &erasure_checkpoints {
+            AuditCheckpoints::check(section, "erasure_checkpoints")?;
+            AuditCheckpoints::check_separate(&audit_checkpoints, section)?;
+        }
         let erasure = c.get("erasure").cloned().unwrap_or(Value::Null);
         only_keys(&erasure, "erasure", &["allow_simulated_dates"])?;
         let erasure_allow_simulated_dates = bool_field(&erasure, "allow_simulated_dates", false)
@@ -1066,6 +1164,7 @@ impl Deployment {
             key_ttl_by_label,
             accept_v1_subject_values,
             audit_checkpoints,
+            erasure_checkpoints,
             time_zone,
             erasure_allow_simulated_dates,
             provisioning,
@@ -1577,7 +1676,13 @@ impl Provisioning {
                 None => p,
             })
         };
+        checkpoints::note_signer(&d, &d.audit_checkpoints, "audit_checkpoints");
         d.warn_tls12("provisioning");
+        d.warn_time_zone("provisioning");
+        record_part_inventory(&d, "provisioning", &d.database_prefix, |ctx| match &inner {
+            Self::Postgres(p) => p.record_inventory(ctx),
+            Self::MySql(p) => p.record_inventory(ctx),
+        });
         Ok(inner)
     }
 
@@ -1962,12 +2067,14 @@ impl Provisioning {
 
     /// [`Provisioning::verify_audit_chain`], and checks the chain against signed checkpoints
     /// under `trusted_keys` (from configuration, never from the database): a rebuilt chain, or
-    /// removed events, fail.
+    /// removed events, fail. The report says what the checkpoints covered; to require coverage,
+    /// check `report.checkpoints` with
+    /// [`CheckpointCoverage::require`](checkpoint::CheckpointCoverage::require).
     pub fn verify_audit_chain_with(
         &self,
         checkpoints: &[AuditCheckpoint],
-        trusted_keys: &std::collections::HashMap<String, Vec<u8>>,
-    ) -> ProvisioningResult<u64> {
+        trusted_keys: &checkpoint::TrustedKeys,
+    ) -> ProvisioningResult<pqc_agility_core::provisioning::AuditChainReport> {
         match self {
             Self::Postgres(p) => p.verify_audit_chain_with(checkpoints, trusted_keys),
             Self::MySql(p) => p.verify_audit_chain_with(checkpoints, trusted_keys),
@@ -2008,6 +2115,22 @@ mod tls_tests {
             deployment(profile, "PQCA_T3").production_tls13(&mut tls13_only);
             assert_eq!(tls13_only, expected, "{profile} {setting:?}");
         }
+    }
+
+    #[test]
+    fn a_missing_time_zone_is_named_in_a_warning_line() {
+        let line = deployment("production", "PQCA_TZ1")
+            .time_zone_warning("erasure")
+            .unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["pqca_warning"], "time_zone_not_set");
+        assert_eq!(v["part"], "erasure");
+        let zoned = Deployment::parse(
+            r#"{"config_version": 1, "profile": "production", "service_name": "t", "time_zone": "Asia/Kolkata",
+                "database": {"kind": "postgresql", "env_prefix": "PQCA_TZ2"}}"#,
+        )
+        .unwrap();
+        assert!(zoned.time_zone_warning("erasure").is_none());
     }
 }
 

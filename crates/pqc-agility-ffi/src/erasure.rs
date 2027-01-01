@@ -64,7 +64,7 @@ impl ErasureHandle {
     /// the erasure operator's database settings.
     pub fn open(config_json: &str) -> FfiResult<Self> {
         Ok(Self {
-            checkpoints: pqca::AuditCheckpoints::from_config(config_json)?,
+            checkpoints: pqca::AuditCheckpoints::for_erasure(config_json)?,
             inner: Erasure::from_config(config_json)?,
         })
     }
@@ -201,6 +201,7 @@ impl ErasureHandle {
                         unchained_before_upgrade: 0,
                         last_row_hash: hash.to_owned(),
                         last_erasure_event_id: None,
+                        checkpoints: pqca::checkpoint::CheckpointCoverage::default(),
                     }),
                     _ => {
                         return Err(FfiError::request(
@@ -212,11 +213,16 @@ impl ErasureHandle {
                 // optionally the stored rows; signatures under the configured trusted keys. A
                 // request that names checkpoints and ends with none is refused; one that names
                 // none checks the chain alone.
+                let rule = crate::coverage_rule(&req)?;
                 let include_stored = bool_field(&req, "include_stored", false)?;
                 let with_checkpoints = req.get("checkpoints").is_some() || include_stored;
-                let mut list = checkpoint_list(&req)?;
+                let given = checkpoint_list(&req)?;
+                let stored = e.checkpoints()?;
+                let missing = (!include_stored && !given.is_empty())
+                    .then(|| pqca::checkpoint::stored_not_in_copies(&stored, &given));
+                let mut list = given;
                 if include_stored {
-                    list.extend(e.checkpoints()?);
+                    list.extend(stored);
                 }
                 let r = if with_checkpoints {
                     e.verify_event_chain_with_checkpoints(
@@ -229,20 +235,20 @@ impl ErasureHandle {
                 } else {
                     e.verify_event_chain()?
                 };
-                // Each checkpoint counted once (a copy kept outside and its stored row are one).
-                let checked = list
-                    .iter()
-                    .map(|c| c.checkpoint_id.as_str())
-                    .collect::<std::collections::HashSet<_>>()
-                    .len();
-                json!({
-                    "checkpoints_checked": checked,
-                    "events": r.events,
-                    "unchained_before_upgrade": r.unchained_before_upgrade,
-                    "last_row_hash": r.last_row_hash,
-                    "last_erasure_event_id": r.last_erasure_event_id,
-                })
-                .to_string()
+                crate::require_coverage(&r.checkpoints, rule)?;
+                let mut out = serde_json::Map::new();
+                out.insert("events".into(), json!(r.events));
+                out.insert(
+                    "unchained_before_upgrade".into(),
+                    json!(r.unchained_before_upgrade),
+                );
+                out.insert("last_row_hash".into(), json!(r.last_row_hash));
+                out.insert(
+                    "last_erasure_event_id".into(),
+                    json!(r.last_erasure_event_id),
+                );
+                crate::coverage_fields(&mut out, &r.checkpoints, missing);
+                Value::Object(out).to_string()
             }
             "write_erasure_checkpoint" => {
                 let signer = self.checkpoints.signer()?;
@@ -257,7 +263,32 @@ impl ErasureHandle {
             "replay_erasure_events" => {
                 let since = crate::core_form::opt_u64_any(&req, "since_datetime_epoch")?
                     .ok_or_else(|| FfiError::request("since_datetime_epoch is required"))?;
-                let r = e.replay_erasure_events(since, &actor(&req)?)?;
+                // With trusted keys configured, the stored checkpoints are checked by default, with
+                // any copies given, before anything is replayed (and the coverage rule).
+                let rule = crate::coverage_rule(&req)?;
+                let trusted = self.checkpoints.trusted_keys();
+                let include_stored = bool_field(&req, "include_stored", !trusted.is_empty())?;
+                let mut list = checkpoint_list(&req)?;
+                if include_stored {
+                    list.extend(e.checkpoints()?);
+                }
+                // Checkpoints were asked for (named, or by the trusted keys' default) and none
+                // are there: refused, so a replay never passes on checkpoints it did not check
+                // (deleted rows, a copy store that returned nothing).
+                if list.is_empty() && (include_stored || req.get("checkpoints").is_some()) {
+                    return Err(FfiError::request(
+                        "no checkpoints to check: with trusted keys, the replay checks the stored \
+checkpoints and the copies given, and there are none; pass the copies kept outside the database, \
+or include_stored false to replay on the hash chain alone",
+                    ));
+                }
+                let r = e.replay_erasure_events_with_checkpoints(
+                    since,
+                    &actor(&req)?,
+                    &list,
+                    trusted,
+                    rule,
+                )?;
                 json!({ "keys_deleted": r.keys_deleted, "hold_changes": r.hold_changes })
                     .to_string()
             }

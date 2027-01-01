@@ -448,6 +448,15 @@ pub const HISTORY_META: [&str; 6] = [
 /// The audit chain name.
 pub const AUDIT_CHAIN: &str = "key_lifecycle_audit_log";
 
+/// Result of verifying the key-lifecycle audit chain against signed checkpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditChainReport {
+    /// Events in the chain, all checked.
+    pub events: u64,
+    /// What the signed checkpoints covered.
+    pub checkpoints: crate::checkpoint::CheckpointCoverage,
+}
+
 /// The database value of a key status.
 pub fn status_str(s: KeyStatus) -> &'static str {
     match s {

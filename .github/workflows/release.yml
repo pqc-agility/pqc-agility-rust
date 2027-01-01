@@ -143,6 +143,15 @@ jobs:
             # Relocatable, versioned install name (set by the crate's build.rs from PQCA_ABI_MAJOR).
             major=$(tr -d '\r' < crates/pqc-agility-ffi/src/abi.rs | sed -n 's/^pub const PQCA_ABI_MAJOR: c_int = \([0-9]*\);$/\1/p')
             [ "$(otool -D "$lib" | tail -n 1)" = "@rpath/libpqc_agility.$major.dylib" ] || { otool -D "$lib"; exit 1; }
+            # A valid code signature: arm64 loads only signed code, and the linker signs it ad hoc
+            # (it must still be valid after the checks above). The x86_64 library, cross-built on
+            # this arm64 runner, may have none: it is signed ad hoc here, then verified the same way.
+            if ! codesign --verify --strict --verbose=2 "$lib"; then
+              [ "$arch" = x86_64 ] || { echo "$lib: the linker's signature is not valid"; exit 1; }
+              codesign --force --sign - "$lib"
+              codesign --verify --strict --verbose=2 "$lib"
+            fi
+            codesign --display --verbose=2 "$lib" 2>&1 | grep -E '^(Identifier|Format|Signature)=' || true
             mkdir -p "out/$t" && cp "$lib" "out/$t/"
           done
       - name: Rosetta 2, to load the x86_64 Mac library on this arm64 runner

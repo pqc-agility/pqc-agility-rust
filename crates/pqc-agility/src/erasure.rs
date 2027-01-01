@@ -4,10 +4,9 @@
 //! configuration's `database.env_prefix` names that user's settings. Retention comes first:
 //! a label is erased only when no retention rule and no legal hold keeps it.
 
-use std::collections::HashMap;
-
-use pqc_agility_core::checkpoint::{AuditCheckpoint, CheckpointSigner};
-use pqc_agility_core::provisioning::{ActorContext, ProvisioningResult};
+use pqc_agility_core::checkpoint::{AuditCheckpoint, CheckpointSigner, CoverageRule, TrustedKeys};
+use pqc_agility_core::engine::StoreError;
+use pqc_agility_core::provisioning::{ActorContext, ProvisioningError, ProvisioningResult};
 
 pub use pqc_agility_core::erasure::{
     Deferral, ErasedLabel, ErasureDecision, EventChainReport, HoldRelease, LegalHold, ReplayReport,
@@ -70,7 +69,16 @@ impl Erasure {
             None => erasure,
         }
         .with_simulated_dates(d.erasure_allow_simulated_dates);
+        match &d.erasure_checkpoints {
+            Some(section) => crate::checkpoints::note_signer(&d, section, "erasure_checkpoints"),
+            None => crate::checkpoints::note_signer(&d, &d.audit_checkpoints, "audit_checkpoints"),
+        }
         d.warn_tls12("erasure");
+        d.warn_time_zone("erasure");
+        crate::record_part_inventory(&d, "erasure", &d.database_prefix, |ctx| match &erasure {
+            Self::Postgres(s) => s.record_inventory(ctx),
+            Self::MySql(s) => s.record_inventory(ctx),
+        });
         Ok(erasure)
     }
 
@@ -305,8 +313,9 @@ impl Erasure {
     }
 
     /// Writes a signed checkpoint of the erasure event chain (`AUDIT_CHECKPOINT:v1` with chain
-    /// name `data_subject_erasure_events`; contracts Section 4.5) with the signer of the
-    /// configuration's `audit_checkpoints` section, which serves both chains. The erasure
+    /// name `data_subject_erasure_events`; contracts Section 4.5) with the erasure chain's signer
+    /// ([`AuditCheckpoints::for_erasure`](crate::AuditCheckpoints::for_erasure): the
+    /// `erasure_checkpoints` section, or `audit_checkpoints` when there is none). The erasure
     /// operator's credentials need permission to sign with that key. Copy the result
     /// ([`AuditCheckpoint::to_json`]) outside the database: a write-once bucket, a ticket, or a
     /// log service.
@@ -317,7 +326,7 @@ impl Erasure {
     /// # use pqc_agility::AuditCheckpoints;
     /// # use pqc_agility::erasure::Erasure;
     /// # fn example(erasure: &Erasure, config_json: &str) -> Result<(), Box<dyn std::error::Error>> {
-    /// let settings = AuditCheckpoints::from_config(config_json)?;
+    /// let settings = AuditCheckpoints::for_erasure(config_json)?;
     /// let checkpoint = erasure.write_checkpoint(settings.signer()?.as_ref())?;
     /// println!("{}", checkpoint.to_json()); // keep this copy outside the database
     /// // Later: the chain must match every checkpoint, external copies included.
@@ -347,12 +356,15 @@ impl Erasure {
     /// chain, or one past the end of the chain fail. Events appended after the latest checkpoint
     /// are checked only by the hash chain. No checkpoints at all is refused (`invalid_request`),
     /// so a missing set of copies never passes as checked: to check the chain alone, use
-    /// [`Self::verify_event_chain`].
+    /// [`Self::verify_event_chain`]. A checkpoint given twice (a copy and its stored row) counts
+    /// once; one signed by a `disabled` key is skipped and listed in the report. To require
+    /// coverage, check `report.checkpoints` with
+    /// [`CheckpointCoverage::require`](pqc_agility_core::checkpoint::CheckpointCoverage::require).
     pub fn verify_event_chain_with_checkpoints(
         &self,
         previous: Option<&EventChainReport>,
         checkpoints: &[AuditCheckpoint],
-        trusted_keys: &HashMap<String, Vec<u8>>,
+        trusted_keys: &TrustedKeys,
     ) -> ProvisioningResult<EventChainReport> {
         both!(self, s => s.verify_event_chain_with_checkpoints(previous, checkpoints, trusted_keys))
     }
@@ -368,12 +380,40 @@ impl Erasure {
     /// `since_datetime_epoch` is Unix microseconds, not later than now (`invalid_request` otherwise).
     /// A key created after its erasure event is kept. Each data subject whose keys changed gets
     /// a `replayed` erasure event recorded under `actor`.
+    ///
+    /// This checks the hash chain only: where checkpoints are kept, use
+    /// [`Self::replay_erasure_events_with_checkpoints`], so events removed before the restore
+    /// and covered by a checkpoint stop the replay.
     pub fn replay_erasure_events(
         &self,
         since_datetime_epoch: u64,
         actor: &ActorContext,
     ) -> ProvisioningResult<ReplayReport> {
         self.verify_event_chain()?;
+        both!(self, s => s.replay_erasure_events(since_datetime_epoch, actor))
+    }
+
+    /// [`Self::replay_erasure_events`], after verifying the erasure event chain against the
+    /// given checkpoints (the copies kept outside the database, and the stored ones if wanted)
+    /// under `trusted_keys`, with the coverage `rule`. An empty list checks the chain alone, and
+    /// then passes only a rule that requires no checkpoint. Replays nothing if any check fails.
+    pub fn replay_erasure_events_with_checkpoints(
+        &self,
+        since_datetime_epoch: u64,
+        actor: &ActorContext,
+        checkpoints: &[AuditCheckpoint],
+        trusted_keys: &TrustedKeys,
+        rule: CoverageRule,
+    ) -> ProvisioningResult<ReplayReport> {
+        let report = if checkpoints.is_empty() {
+            self.verify_event_chain()?
+        } else {
+            self.verify_event_chain_with_checkpoints(None, checkpoints, trusted_keys)?
+        };
+        report
+            .checkpoints
+            .require(rule)
+            .map_err(|e| ProvisioningError::Store(StoreError::data(e)))?;
         both!(self, s => s.replay_erasure_events(since_datetime_epoch, actor))
     }
 }

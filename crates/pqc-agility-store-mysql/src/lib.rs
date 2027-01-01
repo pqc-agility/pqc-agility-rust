@@ -27,7 +27,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use mysql::prelude::Queryable;
 use mysql::{OptsBuilder, SslOpts};
-use pqc_agility_core::chain::{CapabilityReport, ConnectionTls, ProviderChain};
+use pqc_agility_core::chain::{CapabilityReport, ConnectionTls, InventoryContext, ProviderChain};
 use pqc_agility_core::credentials::DatabaseCredentials;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
@@ -609,15 +609,8 @@ impl Sql {
             // observation stays current for the CBOM. Two statements, not ON DUPLICATE KEY UPDATE:
             // MariaDB requires UPDATE on every inserted column for that, and the runtime role may
             // update only the two time columns.
-            inventory_insert: format!(
-                "INSERT INTO {k}.crypto_provider_inventory (observation_id, node_id, service_name, library_version, language_runtime, \
-                 backend, provider_name, provider_version, validated_module, cmvp_certificate, algorithms_json, observed_datetime, \
-                 observed_datetime_epoch, connections_json, content_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            ),
-            inventory_refresh: format!(
-                "UPDATE {k}.crypto_provider_inventory SET observed_datetime = ?, observed_datetime_epoch = ? \
-                 WHERE content_sha256 = ? AND observed_datetime_epoch < ?"
-            ),
+            inventory_insert: inventory_sql(k).0,
+            inventory_refresh: inventory_sql(k).1,
             tomb_check: format!(
                 "SELECT 1 FROM {k}.data_subject_tombstones WHERE org_id <=> ? AND data_subject_id = ? AND key_label = ? \
                  AND reinstated_datetime IS NULL LIMIT 1"
@@ -726,65 +719,19 @@ impl MySqlStore {
         language_runtime: &str,
         connections: &[ConnectionTls],
     ) -> StoreResult<u64> {
-        let connections = ConnectionTls::list_json(connections);
-        if service_name.is_empty() || node_id.is_empty() || language_runtime.is_empty() {
-            return Err(StoreError::invalid_input("inventory context"));
-        }
         let mut c = self.conn()?;
-        let mut written: u64 = 0;
-        for o in chain.observe(report) {
-            let clock = time::now();
-            let id = chain
-                .new_uuid_v7(clock.uuid_ms())
-                .ok_or(StoreError::unavailable("random"))?;
-            let backend = match o.backend {
-                Backend::Native => "native",
-                Backend::Core => "core",
-            };
-            let content = o.content_sha256(
-                env!("CARGO_PKG_VERSION"),
-                node_id,
+        write_inventory(
+            &mut c,
+            (&self.sql.inventory_insert, &self.sql.inventory_refresh),
+            &InventoryContext {
+                chain,
+                report,
                 service_name,
+                node_id,
                 language_runtime,
-                &connections,
-            );
-            let params: Vec<mysql::Value> = vec![
-                id.into(),
-                node_id.into(),
-                service_name.into(),
-                env!("CARGO_PKG_VERSION").into(),
-                language_runtime.into(),
-                backend.into(),
-                o.provider_name.as_str().into(),
-                o.provider_version.as_str().into(),
-                o.validated_module.into(),
-                o.cmvp_certificate.as_deref().into(),
-                o.algorithms_json().into(),
-                clock.datetime().into(),
-                clock.epoch_us_i64().into(),
-                connections.as_str().into(),
-                content.as_str().into(),
-            ];
-            match c.exec_drop(&self.sql.inventory_insert, params) {
-                Ok(()) => {}
-                Err(e) if is_duplicate(&e) => {
-                    let epoch = clock.epoch_us_i64();
-                    c.exec_drop(
-                        &self.sql.inventory_refresh,
-                        (
-                            clock.datetime(),
-                            epoch,
-                            content.as_str(),
-                            epoch.saturating_sub(3_600_000_000), // an hour in microseconds
-                        ),
-                    )
-                    .map_err(db)?;
-                }
-                Err(e) => return Err(db(e)),
-            }
-            written = written.saturating_add(1);
-        }
-        Ok(written)
+                connections,
+            },
+        )
     }
 
     /// Uses an existing pool.
@@ -954,6 +901,98 @@ fn subject_key(r: DskRow) -> StoreResult<WrappedSubjectKey> {
         legal_hold_reason,
         erasure_deferred: st == "erasure_deferred",
     })
+}
+
+/// The inventory insert and its hourly time refresh (one row per distinct observation). Two
+/// statements, not ON DUPLICATE KEY UPDATE: MariaDB requires UPDATE on every inserted column for
+/// that, and the writing roles may update only the two time columns.
+pub(crate) fn inventory_sql(k: &str) -> (String, String) {
+    (
+        format!(
+            "INSERT INTO {k}.crypto_provider_inventory (observation_id, node_id, service_name, library_version, language_runtime, \
+             backend, provider_name, provider_version, validated_module, cmvp_certificate, algorithms_json, observed_datetime, \
+             observed_datetime_epoch, connections_json, content_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ),
+        format!(
+            "UPDATE {k}.crypto_provider_inventory SET observed_datetime = ?, observed_datetime_epoch = ? \
+             WHERE content_sha256 = ? AND observed_datetime_epoch < ?"
+        ),
+    )
+}
+
+/// Writes one part's provider inventory rows with the statements of [`inventory_sql`]; returns
+/// the number of rows written. The engine, the provisioning part and the erasure part share it.
+pub(crate) fn write_inventory(
+    c: &mut PooledConn,
+    (insert, refresh): (&str, &str),
+    ctx: &InventoryContext<'_>,
+) -> StoreResult<u64> {
+    let InventoryContext {
+        chain,
+        report,
+        service_name,
+        node_id,
+        language_runtime,
+        connections,
+    } = *ctx;
+    let connections = ConnectionTls::list_json(connections);
+    if service_name.is_empty() || node_id.is_empty() || language_runtime.is_empty() {
+        return Err(StoreError::invalid_input("inventory context"));
+    }
+    let mut written: u64 = 0;
+    for o in chain.observe(report) {
+        let clock = time::now();
+        let id = chain
+            .new_uuid_v7(clock.uuid_ms())
+            .ok_or(StoreError::unavailable("random"))?;
+        let backend = match o.backend {
+            Backend::Native => "native",
+            Backend::Core => "core",
+        };
+        let content = o.content_sha256(
+            env!("CARGO_PKG_VERSION"),
+            node_id,
+            service_name,
+            language_runtime,
+            &connections,
+        );
+        let params: Vec<mysql::Value> = vec![
+            id.into(),
+            node_id.into(),
+            service_name.into(),
+            env!("CARGO_PKG_VERSION").into(),
+            language_runtime.into(),
+            backend.into(),
+            o.provider_name.as_str().into(),
+            o.provider_version.as_str().into(),
+            o.validated_module.into(),
+            o.cmvp_certificate.as_deref().into(),
+            o.algorithms_json().into(),
+            clock.datetime().into(),
+            clock.epoch_us_i64().into(),
+            connections.as_str().into(),
+            content.as_str().into(),
+        ];
+        match c.exec_drop(insert, params) {
+            Ok(()) => {}
+            Err(e) if is_duplicate(&e) => {
+                let epoch = clock.epoch_us_i64();
+                c.exec_drop(
+                    refresh,
+                    (
+                        clock.datetime(),
+                        epoch,
+                        content.as_str(),
+                        epoch.saturating_sub(3_600_000_000), // an hour in microseconds
+                    ),
+                )
+                .map_err(db)?;
+            }
+            Err(e) => return Err(db(e)),
+        }
+        written = written.saturating_add(1);
+    }
+    Ok(written)
 }
 
 impl KeyMetadataRepository for MySqlStore {

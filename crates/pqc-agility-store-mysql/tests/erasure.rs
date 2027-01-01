@@ -726,6 +726,7 @@ fn retention_aware_erasure() {
     let long = uuid();
     new_key(&long, "kyc-pii");
     long_chain(&svc, &tamper, &org, &long);
+    second_branch(&svc, &tamper);
     erasure_checkpoints(&svc, &tamper);
     today_guards(&svc, || {
         MySqlErasureService::new(
@@ -742,9 +743,9 @@ fn retention_aware_erasure() {
 /// checkpoint check with no checkpoints is refused, and the job without a date uses the zone's
 /// today.
 fn today_guards(svc: &MySqlErasureService, fresh: impl Fn() -> MySqlErasureService) {
+    use pqc_agility_core::checkpoint::TrustedKeys;
     use pqc_agility_core::provisioning::ProvisioningResult;
     use pqc_agility_core::retention::TimeZone;
-    use std::collections::HashMap;
     let refused = |r: ProvisioningResult<()>, says: &str| {
         let e = r.unwrap_err().to_string();
         assert!(e.starts_with("invalid request") && e.contains(says), "{e}");
@@ -770,11 +771,25 @@ fn today_guards(svc: &MySqlErasureService, fresh: impl Fn() -> MySqlErasureServi
         .map(|_| ()),
         "after the clock's date",
     );
+    // A trigger dated after today is refused (it has not occurred yet), as erasure dates are;
+    // only a service that allows simulated dates (as `svc` does) accepts one.
+    refused(
+        fresh()
+            .record_trigger(
+                None,
+                &uuid(),
+                "loan_settled",
+                &after_tomorrow,
+                &actor("LOAN-FUTURE"),
+            )
+            .map(|_| ()),
+        "occurred_on is after today's date",
+    );
     // One day of tolerance without a zone: tomorrow's UTC date passes the guard.
     svc.process_due(&add_days(&utc, 1).unwrap(), 1, &actor("JOB"))
         .unwrap();
     refused(
-        svc.verify_event_chain_with_checkpoints(None, &[], &HashMap::new())
+        svc.verify_event_chain_with_checkpoints(None, &[], &TrustedKeys::new())
             .map(|_| ()),
         "no checkpoints to check",
     );
@@ -1123,6 +1138,7 @@ fn fixes_after_review(
         unchained_before_upgrade: 0,
         last_row_hash: last_row_hash.to_owned(),
         last_erasure_event_id: None,
+        checkpoints: Default::default(),
     };
     // A saved hash no longer at its position, or more events saved than the chain has: removed.
     let err = svc
@@ -1233,6 +1249,49 @@ fn fixes_after_review(
 
 /// A chain longer than two pages of the verification walk (500 events a page): a report saved in
 /// the middle of the chain still checks out, and an event altered in the last page is caught.
+/// Two events that follow the same event (a second branch, possible only where the schema owner
+/// dropped the unique key on `prev_row_hash`) fail verification with a clean error, before the
+/// walk (red-team S1: the walk could otherwise multiply paths).
+fn second_branch(svc: &MySqlErasureService, tamper: &MySqlPool) {
+    let report = svc.verify_event_chain().unwrap();
+    let last = report.last_erasure_event_id.clone().unwrap();
+    let mut c = tamper.get_conn().unwrap();
+    let t = "security_keys.data_subject_erasure_events";
+    let prev: String = c
+        .exec_first(
+            format!("SELECT prev_row_hash FROM {t} WHERE erasure_event_id = ?"),
+            (&last,),
+        )
+        .unwrap()
+        .unwrap();
+    let before_prev: String = c
+        .exec_first(
+            format!("SELECT prev_row_hash FROM {t} WHERE row_hash = ?"),
+            (&prev,),
+        )
+        .unwrap()
+        .unwrap();
+    c.exec_drop(format!("DROP INDEX uk_dsee_prev ON {t}"), ())
+        .unwrap();
+    let set_prev = |c: &mut pqc_agility_store_mysql::PooledConn, hash: &str| {
+        c.exec_drop(
+            format!("UPDATE {t} SET prev_row_hash = ? WHERE erasure_event_id = ?"),
+            (hash, &last),
+        )
+        .unwrap();
+    };
+    set_prev(&mut c, &before_prev);
+    let err = svc.verify_event_chain().unwrap_err().to_string();
+    set_prev(&mut c, &prev);
+    c.exec_drop(
+        format!("CREATE UNIQUE INDEX uk_dsee_prev ON {t} (prev_row_hash)"),
+        (),
+    )
+    .unwrap();
+    assert!(err.contains("second branch"), "{err}");
+    assert_eq!(svc.verify_event_chain().unwrap(), report);
+}
+
 fn long_chain(svc: &MySqlErasureService, tamper: &MySqlPool, org: &str, subject: &str) {
     let hold_and_release = |n: usize| {
         for _ in 0..n {
@@ -1302,8 +1361,8 @@ fn erasure_checkpoints(svc: &MySqlErasureService, tamper: &MySqlPool) {
 
     use pqc_agility_core::audit::ErasureEvent;
     use pqc_agility_core::checkpoint::{
-        AuditCheckpoint, CheckpointHead, CheckpointSigner, KeyFileSigner, sign_checkpoint,
-        sign_checkpoint_for,
+        AuditCheckpoint, CheckpointHead, CheckpointSigner, KeyFileSigner, TrustedKeys,
+        sign_checkpoint, sign_checkpoint_for,
     };
     use pqc_agility_core::erasure::ERASURE_CHAIN;
     let chain = Arc::new(ProviderChain::new(
@@ -1311,20 +1370,33 @@ fn erasure_checkpoints(svc: &MySqlErasureService, tamper: &MySqlPool) {
         false,
     ));
     let (signer, _file) = KeyFileSigner::generate(chain.clone()).unwrap();
-    let trusted = HashMap::from([(signer.key_id().to_owned(), signer.public_key().unwrap())]);
+    let trusted = TrustedKeys::from(HashMap::from([(
+        signer.key_id().to_owned(),
+        signer.public_key().unwrap(),
+    )]));
     let report = svc.verify_event_chain().unwrap();
     let cp = svc.write_checkpoint(&signer).unwrap();
     assert_eq!(cp.chain_name, ERASURE_CHAIN);
     assert_eq!(cp.event_count, report.events);
-    assert_eq!(cp.last_audit_event_id, report.last_erasure_event_id);
+    assert_eq!(cp.last_event_id, report.last_erasure_event_id);
     let copy = AuditCheckpoint::from_json(&cp.to_json()).unwrap(); // kept outside the database
     assert!(svc.checkpoints().unwrap().contains(&cp));
-    let check = |list: &[AuditCheckpoint], keys: &HashMap<String, Vec<u8>>| {
+    // A verification against checkpoints reports what they covered: here the one checkpoint, at
+    // the end of the chain.
+    let covered = pqc_agility_core::erasure::EventChainReport {
+        checkpoints: pqc_agility_core::checkpoint::CheckpointCoverage {
+            checkpoints_checked: 1,
+            covered_events: report.events,
+            checkpoints_skipped: Vec::new(),
+        },
+        ..report.clone()
+    };
+    let check = |list: &[AuditCheckpoint], keys: &TrustedKeys| {
         svc.verify_event_chain_with_checkpoints(None, list, keys)
     };
     assert_eq!(
         check(std::slice::from_ref(&copy), &trusted).unwrap(),
-        report
+        covered
     );
     assert_eq!(
         svc.verify_event_chain_with_checkpoints(
@@ -1333,17 +1405,17 @@ fn erasure_checkpoints(svc: &MySqlErasureService, tamper: &MySqlPool) {
             &trusted
         )
         .unwrap(),
-        report
+        covered
     );
     let head = |count: u64| CheckpointHead {
         checkpoint_id: uuid(),
         event_count: count,
         last_row_hash: cp.last_row_hash,
-        last_audit_event_id: cp.last_audit_event_id.clone(),
+        last_event_id: cp.last_event_id.clone(),
         created_datetime_epoch: cp.created_datetime_epoch,
     };
     // Unknown signer key; a signature by another key under the trusted key's id.
-    let err = check(std::slice::from_ref(&copy), &HashMap::new())
+    let err = check(std::slice::from_ref(&copy), &TrustedKeys::new())
         .unwrap_err()
         .to_string();
     assert!(err.contains("trusted"), "{err}");
@@ -1368,7 +1440,7 @@ fn erasure_checkpoints(svc: &MySqlErasureService, tamper: &MySqlPool) {
     // An attacker with write access changes the last event's time (a field no hold record repeats)
     // and rebuilds its hash and the head:
     // the hash chain alone verifies, the checkpoint does not.
-    let last = cp.last_audit_event_id.clone().unwrap();
+    let last = cp.last_event_id.clone().unwrap();
     let rebuild = |epoch_us: Option<u64>| -> u64 {
         type Row = (
             Option<String>,
@@ -1445,5 +1517,5 @@ fn erasure_checkpoints(svc: &MySqlErasureService, tamper: &MySqlPool) {
         assert!(e.to_string().contains("no checkpoints to check"), "{e}");
     }
     assert!(external.is_err());
-    assert_eq!(check(&[copy], &trusted).unwrap(), report);
+    assert_eq!(check(&[copy], &trusted).unwrap(), covered);
 }

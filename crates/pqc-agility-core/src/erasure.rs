@@ -60,6 +60,8 @@ pub struct EventChainReport {
     pub last_row_hash: String,
     /// The last event in the chain, if any.
     pub last_erasure_event_id: Option<String>,
+    /// What the signed checkpoints covered (all zero when checked without checkpoints).
+    pub checkpoints: crate::checkpoint::CheckpointCoverage,
 }
 
 /// A legal hold placed through the erasure service.

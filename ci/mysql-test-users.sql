@@ -35,3 +35,7 @@ GRANT SELECT, UPDATE ON `security_keys`.`data_subject_erasure_chain_head` TO 'pq
 GRANT SELECT, UPDATE ON `security_keys`.`data_subject_legal_holds` TO 'pqca_tamper'@'%';
 GRANT SELECT, UPDATE ON `security_keys`.`data_subject_erasure_events` TO 'pqca_tamper'@'%';
 GRANT SELECT, DELETE ON `security_keys`.`data_subject_erasure_checkpoints` TO 'pqca_tamper'@'%';
+-- A schema owner could drop the unique keys on prev_row_hash: the rights to drop and restore them,
+-- to prove that verification refuses a chain with a second branch.
+GRANT INDEX ON `security_keys`.`key_lifecycle_audit_log` TO 'pqca_tamper'@'%';
+GRANT INDEX ON `security_keys`.`data_subject_erasure_events` TO 'pqca_tamper'@'%';

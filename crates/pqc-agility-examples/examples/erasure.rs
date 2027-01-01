@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 
-use pqc_agility::checkpoint::{CheckpointSigner, KeyFileSigner};
+use pqc_agility::checkpoint::{CheckpointSigner, KeyFileSigner, TrustedKeys};
 use pqc_agility::pqc_agility_core::retention::RetentionRule;
 use pqc_agility::{
     ActorContext, AssignmentSubject, CryptoSettings, Engine, FieldContext, FieldPolicySpec,
@@ -160,7 +160,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     // shorten the chain unnoticed. In production the signer is a KMS key (`audit_checkpoints` in
     // the configuration, `AuditCheckpoints::signer`); this example signs with a key in memory.
     let (signer, _key_file) = KeyFileSigner::generate(CryptoSettings::parse(&config)?.chain()?)?;
-    let trusted = HashMap::from([(signer.key_id().to_owned(), signer.public_key()?)]);
+    let trusted = TrustedKeys::from(HashMap::from([(
+        signer.key_id().to_owned(),
+        signer.public_key()?,
+    )]));
     let checkpoint = erasure.write_checkpoint(&signer)?; // keep checkpoint.to_json() outside the database
     let report = erasure.verify_event_chain_with_checkpoints(None, &[checkpoint], &trusted)?;
     println!(

@@ -18,7 +18,7 @@
 //! after the status change commits.
 
 use pqc_agility_core::time::UtcMicros;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -29,7 +29,7 @@ use pqc_agility_core::audit::{AuditEvent, GENESIS, canonical_details, canonical_
 use pqc_agility_core::cbom::{CbomInput, CbomKey, CbomOptions, CbomPurpose, to_cyclonedx};
 use pqc_agility_core::chain::{ConnectionTls, ProviderChain, ProviderObservation};
 use pqc_agility_core::checkpoint::{
-    AuditCheckpoint, CheckpointHead, CheckpointSigner, CheckpointWalk, sign_checkpoint,
+    AuditCheckpoint, CheckpointHead, CheckpointSigner, CheckpointWalk, TrustedKeys, sign_checkpoint,
 };
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{SecretKeyWriter, StoreError, ValidationCheck};
@@ -38,7 +38,7 @@ use pqc_agility_core::memory::generate_key_material;
 use pqc_agility_core::policy::{Finding, KeyVersionUse, ProviderUse, minus_months};
 use pqc_agility_core::provider::Backend;
 use pqc_agility_core::provisioning::{
-    AUDIT_CHAIN, AuditEntry, HISTORY_META, ROTATION_CANCELLABLE, TRACKED_TABLES,
+    AUDIT_CHAIN, AuditChainReport, AuditEntry, HISTORY_META, ROTATION_CANCELLABLE, TRACKED_TABLES,
     check_action_state_change, check_counterparty_status_change, check_key_status_change,
     check_rotation_step, clip, dedupe_findings, hex, opt_uuid, out_of_band_finding, status_str,
     unhex32,
@@ -198,6 +198,20 @@ impl PgProvisioning {
     pub fn with_time_zone(mut self, time_zone: pqc_agility_core::retention::TimeZone) -> Self {
         self.time_zone = Some(time_zone);
         self
+    }
+
+    /// Records this part's providers and the TLS each of its connections accepts in the provider
+    /// inventory (`crypto_provider_inventory`), as the engine does; returns the rows written.
+    pub fn record_inventory(
+        &self,
+        ctx: &pqc_agility_core::chain::InventoryContext<'_>,
+    ) -> ProvisioningResult<u64> {
+        let mut conn = self.pool.get()?;
+        Ok(crate::write_inventory(
+            conn.client()?,
+            &crate::inventory_insert_sql(&self.k),
+            ctx,
+        )?)
     }
 
     /// Today's date for policy checks: in the configured time zone, else UTC.
@@ -2258,7 +2272,7 @@ impl PgProvisioning {
                 event_count: u64::try_from(count)
                     .map_err(|_| ProvisioningError::Store(StoreError::data("event count")))?,
                 last_row_hash: t.prev_hash,
-                last_audit_event_id,
+                last_event_id: last_audit_event_id,
                 created_datetime_epoch: t.now_us,
             },
         )?;
@@ -2268,7 +2282,7 @@ impl PgProvisioning {
         t.tx.execute(
             &format!(
                 "INSERT INTO {k}.audit_checkpoints (checkpoint_id, chain_name, event_count, last_row_hash, \
-                 last_audit_event_id, created_datetime_epoch, signature_algorithm, signer_key_id, signature, created_datetime) \
+                 last_event_id, created_datetime_epoch, signature_algorithm, signer_key_id, signature, created_datetime) \
                  VALUES ($1::text::uuid, $2, $3, $4, $5::text::uuid, $6, $7, $8, $9, $10)"
             ),
             &[
@@ -2276,7 +2290,7 @@ impl PgProvisioning {
                 &cp.chain_name,
                 &event_count,
                 &hex(&cp.last_row_hash),
-                &cp.last_audit_event_id,
+                &cp.last_event_id,
                 &created,
                 &cp.signature_algorithm,
                 &cp.signer_key_id,
@@ -2299,7 +2313,7 @@ impl PgProvisioning {
             .query(
                 &format!(
                     "SELECT checkpoint_id::text, chain_name, event_count, last_row_hash::text, \
-                     last_audit_event_id::text, created_datetime_epoch, signature_algorithm, signer_key_id, signature \
+                     last_event_id::text, created_datetime_epoch, signature_algorithm, signer_key_id, signature \
                      FROM {k}.audit_checkpoints WHERE chain_name = $1 ORDER BY event_count, created_datetime_epoch"
                 ),
                 &[&AUDIT_CHAIN],
@@ -2313,7 +2327,7 @@ impl PgProvisioning {
                     chain_name: text(r, 1)?,
                     event_count: u64::try_from(col::<i64>(r, 2)?).map_err(|_| bad("event_count"))?,
                     last_row_hash: unhex32(&text(r, 3)?)?,
-                    last_audit_event_id: opt_text(r, 4)?,
+                    last_event_id: opt_text(r, 4)?,
                     created_datetime_epoch: u64::try_from(col::<i64>(r, 5)?)
                         .map_err(|_| bad("created_datetime_epoch"))?,
                     signature_algorithm: text(r, 6)?,
@@ -2329,24 +2343,44 @@ impl PgProvisioning {
     /// and no event is missing. Returns the number of events. Checks no checkpoints: see
     /// [`PgProvisioning::verify_audit_chain_with`].
     pub fn verify_audit_chain(&self) -> ProvisioningResult<u64> {
-        self.verify_audit_chain_with(&[], &HashMap::new())
+        self.verify_audit_chain_with(&[], &TrustedKeys::new())
+            .map(|r| r.events)
     }
 
     /// [`PgProvisioning::verify_audit_chain`], and checks the chain against signed checkpoints
     /// (contracts Section 4.5): each signature under the trusted public key of its signer (from
     /// configuration, never from the database), and that the chain after each checkpoint's event
-    /// count ends at its hash and event. A rebuilt chain, or removed events, fail.
+    /// count ends at its hash and event. A rebuilt chain, or removed events, fail. The report
+    /// says what the checkpoints covered.
     pub fn verify_audit_chain_with(
         &self,
         checkpoints: &[AuditCheckpoint],
-        trusted_keys: &HashMap<String, Vec<u8>>,
-    ) -> ProvisioningResult<u64> {
+        trusted_keys: &TrustedKeys,
+    ) -> ProvisioningResult<AuditChainReport> {
         let tampered = |m: String| ProvisioningError::Store(StoreError::data(m));
         let mut walk =
             CheckpointWalk::new(&self.chain, checkpoints, trusted_keys).map_err(tampered)?;
         let k = &self.k;
         let mut conn = self.pool.get()?;
         let client = conn.client()?;
+        // Each event has one successor: a repeated prev_row_hash (possible only if the UNIQUE
+        // constraint was dropped) is a second branch, refused before the walk.
+        if client
+            .query_opt(
+                &format!(
+                    "SELECT 1 FROM {k}.key_lifecycle_audit_log WHERE prev_row_hash IS NOT NULL \
+                     GROUP BY prev_row_hash HAVING COUNT(*) > 1 LIMIT 1"
+                ),
+                &[],
+            )
+            .map_err(dbe)?
+            .is_some()
+        {
+            return Err(tampered(
+                "two events follow the same event: the chain was altered (a second branch)"
+                    .to_owned(),
+            ));
+        }
         // No head row: no audit event yet, so the chain ends at its start.
         let head = match client
             .query_opt(
@@ -2435,7 +2469,7 @@ impl PgProvisioning {
             count = count.saturating_add(1);
             walk.at(count, &prev, Some(&id)).map_err(tampered)?;
         }
-        walk.finish(count).map_err(tampered)?;
+        let coverage = walk.finish(count).map_err(tampered)?;
         if prev != head {
             return Err(ProvisioningError::Store(StoreError::data(
                 "the chain does not end at the recorded head",
@@ -2446,7 +2480,10 @@ impl PgProvisioning {
                 "events outside the chain",
             )));
         }
-        Ok(count)
+        Ok(AuditChainReport {
+            events: count,
+            checkpoints: coverage,
+        })
     }
 }
 

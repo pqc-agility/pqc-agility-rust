@@ -20,6 +20,9 @@ case "$(uname -s)" in
     lib=libpqc_agility.dylib versioned=libpqc_agility.$major.dylib
     got=$(otool -D "target/debug/$lib" | tail -n 1)
     got=${got#@rpath/}
+    # The linker's ad-hoc signature stays valid with the install name set (arm64 loads only
+    # signed code); the release job checks the same for both Mac libraries.
+    if [ "$(uname -m)" = arm64 ]; then codesign --verify --strict "target/debug/$lib"; fi
     ;;
   *) echo "no versioned name on $(uname -s)"; exit 0 ;;
 esac

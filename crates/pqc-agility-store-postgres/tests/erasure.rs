@@ -772,9 +772,9 @@ fn retention_aware_erasure() {
 /// checkpoint check with no checkpoints is refused, and the job without a date uses the zone's
 /// today.
 fn today_guards(svc: &PgErasureService, fresh: impl Fn() -> PgErasureService) {
+    use pqc_agility_core::checkpoint::TrustedKeys;
     use pqc_agility_core::provisioning::ProvisioningResult;
     use pqc_agility_core::retention::TimeZone;
-    use std::collections::HashMap;
     let refused = |r: ProvisioningResult<()>, says: &str| {
         let e = r.unwrap_err().to_string();
         assert!(e.starts_with("invalid request") && e.contains(says), "{e}");
@@ -800,11 +800,25 @@ fn today_guards(svc: &PgErasureService, fresh: impl Fn() -> PgErasureService) {
         .map(|_| ()),
         "after the clock's date",
     );
+    // A trigger dated after today is refused (it has not occurred yet), as erasure dates are;
+    // only a service that allows simulated dates (as `svc` does) accepts one.
+    refused(
+        fresh()
+            .record_trigger(
+                None,
+                &uuid(),
+                "loan_settled",
+                &after_tomorrow,
+                &actor("LOAN-FUTURE"),
+            )
+            .map(|_| ()),
+        "occurred_on is after today's date",
+    );
     // One day of tolerance without a zone: tomorrow's UTC date passes the guard.
     svc.process_due(&add_days(&utc, 1).unwrap(), 1, &actor("JOB"))
         .unwrap();
     refused(
-        svc.verify_event_chain_with_checkpoints(None, &[], &HashMap::new())
+        svc.verify_event_chain_with_checkpoints(None, &[], &TrustedKeys::new())
             .map(|_| ()),
         "no checkpoints to check",
     );
@@ -1155,6 +1169,7 @@ fn fixes_after_review(
         unchained_before_upgrade: 0,
         last_row_hash: last_row_hash.to_owned(),
         last_erasure_event_id: None,
+        checkpoints: Default::default(),
     };
     // A saved hash no longer at its position, or more events saved than the chain has: removed.
     let err = svc
@@ -1340,8 +1355,8 @@ fn erasure_checkpoints(svc: &PgErasureService, tamper: &PgPool) {
 
     use pqc_agility_core::audit::ErasureEvent;
     use pqc_agility_core::checkpoint::{
-        AuditCheckpoint, CheckpointHead, CheckpointSigner, KeyFileSigner, sign_checkpoint,
-        sign_checkpoint_for,
+        AuditCheckpoint, CheckpointHead, CheckpointSigner, KeyFileSigner, TrustedKeys,
+        sign_checkpoint, sign_checkpoint_for,
     };
     use pqc_agility_core::erasure::ERASURE_CHAIN;
     let chain = Arc::new(ProviderChain::new(
@@ -1349,20 +1364,33 @@ fn erasure_checkpoints(svc: &PgErasureService, tamper: &PgPool) {
         false,
     ));
     let (signer, _file) = KeyFileSigner::generate(chain.clone()).unwrap();
-    let trusted = HashMap::from([(signer.key_id().to_owned(), signer.public_key().unwrap())]);
+    let trusted = TrustedKeys::from(HashMap::from([(
+        signer.key_id().to_owned(),
+        signer.public_key().unwrap(),
+    )]));
     let report = svc.verify_event_chain().unwrap();
     let cp = svc.write_checkpoint(&signer).unwrap();
     assert_eq!(cp.chain_name, ERASURE_CHAIN);
     assert_eq!(cp.event_count, report.events);
-    assert_eq!(cp.last_audit_event_id, report.last_erasure_event_id);
+    assert_eq!(cp.last_event_id, report.last_erasure_event_id);
     let copy = AuditCheckpoint::from_json(&cp.to_json()).unwrap(); // kept outside the database
     assert!(svc.checkpoints().unwrap().contains(&cp));
-    let check = |list: &[AuditCheckpoint], keys: &HashMap<String, Vec<u8>>| {
+    // A verification against checkpoints reports what they covered: here the one checkpoint, at
+    // the end of the chain.
+    let covered = pqc_agility_core::erasure::EventChainReport {
+        checkpoints: pqc_agility_core::checkpoint::CheckpointCoverage {
+            checkpoints_checked: 1,
+            covered_events: report.events,
+            checkpoints_skipped: Vec::new(),
+        },
+        ..report.clone()
+    };
+    let check = |list: &[AuditCheckpoint], keys: &TrustedKeys| {
         svc.verify_event_chain_with_checkpoints(None, list, keys)
     };
     assert_eq!(
         check(std::slice::from_ref(&copy), &trusted).unwrap(),
-        report
+        covered
     );
     assert_eq!(
         svc.verify_event_chain_with_checkpoints(
@@ -1371,17 +1399,17 @@ fn erasure_checkpoints(svc: &PgErasureService, tamper: &PgPool) {
             &trusted
         )
         .unwrap(),
-        report
+        covered
     );
     let head = |count: u64| CheckpointHead {
         checkpoint_id: uuid(),
         event_count: count,
         last_row_hash: cp.last_row_hash,
-        last_audit_event_id: cp.last_audit_event_id.clone(),
+        last_event_id: cp.last_event_id.clone(),
         created_datetime_epoch: cp.created_datetime_epoch,
     };
     // Unknown signer key; a signature by another key under the trusted key's id.
-    let err = check(std::slice::from_ref(&copy), &HashMap::new())
+    let err = check(std::slice::from_ref(&copy), &TrustedKeys::new())
         .unwrap_err()
         .to_string();
     assert!(err.contains("trusted"), "{err}");
@@ -1408,7 +1436,7 @@ fn erasure_checkpoints(svc: &PgErasureService, tamper: &PgPool) {
     // the hash chain alone verifies, the checkpoint does not.
     let mut conn = tamper.get().unwrap();
     let c = conn.client().unwrap();
-    let last = cp.last_audit_event_id.clone().unwrap();
+    let last = cp.last_event_id.clone().unwrap();
     let rebuild = |c: &mut postgres::Client, epoch_us: Option<i64>| -> i64 {
         let r = c
             .query_one(
@@ -1478,5 +1506,5 @@ fn erasure_checkpoints(svc: &PgErasureService, tamper: &PgPool) {
         assert!(e.to_string().contains("no checkpoints to check"), "{e}");
     }
     assert!(external.is_err());
-    assert_eq!(check(&[copy], &trusted).unwrap(), report);
+    assert_eq!(check(&[copy], &trusted).unwrap(), covered);
 }

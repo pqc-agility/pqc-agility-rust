@@ -16,7 +16,6 @@
 //! The application clears the subject's blind indexes in its own stores and erases its own
 //! mapping data (e.g., email to identifier).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -26,7 +25,8 @@ use mysql::{Transaction, TxOpts};
 use pqc_agility_core::audit::{ErasureEvent, GENESIS};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::checkpoint::{
-    AuditCheckpoint, CheckpointHead, CheckpointSigner, CheckpointWalk, sign_checkpoint_for,
+    AuditCheckpoint, CheckpointHead, CheckpointSigner, CheckpointWalk, TrustedKeys,
+    sign_checkpoint_for,
 };
 use pqc_agility_core::engine::StoreError;
 use pqc_agility_core::erasure::{
@@ -141,11 +141,34 @@ true only for tests and simulations that move time forward, never for real data)
         self.time_zone.as_ref()
     }
 
+    /// Records this part's providers and the TLS each of its connections accepts in the provider
+    /// inventory (`crypto_provider_inventory`), as the engine does; returns the rows written.
+    pub fn record_inventory(
+        &self,
+        ctx: &pqc_agility_core::chain::InventoryContext<'_>,
+    ) -> ProvisioningResult<u64> {
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let (insert, refresh) = crate::inventory_sql(&self.k);
+        Ok(crate::write_inventory(&mut conn, (&insert, &refresh), ctx)?)
+    }
+
     /// Today's date (`YYYY-MM-DD`) in the configured time zone (`time_zone`) (UTC without one).
     pub fn today(&self) -> String {
         self.time_zone
             .as_ref()
             .map_or_else(|| TimeZone::utc().today(), TimeZone::today)
+    }
+
+    /// A trigger is recorded on or after the day it occurred: a date after today (in `time_zone`;
+    /// without one, after tomorrow in UTC) is refused, unless simulated dates are allowed.
+    fn check_occurred_on(&self, occurred_on: &str) -> ProvisioningResult<()> {
+        if self.allow_simulated_dates || self.check_today(occurred_on).is_ok() {
+            return Ok(());
+        }
+        Err(ProvisioningError::Invalid(
+            "occurred_on is after today's date (in time_zone; without one, after tomorrow in UTC): \
+record a trigger on or after the day it occurred",
+        ))
     }
 
     fn check_today(&self, today: &str) -> ProvisioningResult<()> {
@@ -425,6 +448,7 @@ true only for tests and simulations that move time forward, never for real data)
         if !is_date(occurred_on) || trigger_name.is_empty() {
             return Err(ProvisioningError::Invalid("trigger_name or occurred_on"));
         }
+        self.check_occurred_on(occurred_on)?;
         let mut conn = self.pool.get_conn().map_err(dbe)?;
         let mut tx = self.begin(&mut conn)?;
         // The chain head first, as every transaction that writes an erasure event (lock_chain).
@@ -1538,7 +1562,7 @@ true only for tests and simulations that move time forward, never for real data)
     /// and `events` with a copy kept outside the database. The head's last event identifier
     /// must be the last event the walk reaches, and the whole check reads one snapshot.
     pub fn verify_event_chain(&self) -> ProvisioningResult<EventChainReport> {
-        self.verify(None, &[], &HashMap::new())
+        self.verify(None, &[], &TrustedKeys::new())
     }
 
     /// [`Self::verify_event_chain`], and also checks the chain against a report saved from an
@@ -1550,7 +1574,7 @@ true only for tests and simulations that move time forward, never for real data)
         &self,
         previous: &EventChainReport,
     ) -> ProvisioningResult<EventChainReport> {
-        self.verify(Some(previous), &[], &HashMap::new())
+        self.verify(Some(previous), &[], &TrustedKeys::new())
     }
 
     /// [`Self::verify_event_chain`] (or [`Self::verify_event_chain_with`] when `previous` is
@@ -1563,7 +1587,7 @@ true only for tests and simulations that move time forward, never for real data)
         &self,
         previous: Option<&EventChainReport>,
         checkpoints: &[AuditCheckpoint],
-        trusted_keys: &HashMap<String, Vec<u8>>,
+        trusted_keys: &TrustedKeys,
     ) -> ProvisioningResult<EventChainReport> {
         // No checkpoints is refused, so a missing set of copies never passes as checked; to
         // check the chain alone, use verify_event_chain.
@@ -1613,14 +1637,14 @@ the stored ones); to check the chain alone, use verify_event_chain",
                 event_count: count
                     .ok_or(ProvisioningError::Store(StoreError::data("event count")))?,
                 last_row_hash,
-                last_audit_event_id: last.flatten(),
+                last_event_id: last.flatten(),
                 created_datetime_epoch: clock.epoch_us(),
             },
         )?;
         tx.exec_drop(
             format!(
                 "INSERT INTO {k}.data_subject_erasure_checkpoints (checkpoint_id, chain_name, event_count, \
-                 last_row_hash, last_erasure_event_id, created_datetime_epoch, signature_algorithm, signer_key_id, \
+                 last_row_hash, last_event_id, created_datetime_epoch, signature_algorithm, signer_key_id, \
                  signature, created_datetime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ),
             Vec::<mysql::Value>::from([
@@ -1628,7 +1652,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
                 cp.chain_name.clone().into(),
                 cp.event_count.into(),
                 hex(&cp.last_row_hash).into(),
-                cp.last_audit_event_id.clone().into(),
+                cp.last_event_id.clone().into(),
                 cp.created_datetime_epoch.into(),
                 cp.signature_algorithm.clone().into(),
                 cp.signer_key_id.clone().into(),
@@ -1661,7 +1685,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
         let rows: Vec<Row> = conn
             .exec(
                 format!(
-                    "SELECT checkpoint_id, chain_name, event_count, last_row_hash, last_erasure_event_id, \
+                    "SELECT checkpoint_id, chain_name, event_count, last_row_hash, last_event_id, \
                      created_datetime_epoch, signature_algorithm, signer_key_id, signature \
                      FROM {k}.data_subject_erasure_checkpoints WHERE chain_name = ? \
                      ORDER BY event_count, created_datetime_epoch"
@@ -1676,7 +1700,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
                     chain_name: r.1,
                     event_count: r.2,
                     last_row_hash: unhex32(&r.3)?,
-                    last_audit_event_id: r.4,
+                    last_event_id: r.4,
                     created_datetime_epoch: r.5,
                     signature_algorithm: r.6,
                     signer_key_id: r.7,
@@ -1692,7 +1716,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
         &self,
         previous: Option<&EventChainReport>,
         checkpoints: &[AuditCheckpoint],
-        trusted_keys: &HashMap<String, Vec<u8>>,
+        trusted_keys: &TrustedKeys,
     ) -> ProvisioningResult<EventChainReport> {
         let saved = saved_position(previous)?;
         let tampered = |m: String| ProvisioningError::Store(StoreError::data(m));
@@ -1749,6 +1773,23 @@ the stored ones); to check the chain alone, use verify_event_chain",
             )
             .map_err(dbe)?;
         let (chained, unchained) = counts.unwrap_or_default();
+        // Each event has one successor: a repeated prev_row_hash (possible only if the UNIQUE
+        // constraint was dropped) would multiply the walk's paths; refused before the walk.
+        let branch: Option<u8> = conn
+            .exec_first(
+                format!(
+                    "SELECT 1 FROM {k}.data_subject_erasure_events WHERE prev_row_hash IS NOT NULL \
+                     GROUP BY prev_row_hash HAVING COUNT(*) > 1 LIMIT 1"
+                ),
+                (),
+            )
+            .map_err(dbe)?;
+        if branch.is_some() {
+            return Err(tampered(
+                "two events follow the same event: the chain was altered (a second branch)"
+                    .to_owned(),
+            ));
+        }
         match recorded {
             None if chained > 0 => {
                 return Err(tampered(
@@ -1859,7 +1900,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
                 break;
             }
         }
-        walk.finish(count).map_err(tampered)?;
+        let coverage = walk.finish(count).map_err(tampered)?;
         if prev != head {
             return Err(tampered(
                 "the erasure event chain does not end at the recorded head".to_owned(),
@@ -1925,6 +1966,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
             unchained_before_upgrade: unchained,
             last_row_hash: hex(&head),
             last_erasure_event_id: walked_id,
+            checkpoints: coverage,
         })
     }
 }

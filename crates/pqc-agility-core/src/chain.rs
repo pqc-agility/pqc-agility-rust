@@ -196,6 +196,34 @@ impl TlsOffer {
     }
 }
 
+/// What one part of a node records in the provider inventory (`crypto_provider_inventory`): its
+/// providers, its service and node, and the TLS each of its connections accepts.
+#[derive(Clone, Copy)]
+pub struct InventoryContext<'a> {
+    /// The part's providers.
+    pub chain: &'a ProviderChain,
+    /// The startup capability check.
+    pub report: &'a CapabilityReport,
+    /// `service_name`.
+    pub service_name: &'a str,
+    /// The node's name.
+    pub node_id: &'a str,
+    /// The language and runtime (for example "Python 3.14.2").
+    pub language_runtime: &'a str,
+    /// The part's outbound connections.
+    pub connections: &'a [ConnectionTls],
+}
+
+impl std::fmt::Debug for InventoryContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InventoryContext")
+            .field("service_name", &self.service_name)
+            .field("node_id", &self.node_id)
+            .field("connections", &self.connections)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One outbound connection of a node and the TLS versions it accepts.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnectionTls {

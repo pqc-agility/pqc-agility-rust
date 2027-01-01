@@ -24,7 +24,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use pqc_agility_core::audit::GENESIS;
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::checkpoint::{
-    CheckpointHead, CheckpointSigner, sign_checkpoint, verify_checkpoint,
+    CheckpointHead, CheckpointSigner, TrustedKeys, sign_checkpoint, verify_checkpoint,
 };
 use pqc_agility_core::provider::{CryptoProvider, KeyHandle};
 use pqc_agility_keywrap_awskms::{
@@ -149,13 +149,13 @@ fn kms_signs_checkpoints_that_verify() {
             checkpoint_id: "0190f1a2-9100-7c01-8d02-000000000001".into(),
             event_count: 0,
             last_row_hash: GENESIS,
-            last_audit_event_id: None,
-            created_datetime_epoch: 1_766_016_060_000,
+            last_event_id: None,
+            created_datetime_epoch: 1_766_016_060_000_000,
         },
     )
     .unwrap();
     let chain = ProviderChain::new(vec![Arc::new(AwsLcProvider::new().unwrap())], false);
-    let trusted = HashMap::from([(ARN.to_owned(), f.public_key.clone())]);
+    let trusted = TrustedKeys::from(HashMap::from([(ARN.to_owned(), f.public_key.clone())]));
     verify_checkpoint(&chain, &cp, &trusted).unwrap();
     // The Sign request: the canonical input, raw, ML_DSA_SHAKE_256, under the ARN.
     let requests = f.requests.lock().unwrap();

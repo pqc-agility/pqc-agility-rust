@@ -25,7 +25,7 @@ use pqc_agility_core::cbom::{CbomInput, CbomKey, CbomOptions, CbomPurpose, to_cy
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::chain::{ConnectionTls, ProviderObservation};
 use pqc_agility_core::checkpoint::{
-    AuditCheckpoint, CheckpointHead, CheckpointSigner, CheckpointWalk, sign_checkpoint,
+    AuditCheckpoint, CheckpointHead, CheckpointSigner, CheckpointWalk, TrustedKeys, sign_checkpoint,
 };
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{SecretKeyWriter, StoreError, ValidationCheck};
@@ -34,14 +34,14 @@ use pqc_agility_core::memory::generate_key_material;
 use pqc_agility_core::policy::{Finding, KeyVersionUse, ProviderUse, minus_months};
 use pqc_agility_core::provider::Backend;
 use pqc_agility_core::provisioning::{
-    AUDIT_CHAIN as CHAIN, AuditEntry, HISTORY_META, ROTATION_CANCELLABLE,
+    AUDIT_CHAIN as CHAIN, AuditChainReport, AuditEntry, HISTORY_META, ROTATION_CANCELLABLE,
     TRACKED_TABLES as TRACKED, check_action_state_change, check_counterparty_status_change,
     check_key_status_change, check_rotation_step, clip, dedupe_findings, hex, opt_uuid,
     out_of_band_finding, status_str, unhex32,
 };
 use pqc_agility_core::time::chain_event_mismatch;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::{ident, time};
 
@@ -187,6 +187,17 @@ impl MySqlProvisioning {
     pub fn with_time_zone(mut self, time_zone: pqc_agility_core::retention::TimeZone) -> Self {
         self.time_zone = Some(time_zone);
         self
+    }
+
+    /// Records this part's providers and the TLS each of its connections accepts in the provider
+    /// inventory (`crypto_provider_inventory`), as the engine does; returns the rows written.
+    pub fn record_inventory(
+        &self,
+        ctx: &pqc_agility_core::chain::InventoryContext<'_>,
+    ) -> ProvisioningResult<u64> {
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let (insert, refresh) = crate::inventory_sql(&self.k);
+        Ok(crate::write_inventory(&mut conn, (&insert, &refresh), ctx)?)
     }
 
     /// Today's date for policy checks: in the configured time zone, else UTC.
@@ -2169,7 +2180,7 @@ impl MySqlProvisioning {
                 event_count: count
                     .ok_or(ProvisioningError::Store(StoreError::data("event count")))?,
                 last_row_hash: t.prev_hash,
-                last_audit_event_id: last.flatten(),
+                last_event_id: last.flatten(),
                 created_datetime_epoch: t.now.epoch_us(),
             },
         )?;
@@ -2177,7 +2188,7 @@ impl MySqlProvisioning {
             .exec_drop(
                 format!(
                     "INSERT INTO {k}.audit_checkpoints (checkpoint_id, chain_name, event_count, last_row_hash, \
-                     last_audit_event_id, created_datetime_epoch, signature_algorithm, signer_key_id, signature, created_datetime) \
+                     last_event_id, created_datetime_epoch, signature_algorithm, signer_key_id, signature, created_datetime) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ),
                 Vec::<mysql::Value>::from([
@@ -2185,7 +2196,7 @@ impl MySqlProvisioning {
                     cp.chain_name.clone().into(),
                     cp.event_count.into(),
                     hex(&cp.last_row_hash).into(),
-                    cp.last_audit_event_id.clone().into(),
+                    cp.last_event_id.clone().into(),
                     cp.created_datetime_epoch.into(),
                     cp.signature_algorithm.clone().into(),
                     cp.signer_key_id.clone().into(),
@@ -2217,7 +2228,7 @@ impl MySqlProvisioning {
         let rows: Vec<Row> = conn
             .exec(
                 format!(
-                    "SELECT checkpoint_id, chain_name, event_count, last_row_hash, last_audit_event_id, created_datetime_epoch, \
+                    "SELECT checkpoint_id, chain_name, event_count, last_row_hash, last_event_id, created_datetime_epoch, \
                      signature_algorithm, signer_key_id, signature FROM {k}.audit_checkpoints WHERE chain_name = ? \
                      ORDER BY event_count, created_datetime_epoch"
                 ),
@@ -2231,7 +2242,7 @@ impl MySqlProvisioning {
                     chain_name: r.1,
                     event_count: r.2,
                     last_row_hash: unhex32(&r.3)?,
-                    last_audit_event_id: r.4,
+                    last_event_id: r.4,
                     created_datetime_epoch: r.5,
                     signature_algorithm: r.6,
                     signer_key_id: r.7,
@@ -2248,7 +2259,8 @@ impl MySqlProvisioning {
     /// and no event is missing. Returns the number of events.
     /// Checks no checkpoints: see [`MySqlProvisioning::verify_audit_chain_with`].
     pub fn verify_audit_chain(&self) -> ProvisioningResult<u64> {
-        self.verify_audit_chain_with(&[], &HashMap::new())
+        self.verify_audit_chain_with(&[], &TrustedKeys::new())
+            .map(|r| r.events)
     }
 
     /// [`MySqlProvisioning::verify_audit_chain`], and checks the chain against signed checkpoints
@@ -2258,8 +2270,8 @@ impl MySqlProvisioning {
     pub fn verify_audit_chain_with(
         &self,
         checkpoints: &[AuditCheckpoint],
-        trusted_keys: &HashMap<String, Vec<u8>>,
-    ) -> ProvisioningResult<u64> {
+        trusted_keys: &TrustedKeys,
+    ) -> ProvisioningResult<AuditChainReport> {
         let tampered = |m: String| ProvisioningError::Store(StoreError::data(m));
         let mut walk =
             CheckpointWalk::new(&self.chain, checkpoints, trusted_keys).map_err(tampered)?;
@@ -2285,6 +2297,23 @@ impl MySqlProvisioning {
                 (CHAIN,),
             )
             .map_err(dbe)?;
+        // Each event has one successor: a repeated prev_row_hash (possible only if the UNIQUE
+        // constraint was dropped) is a second branch, refused before the walk.
+        let branch: Option<u8> = conn
+            .exec_first(
+                format!(
+                    "SELECT 1 FROM {k}.key_lifecycle_audit_log WHERE prev_row_hash IS NOT NULL \
+                     GROUP BY prev_row_hash HAVING COUNT(*) > 1 LIMIT 1"
+                ),
+                (),
+            )
+            .map_err(dbe)?;
+        if branch.is_some() {
+            return Err(tampered(
+                "two events follow the same event: the chain was altered (a second branch)"
+                    .to_owned(),
+            ));
+        }
         // No head row: no audit event yet, so the chain ends at its start.
         let head = match head {
             Some(head) => unhex32(&head)?,
@@ -2354,7 +2383,7 @@ impl MySqlProvisioning {
             count = count.saturating_add(1);
             walk.at(count, &prev, Some(&r.0)).map_err(tampered)?;
         }
-        walk.finish(count).map_err(tampered)?;
+        let coverage = walk.finish(count).map_err(tampered)?;
         if prev != head {
             return Err(ProvisioningError::Store(StoreError::data(
                 "the chain does not end at the recorded head",
@@ -2365,7 +2394,10 @@ impl MySqlProvisioning {
                 "events outside the chain",
             )));
         }
-        Ok(count)
+        Ok(AuditChainReport {
+            events: count,
+            checkpoints: coverage,
+        })
     }
 }
 

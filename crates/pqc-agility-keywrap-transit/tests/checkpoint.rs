@@ -20,7 +20,8 @@ use std::sync::Arc;
 use pqc_agility_core::audit::GENESIS;
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::checkpoint::{
-    CheckpointHead, CheckpointSigner, CheckpointWalk, sign_checkpoint, verify_checkpoint,
+    CheckpointHead, CheckpointSigner, CheckpointWalk, TrustedKeys, sign_checkpoint,
+    verify_checkpoint,
 };
 use pqc_agility_keywrap_transit::{
     StaticToken, TransitCheckpointSigner, TransitConfig, TransitError,
@@ -66,8 +67,8 @@ fn head(id: &str, count: u64) -> CheckpointHead {
         checkpoint_id: id.into(),
         event_count: count,
         last_row_hash: if count == 0 { GENESIS } else { [7u8; 32] },
-        last_audit_event_id: (count > 0).then(|| "0190f1a2-9000-7a02-8b03-0123456789ab".into()),
-        created_datetime_epoch: 1_766_016_060_000,
+        last_event_id: (count > 0).then(|| "0190f1a2-9000-7a02-8b03-0123456789ab".into()),
+        created_datetime_epoch: 1_766_016_060_000_000,
     }
 }
 
@@ -117,7 +118,7 @@ fn transit_signs_checkpoints_or_names_the_requirement() {
             TransitCheckpointSigner::new(&config(addr), tok, "pqca-cp/checkpoints").unwrap();
         assert!(signer.key_id().starts_with("pqca-cp/checkpoints:v"));
         let public_key = signer.public_key().unwrap();
-        let trusted = HashMap::from([(signer.key_id().to_owned(), public_key)]);
+        let trusted = TrustedKeys::from(HashMap::from([(signer.key_id().to_owned(), public_key)]));
 
         // Transit signs pure ML-DSA-65 with an empty context: the local provider verifies it.
         let empty =
@@ -131,7 +132,7 @@ fn transit_signs_checkpoints_or_names_the_requirement() {
         let mut altered = later.clone();
         altered.event_count = 2;
         assert!(verify_checkpoint(&chain, &altered, &trusted).is_err());
-        assert!(verify_checkpoint(&chain, &later, &HashMap::new()).is_err());
+        assert!(verify_checkpoint(&chain, &later, &TrustedKeys::new()).is_err());
 
         // The walk: the chain after one event must end at the checkpoint's hash and event.
         let mut walk =

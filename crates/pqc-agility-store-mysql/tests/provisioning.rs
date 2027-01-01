@@ -754,6 +754,39 @@ fn counterparties_and_tampered_audit_chain() {
     c.exec_drop("UPDATE security_keys.key_lifecycle_audit_log SET new_value = 'offboarded' WHERE audit_event_id = ?", (&id,)).unwrap();
     assert_eq!(p.verify_audit_chain().unwrap(), before);
 
+    // Two events that follow the same event (a second branch, possible only where the schema owner
+    // dropped the unique key on prev_row_hash) fail with a clean error before the walk.
+    let t = "security_keys.key_lifecycle_audit_log";
+    let (prev, before_prev): (String, String) = c
+        .exec_first(
+            format!("SELECT e.prev_row_hash, b.prev_row_hash FROM {t} e JOIN {t} b ON b.row_hash = e.prev_row_hash WHERE e.audit_event_id = ?"),
+            (&id,),
+        )
+        .unwrap()
+        .unwrap();
+    c.exec_drop(format!("DROP INDEX uk_klal_prev ON {t}"), ())
+        .unwrap();
+    let set_prev = |c: &mut pqc_agility_store_mysql::PooledConn, hash: &str| {
+        c.exec_drop(
+            format!("UPDATE {t} SET prev_row_hash = ? WHERE audit_event_id = ?"),
+            (hash, &id),
+        )
+        .unwrap();
+    };
+    set_prev(&mut c, &before_prev);
+    let branched = p.verify_audit_chain();
+    set_prev(&mut c, &prev);
+    c.exec_drop(
+        format!("CREATE UNIQUE INDEX uk_klal_prev ON {t} (prev_row_hash)"),
+        (),
+    )
+    .unwrap();
+    assert!(
+        matches!(&branched, Err(ProvisioningError::Store(m)) if m.message().contains("second branch")),
+        "{branched:?}"
+    );
+    assert_eq!(p.verify_audit_chain().unwrap(), before);
+
     // The details are hashed in canonical form: MySQL's own formatting verifies, but a changed value
     // inside the JSON does not.
     c.exec_drop(
@@ -1448,7 +1481,9 @@ fn rebuild_last_event(
 fn signed_checkpoints_detect_a_rebuilt_chain() {
     use std::collections::HashMap;
 
-    use pqc_agility_core::checkpoint::{AuditCheckpoint, CheckpointSigner, KeyFileSigner};
+    use pqc_agility_core::checkpoint::{
+        AuditCheckpoint, CheckpointSigner, KeyFileSigner, TrustedKeys,
+    };
     let _g = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1457,7 +1492,10 @@ fn signed_checkpoints_detect_a_rebuilt_chain() {
     p.register_counterparty(Some(&uuid()), &uuid(), "Checkpoint Bank", &actor())
         .unwrap();
     let (signer, _file) = KeyFileSigner::generate(e.chain.clone()).unwrap();
-    let trusted = HashMap::from([(signer.key_id().to_owned(), signer.public_key().unwrap())]);
+    let trusted = TrustedKeys::from(HashMap::from([(
+        signer.key_id().to_owned(),
+        signer.public_key().unwrap(),
+    )]));
 
     // The policy administration role writes the checkpoint; the provisioning role cannot.
     assert!(p.write_checkpoint(&signer).is_err());
@@ -1467,12 +1505,13 @@ fn signed_checkpoints_detect_a_rebuilt_chain() {
     assert_eq!(
         admin
             .verify_audit_chain_with(std::slice::from_ref(&copy), &trusted)
-            .unwrap(),
+            .unwrap()
+            .events,
         cp.event_count
     );
     assert!(
         admin
-            .verify_audit_chain_with(std::slice::from_ref(&copy), &HashMap::new())
+            .verify_audit_chain_with(std::slice::from_ref(&copy), &TrustedKeys::new())
             .is_err()
     );
 
@@ -1510,7 +1549,10 @@ fn signed_checkpoints_detect_a_rebuilt_chain() {
     );
     assert!(external.is_err(), "the external copy catches it");
     assert_eq!(
-        admin.verify_audit_chain_with(&[copy], &trusted).unwrap(),
+        admin
+            .verify_audit_chain_with(&[copy], &trusted)
+            .unwrap()
+            .events,
         cp.event_count
     );
 }

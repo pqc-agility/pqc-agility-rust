@@ -406,8 +406,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("final check,all values,repeated after store_unavailable: {repeats},0");
     // ---- The audit chain matches checkpoints from before and after the faults
     let after_faults = policy.write_checkpoint(signer.as_ref())?;
-    let events =
-        policy.verify_audit_chain_with(&[before, after_faults], checkpoints.trusted_keys())?;
+    let events = policy
+        .verify_audit_chain_with(&[before, after_faults], checkpoints.trusted_keys())?
+        .events;
     println!("result,passed,{ROWS} values rotated and checked,{events} audit events verified");
     Ok(())
 }

@@ -88,6 +88,33 @@ What the library says when something is left over:
   stays on its UTC timestamp. The core type is `retention::TimeZone` (was
   `retention::ErasureTimeZone`); the provisioning services take it with `with_time_zone`, as the
   erasure services do.
+- Signed checkpoints (`AUDIT_CHECKPOINT:v1`, contracts Section 4.5): the field
+  `last_audit_event_id` is now `last_event_id` for both chains, and the JSON form carries
+  `event_count` and `created_datetime_epoch` as integers. The signed bytes are unchanged (the
+  signature covers the values in order, not the names). A checkpoint in the old form, with
+  another key, or with a number in a string is refused (`invalid_request`); read them strictly
+  before keeping copies. The schema names the column `last_event_id` in `audit_checkpoints` and
+  `data_subject_erasure_checkpoints`, and checks the chain name and the signer key id (visible
+  ASCII, at most 512 bytes).
+- `audit_checkpoints.trusted_keys` takes, per key id, either the public key (as before) or
+  `{ "public_key_b64", "status", "chains" }`. The status decides what its checkpoints do:
+  `active` (signs and verifies), `verify_decrypt_only` (verifies only), `disabled` (its
+  checkpoints are skipped and listed), `compromised_revoked` (its checkpoints fail, naming the
+  key), `destroyed` (no public key kept; its checkpoints fail). `chains` limits a key to
+  `key_lifecycle_audit_log` or `data_subject_erasure_events`. Before each checkpoint is signed,
+  the signer is checked against the trusted keys (when any are configured): only an `active` key
+  trusted for the chain, with the same public key, may sign; otherwise `invalid_config`. Retire a
+  key with `verify_decrypt_only` rather than removing it (contracts Section 4.5).
+- A check that asks for checkpoints and ends with none checked is refused: an empty list, nothing
+  stored, or every checkpoint signed by a `disabled` key (`store_data_invalid` for the last).
+  The C `replay_erasure_events` with trusted keys checks the stored checkpoints by default and
+  is refused (`invalid_request`) when there are none; `include_stored` false replays on the hash
+  chain alone. A checkpoint copy must carry every key (`last_event_id` is `null` on an empty
+  chain, never left out).
+- Two events that follow the same event (possible only where the unique key on
+  `prev_row_hash` was dropped) fail verification with "a second branch", before the walk.
+- `record_trigger` refuses an `occurred_on` after today (in `time_zone`; without one, after
+  tomorrow in UTC), unless simulated dates are allowed.
 
 ### Added
 
@@ -103,6 +130,33 @@ What the library says when something is left over:
 - The schema checks every `*_datetime_epoch` column: the database refuses a value below 10^14
   (1973-03-03 in microseconds), so a time in milliseconds or seconds cannot be stored.
 - Fuzz target `core_requests`: core operations as JSON requests through the C library.
+- Coverage rule for checkpoint verification: `min_checkpoints` (distinct checkpoints checked)
+  and `min_covered_events` (events covered by the newest one); a check that covers less fails
+  with `store_data_invalid` ("checkpoint coverage not met"). Rust: `CoverageRule`; C library:
+  the two fields on `verify_audit_chain`, `verify_event_chain` and `replay_erasure_events`.
+- Verification reports say what was covered: `checkpoints_checked` (distinct checkpoints),
+  `checkpoint_covered_events`, `checkpoints_skipped` (ids signed by a disabled key) and, when
+  copies were given without `include_stored`, `stored_not_in_copies` (stored checkpoint ids
+  missing from the copies). The C `verify_audit_chain` answers with them too.
+- Erasure replay checks the chain against checkpoints first: with trusted keys, the stored ones
+  by default; `checkpoints` adds copies kept elsewhere, `include_stored` says whether the stored
+  ones count, and the coverage rule applies (Rust
+  `Erasure::replay_erasure_events_with_checkpoints`).
+- Optional `erasure_checkpoints` section: its own signer and trusted keys for the erasure chain;
+  without it, `audit_checkpoints` serves both chains as before. A key it trusts (by id or public
+  key) that `audit_checkpoints` also trusts for the audit chain is refused (`invalid_config`).
+- The provisioning and erasure handles record their provider inventory at startup, as the
+  engine does (at most once an hour per process), with their database connection; a checkpoint
+  signer reached over the network is recorded as connection `checkpoint_signer`, so a TLS 1.2
+  opt-out there shows in the CBOM. The node name is `<database env_prefix>_NODE_ID`, else
+  `HOSTNAME` or `COMPUTERNAME`, as for the engine. Without `service_name` or a node name, one
+  `inventory_not_recorded` warning line says why, and the handle still opens. The erasure
+  operator role may write and refresh its inventory rows (new grant: `SELECT` on three columns,
+  `INSERT`, and `UPDATE` of the observation time).
+- A warning line `time_zone_not_set` when a provisioning or erasure handle opens without
+  `time_zone`.
+- Release: both macOS libraries are checked with `codesign --verify`; an Intel library whose
+  linker signature does not verify is signed ad hoc, and an Apple silicon one fails the job.
 
 ## [0.1.0-beta.15] - 2027-01-01
 

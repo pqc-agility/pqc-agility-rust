@@ -449,7 +449,15 @@ pub mod operations {
             "set_action_state",
             &["actor", "action_id", "state", "reason"],
         ),
-        ("verify_audit_chain", &["checkpoints", "include_stored"]),
+        (
+            "verify_audit_chain",
+            &[
+                "checkpoints",
+                "include_stored",
+                "min_checkpoints",
+                "min_covered_events",
+            ],
+        ),
         ("write_checkpoint", &[]),
         ("checkpoints", &[]),
         ("generate_checkpoint_key", &[]),
@@ -577,9 +585,21 @@ pub mod operations {
                 "previous_last_row_hash",
                 "checkpoints",
                 "include_stored",
+                "min_checkpoints",
+                "min_covered_events",
             ],
         ),
-        ("replay_erasure_events", &["actor", "since_datetime_epoch"]),
+        (
+            "replay_erasure_events",
+            &[
+                "actor",
+                "since_datetime_epoch",
+                "checkpoints",
+                "include_stored",
+                "min_checkpoints",
+                "min_covered_events",
+            ],
+        ),
         ("write_erasure_checkpoint", &[]),
         ("erasure_checkpoints", &[]),
         ("today", &[]),
@@ -933,6 +953,53 @@ pub(crate) fn checkpoint_list(req: &Value) -> FfiResult<Vec<pqca::checkpoint::Au
         }
     }
     Ok(list)
+}
+
+/// The coverage a verification request requires (`min_checkpoints`, `min_covered_events`;
+/// absent: none).
+pub(crate) fn coverage_rule(req: &Value) -> FfiResult<pqca::checkpoint::CoverageRule> {
+    Ok(pqca::checkpoint::CoverageRule {
+        min_checkpoints: crate::core_form::opt_u64_any(req, "min_checkpoints")?.unwrap_or(0),
+        min_covered_events: crate::core_form::opt_u64_any(req, "min_covered_events")?.unwrap_or(0),
+    })
+}
+
+/// Checks a verification's coverage against the request's rule; a shortfall is
+/// `store_data_invalid`, like a chain that fails its checkpoints.
+pub(crate) fn require_coverage(
+    coverage: &pqca::checkpoint::CheckpointCoverage,
+    rule: pqca::checkpoint::CoverageRule,
+) -> FfiResult<()> {
+    coverage.require(rule).map_err(|e| {
+        FfiError::from(pqc_agility_core::provisioning::ProvisioningError::Store(
+            pqc_agility_core::engine::StoreError::data(e),
+        ))
+    })
+}
+
+/// The report fields of a verification against checkpoints: distinct checkpoints checked, the
+/// events they cover, those signed by a disabled key, and (when given copies were checked
+/// without the stored rows) the stored checkpoints missing from the copies.
+pub(crate) fn coverage_fields(
+    report: &mut serde_json::Map<String, Value>,
+    coverage: &pqca::checkpoint::CheckpointCoverage,
+    stored_not_in_copies: Option<Vec<String>>,
+) {
+    report.insert(
+        "checkpoints_checked".into(),
+        json!(coverage.checkpoints_checked),
+    );
+    report.insert(
+        "checkpoint_covered_events".into(),
+        json!(coverage.covered_events),
+    );
+    report.insert(
+        "checkpoints_skipped".into(),
+        json!(coverage.checkpoints_skipped),
+    );
+    if let Some(missing) = stored_not_in_copies {
+        report.insert("stored_not_in_copies".into(), json!(missing));
+    }
 }
 
 pub(crate) fn bool_field(v: &Value, key: &str, default: bool) -> FfiResult<bool> {
@@ -1585,13 +1652,32 @@ impl ProvisioningHandle {
             }
             "verify_audit_chain" => {
                 // Checkpoints to check: the copies the caller kept outside the database, and
-                // optionally the stored rows; signatures under the configured trusted keys.
-                let mut list = checkpoint_list(&req)?;
-                if bool_field(&req, "include_stored", false)? {
-                    list.extend(both!(self, p => p.checkpoints())?);
+                // optionally the stored rows; signatures under the configured trusted keys. A
+                // request that names checkpoints and ends with none is refused, so a missing set
+                // of copies never passes as checked.
+                let rule = coverage_rule(&req)?;
+                let include_stored = bool_field(&req, "include_stored", false)?;
+                let named = req.get("checkpoints").is_some() || include_stored;
+                let given = checkpoint_list(&req)?;
+                let stored = both!(self, p => p.checkpoints())?;
+                let missing = (!include_stored && !given.is_empty())
+                    .then(|| pqca::checkpoint::stored_not_in_copies(&stored, &given));
+                let mut list = given;
+                if include_stored {
+                    list.extend(stored);
                 }
-                let n = both!(self, p => p.verify_audit_chain_with(&list, self.checkpoints.trusted_keys()))?;
-                json!({ "events": n, "checkpoints_checked": list.len() }).to_string()
+                if named && list.is_empty() {
+                    return Err(FfiError::request(
+                        "no checkpoints to check: pass the copies kept outside the database (or include \
+the stored ones); to check the chain alone, name no checkpoints",
+                    ));
+                }
+                let r = both!(self, p => p.verify_audit_chain_with(&list, self.checkpoints.trusted_keys()))?;
+                require_coverage(&r.checkpoints, rule)?;
+                let mut out = serde_json::Map::new();
+                out.insert("events".into(), json!(r.events));
+                coverage_fields(&mut out, &r.checkpoints, missing);
+                Value::Object(out).to_string()
             }
             "write_checkpoint" => {
                 let signer = self.checkpoints.signer()?;

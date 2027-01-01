@@ -195,7 +195,7 @@ fn check_audit_checkpoint(v: &Value) {
             .unwrap()
             .try_into()
             .unwrap(),
-        last_audit_event_id: field("last_audit_event_id"),
+        last_event_id: field("last_event_id"),
         created_datetime_epoch: n("created_datetime_epoch"),
         signature_algorithm: field("signature_algorithm").unwrap(),
         signer_key_id: field("signer_key_id").unwrap(),

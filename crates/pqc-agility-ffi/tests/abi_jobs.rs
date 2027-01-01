@@ -233,6 +233,50 @@ fn insert_customer(db: Db, prefix: &str, customer: &str, org: &str, stored: &Val
     }
 }
 
+/// The connections recorded in the provider inventory for `service` (read as the runtime user).
+fn inventory_connections(db: Db, prefix: &str, service: &str) -> Vec<Value> {
+    let rows: Vec<String> = match db {
+        Db::Postgres => {
+            let pool = pqc_agility_store_postgres::PgConfig::from_env(prefix)
+                .unwrap()
+                .pool()
+                .unwrap();
+            let mut conn = pool.get().unwrap();
+            conn.client()
+                .unwrap()
+                .query(
+                    "SELECT connections_json::text FROM security_keys.crypto_provider_inventory \
+                     WHERE service_name = $1",
+                    &[&service],
+                )
+                .unwrap()
+                .iter()
+                .map(|r| r.get(0))
+                .collect()
+        }
+        Db::MySql => {
+            use mysql::prelude::Queryable as _;
+            let var = |k: &str| std::env::var(format!("{prefix}_{k}")).unwrap();
+            let opts = mysql::OptsBuilder::new()
+                .ip_or_hostname(Some(var("HOST")))
+                .tcp_port(var("PORT").parse().unwrap())
+                .user(Some(var("USER")))
+                .pass(Some(var("PASSWORD")));
+            mysql::Conn::new(opts)
+                .unwrap()
+                .exec(
+                    "SELECT CAST(connections_json AS CHAR) FROM security_keys.crypto_provider_inventory \
+                     WHERE service_name = ?",
+                    (service,),
+                )
+                .unwrap()
+        }
+    };
+    rows.iter()
+        .flat_map(|r| serde_json::from_str::<Vec<Value>>(r).unwrap_or_default())
+        .collect()
+}
+
 fn jobs(db: Db, host: &str, port: &str) {
     let tag = if db == Db::Postgres { "PG" } else { "MY" };
     let (p_prov, p_rt, p_erase) = (
@@ -298,6 +342,66 @@ fn jobs(db: Db, host: &str, port: &str) {
         engine: open(pqca_engine_open as Open, &engine_config),
         erasure: open(pqca_erasure_open as Open, &erasure_config),
     };
+    // ---- Every part records its connections (Plan 19): provisioning and erasure at startup, with
+    // their database connection; a checkpoint signer reached over the network is recorded as
+    // checkpoint_signer (here OpenBao Transit with the TLS 1.2 opt-out; it is connected only when
+    // a checkpoint is written, so no server is needed), and the CBOM shows its TLS 1.2 offer.
+    let p_ckpt = format!("PQCA_JOBS_{tag}_CKPT");
+    for (k, v) in [
+        ("ADDR", "https://127.0.0.1:8200"),
+        ("TLS_MIN_VERSION", "1.2"),
+    ] {
+        // SAFETY: test-only; set before any thread of this test reads the environment.
+        unsafe { std::env::set_var(format!("{p_ckpt}_{k}"), v) };
+    }
+    let mut signer_config = erasure_config.clone();
+    signer_config["erasure_checkpoints"] = json!({
+        "signer": {"kind": "vault_transit", "env_prefix": p_ckpt, "key": "transit/erasure"},
+    });
+    pqca_erasure_close(open(pqca_erasure_open as Open, &signer_config));
+    let recorded = inventory_connections(db, &p_rt, &service);
+    let has = |connection: &str, prefix: &str| {
+        recorded
+            .iter()
+            .any(|c| c["connection"] == connection && c["env_prefix"] == prefix)
+    };
+    assert!(has("database", &p_prov), "provisioning: {recorded:?}");
+    assert!(has("database", &p_erase), "erasure: {recorded:?}");
+    assert!(has("database", &p_rt), "engine: {recorded:?}");
+    let signer = recorded
+        .iter()
+        .find(|c| c["connection"] == "checkpoint_signer" && c["env_prefix"] == p_ckpt.as_str())
+        .unwrap_or_else(|| panic!("checkpoint_signer: {recorded:?}"));
+    let versions: Vec<&str> = signer["tls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["version"].as_str().unwrap())
+        .collect();
+    assert!(
+        versions.contains(&"1.2") && versions.contains(&"1.3"),
+        "{versions:?}"
+    );
+    let cbom = h.prov("export_cbom", &json!({})).unwrap();
+    let cbom: Value = match cbom {
+        Value::String(s) => serde_json::from_str(&s).unwrap(),
+        v => v,
+    };
+    let tls12 = cbom["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "TLS 1.2")
+        .unwrap_or_else(|| panic!("no TLS 1.2 entry"));
+    let connections = tls12["properties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "pqc-agility:connections")
+        .and_then(|p| p["value"].as_str())
+        .unwrap();
+    assert!(connections.contains("checkpoint_signer"), "{connections}");
+
     let person = |n: u64, reference: &str| json!({"actor_id": uuid(n), "correlation_id": uuid(n + 100), "request_ref": reference});
     let (planner, approver) = (person(10, "CHG-1"), person(11, "CHG-1"));
 
@@ -753,10 +857,13 @@ fn jobs(db: Db, host: &str, port: &str) {
     // Signed checkpoints of the erasure event chain: written, listed, and checked, from the
     // external copy and from the stored rows; a malformed list is refused.
     let cp = h.erasure("write_erasure_checkpoint", &json!({})).unwrap();
+    // A second checkpoint nobody copied out: reported as stored but not among the copies.
+    let uncopied = h.erasure("write_erasure_checkpoint", &json!({})).unwrap();
     std::fs::remove_file(&key_path).unwrap();
     assert_eq!(cp["chain_name"], "data_subject_erasure_events");
-    assert_eq!(cp["event_count"], chain["events"].to_string());
-    assert_eq!(cp["last_audit_event_id"], chain["last_erasure_event_id"]);
+    assert_eq!(cp["event_count"], chain["events"], "a JSON integer");
+    assert!(cp["created_datetime_epoch"].is_u64());
+    assert_eq!(cp["last_event_id"], chain["last_erasure_event_id"]);
     let stored = h.erasure("erasure_checkpoints", &json!({})).unwrap();
     assert!(stored["checkpoints"].as_array().unwrap().contains(&cp));
     let checked = h
@@ -766,8 +873,93 @@ fn jobs(db: Db, host: &str, port: &str) {
         )
         .unwrap();
     // The kept copy and its stored row are one checkpoint.
-    assert_eq!(checked["checkpoints_checked"], 1);
+    assert_eq!(checked["checkpoints_checked"], 2);
+    assert_eq!(checked["checkpoint_covered_events"], chain["events"]);
+    assert_eq!(checked["checkpoints_skipped"], json!([]));
     assert_eq!(checked["events"], chain["events"]);
+    assert!(
+        checked.get("stored_not_in_copies").is_none(),
+        "stored rows were included"
+    );
+    let copies_only = h
+        .erasure("verify_event_chain", &json!({"checkpoints": [cp]}))
+        .unwrap();
+    assert_eq!(copies_only["checkpoints_checked"], 1);
+    assert_eq!(
+        copies_only["stored_not_in_copies"],
+        json!([uncopied["checkpoint_id"]])
+    );
+    // Required coverage: met, or refused naming what was checked and what was required.
+    let events = chain["events"].as_u64().unwrap();
+    h.erasure(
+        "verify_event_chain",
+        &json!({"include_stored": true, "min_checkpoints": 2, "min_covered_events": events}),
+    )
+    .unwrap();
+    for short in [
+        json!({"include_stored": true, "min_checkpoints": 3}),
+        json!({"include_stored": true, "min_covered_events": events + 1}),
+    ] {
+        let e = h.erasure("verify_event_chain", &short).unwrap_err();
+        assert_eq!(e["reason"], "store_data_invalid", "{short}");
+        assert!(
+            e["message"].as_str().unwrap().contains("coverage not met"),
+            "{e}"
+        );
+    }
+    // The replay after a restore checks the stored checkpoints first (trusted keys are
+    // configured), so a coverage shortfall stops it before anything is replayed.
+    let restorer = person(12, "RESTORE-1");
+    let now = pqc_agility_core::time::UtcMicros::now().epoch_us();
+    let e = h
+        .erasure(
+            "replay_erasure_events",
+            &json!({"actor": restorer, "since_datetime_epoch": now, "min_checkpoints": 3}),
+        )
+        .unwrap_err();
+    assert_eq!(e["reason"], "store_data_invalid", "{e}");
+    let replayed = h
+        .erasure(
+            "replay_erasure_events",
+            &json!({"actor": restorer, "since_datetime_epoch": now, "min_checkpoints": 2,
+                    "checkpoints": [cp]}),
+        )
+        .unwrap();
+    assert_eq!(replayed["keys_deleted"], 0);
+    // A replay that asks for checkpoints and ends with none is refused, never run unchecked;
+    // include_stored false without copies replays on the hash chain alone, as asked.
+    let e = h
+        .erasure(
+            "replay_erasure_events",
+            &json!({"actor": restorer, "since_datetime_epoch": now, "checkpoints": [], "include_stored": false}),
+        )
+        .unwrap_err();
+    assert_eq!(e["reason"], "invalid_request", "{e}");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("no checkpoints to check"),
+        "{e}"
+    );
+    h.erasure(
+        "replay_erasure_events",
+        &json!({"actor": restorer, "since_datetime_epoch": now, "include_stored": false}),
+    )
+    .unwrap();
+    // A count as a string (the form before 0.2.0-beta.1) and an unknown key are refused.
+    let mut old_form = cp.clone();
+    old_form["event_count"] = json!(chain["events"].to_string());
+    let mut old_name = cp.clone();
+    old_name["last_audit_event_id"] = old_name["last_event_id"].take();
+    old_name.as_object_mut().unwrap().remove("last_event_id");
+    for bad in [old_form, old_name] {
+        assert_eq!(
+            h.erasure("verify_event_chain", &json!({"checkpoints": [bad]}))
+                .unwrap_err()["reason"],
+            "invalid_request"
+        );
+    }
     // A request for checkpoints that ends with none is refused, never passed as checked.
     for nothing in [
         json!({"checkpoints": []}),
@@ -785,7 +977,7 @@ fn jobs(db: Db, host: &str, port: &str) {
     assert_eq!(alone["checkpoints_checked"], 0);
     assert_eq!(alone["events"], chain["events"]);
     let mut forged = cp.clone();
-    forged["event_count"] = json!((chain["events"].as_u64().unwrap() + 1).to_string());
+    forged["event_count"] = json!(chain["events"].as_u64().unwrap() + 1);
     assert_eq!(
         h.erasure("verify_event_chain", &json!({"checkpoints": [forged]}))
             .unwrap_err()["reason"],

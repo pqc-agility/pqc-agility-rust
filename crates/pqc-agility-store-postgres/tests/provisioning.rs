@@ -1481,7 +1481,9 @@ fn rebuild_last_event(
 fn signed_checkpoints_detect_a_rebuilt_chain() {
     use std::collections::HashMap;
 
-    use pqc_agility_core::checkpoint::{AuditCheckpoint, CheckpointSigner, KeyFileSigner};
+    use pqc_agility_core::checkpoint::{
+        AuditCheckpoint, CheckpointSigner, KeyFileSigner, TrustedKeys,
+    };
     let _g = serial();
     let e = require_env!();
     let (p, admin) = (e.dev(), e.policy_admin());
@@ -1489,26 +1491,30 @@ fn signed_checkpoints_detect_a_rebuilt_chain() {
     p.register_counterparty(Some(&org), &uuid(), "Checkpoint Bank", &actor())
         .unwrap();
     let (signer, _file) = KeyFileSigner::generate(e.chain.clone()).unwrap();
-    let trusted = HashMap::from([(signer.key_id().to_owned(), signer.public_key().unwrap())]);
+    let trusted = TrustedKeys::from(HashMap::from([(
+        signer.key_id().to_owned(),
+        signer.public_key().unwrap(),
+    )]));
 
     // The policy administration role writes the checkpoint; the provisioning role cannot.
     assert!(p.write_checkpoint(&signer).is_err());
     let cp = admin.write_checkpoint(&signer).unwrap();
-    assert!(cp.last_audit_event_id.is_some() && cp.event_count >= 1);
+    assert!(cp.last_event_id.is_some() && cp.event_count >= 1);
     let copy = AuditCheckpoint::from_json(&cp.to_json()).unwrap(); // kept outside the database
     assert_eq!(copy, cp);
     assert!(admin.checkpoints().unwrap().contains(&cp));
     assert_eq!(
         admin
             .verify_audit_chain_with(std::slice::from_ref(&copy), &trusted)
-            .unwrap(),
+            .unwrap()
+            .events,
         cp.event_count
     );
 
     // Untrusted keys and forged signatures are refused.
     assert!(
         admin
-            .verify_audit_chain_with(std::slice::from_ref(&copy), &HashMap::new())
+            .verify_audit_chain_with(std::slice::from_ref(&copy), &TrustedKeys::new())
             .is_err()
     );
     let (other, _) = KeyFileSigner::generate(e.chain.clone()).unwrap();
@@ -1518,7 +1524,7 @@ fn signed_checkpoints_detect_a_rebuilt_chain() {
             checkpoint_id: uuid(),
             event_count: cp.event_count,
             last_row_hash: cp.last_row_hash,
-            last_audit_event_id: cp.last_audit_event_id.clone(),
+            last_event_id: cp.last_event_id.clone(),
             created_datetime_epoch: cp.created_datetime_epoch,
         },
     )
@@ -1568,7 +1574,10 @@ fn signed_checkpoints_detect_a_rebuilt_chain() {
     );
     assert!(external.is_err(), "the external copy catches it");
     assert_eq!(
-        admin.verify_audit_chain_with(&[copy], &trusted).unwrap(),
+        admin
+            .verify_audit_chain_with(&[copy], &trusted)
+            .unwrap()
+            .events,
         cp.event_count
     );
 }
