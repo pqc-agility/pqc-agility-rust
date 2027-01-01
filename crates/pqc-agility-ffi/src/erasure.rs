@@ -255,8 +255,8 @@ impl ErasureHandle {
                     .to_string()
             }
             "replay_erasure_events" => {
-                let since = crate::core_form::opt_u64_any(&req, "since_epoch")?
-                    .ok_or_else(|| FfiError::request("since_epoch is required"))?;
+                let since = crate::core_form::opt_u64_any(&req, "since_datetime_epoch")?
+                    .ok_or_else(|| FfiError::request("since_datetime_epoch is required"))?;
                 let r = e.replay_erasure_events(since, &actor(&req)?)?;
                 json!({ "keys_deleted": r.keys_deleted, "hold_changes": r.hold_changes })
                     .to_string()

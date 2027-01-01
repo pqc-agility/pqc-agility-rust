@@ -1049,7 +1049,7 @@ fn fixes_after_review(
             .replay_erasure_events(bad, &actor("RESTORE-3"))
             .unwrap_err();
         assert!(
-            matches!(err, ProvisioningError::Invalid("since_epoch")),
+            matches!(err, ProvisioningError::Invalid("since_datetime_epoch")),
             "{err:?}"
         );
     }
@@ -1110,7 +1110,7 @@ fn fixes_after_review(
             &jack,
         ),
         some(&[&format!(
-            "{} replay after restore, since_epoch {since}",
+            "{} replay after restore, since_datetime_epoch {since}",
             restore.actor_id
         )])
     );

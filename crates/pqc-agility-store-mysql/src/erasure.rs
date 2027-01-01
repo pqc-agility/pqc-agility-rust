@@ -186,7 +186,7 @@ true only for tests and simulations that move time forward, never for real data)
             let created = conn.exec_drop(
                 format!(
                     "INSERT INTO {k}.data_subject_erasure_chain_head (data_subject_erasure_chain_head_id, chain_name, \
-                     last_erasure_event_id, last_row_hash, updated_datetime, unchained_event_count, unchained_until_epoch) \
+                     last_erasure_event_id, last_row_hash, updated_datetime, unchained_event_count, unchained_until_datetime_epoch) \
                      SELECT ?, ?, NULL, ?, UTC_TIMESTAMP(6), COUNT(*), COALESCE(MAX(event_datetime_epoch), 0) \
                      FROM {k}.data_subject_erasure_events WHERE row_hash IS NULL",
                     k = self.k
@@ -1339,7 +1339,7 @@ true only for tests and simulations that move time forward, never for real data)
     }
 
     /// After a restore of `security_subject_keys`, replays the erasure events at or after
-    /// `since_epoch` (a backup's time), in the order they happened: every subject key erased
+    /// `since_datetime_epoch` (a backup's time), in the order they happened: every subject key erased
     /// is deleted again, and so is every key that still has a tombstone. Legal holds are then set
     /// again from the hold records: every key of a subject with an open hold is held, with the
     /// reason of its latest one, and a key held at the backup whose holds were all released
@@ -1347,7 +1347,7 @@ true only for tests and simulations that move time forward, never for real data)
     /// up separately. This method does not verify the chain: run [`Self::verify_event_chain`]
     /// first, as the `Erasure` facade does, and replay nothing if it fails.
     ///
-    /// `since_epoch` is Unix microseconds, not later than now. A key created after the
+    /// `since_datetime_epoch` is Unix microseconds, not later than now. A key created after the
     /// erasure event (a new key for the same label) is kept; its creation time comes from the
     /// application server's clock and the event's from the erasure service's, so keep the
     /// clocks synchronized. Every data subject whose keys changed gets a `replayed` event in the
@@ -1355,13 +1355,13 @@ true only for tests and simulations that move time forward, never for real data)
     /// head first.
     pub fn replay_erasure_events(
         &self,
-        since_epoch: u64,
+        since_datetime_epoch: u64,
         actor: &ActorContext,
     ) -> ProvisioningResult<ReplayReport> {
         check_actor(actor)?;
-        check_replay_since(since_epoch, time::now().epoch_us())?;
-        let since =
-            i64::try_from(since_epoch).map_err(|_| ProvisioningError::Invalid("since_epoch"))?;
+        check_replay_since(since_datetime_epoch, time::now().epoch_us())?;
+        let since = i64::try_from(since_datetime_epoch)
+            .map_err(|_| ProvisioningError::Invalid("since_datetime_epoch"))?;
         let (k, s) = (&self.k, &self.s);
         let mut conn = self.pool.get_conn().map_err(dbe)?;
         // One transaction that locks the chain head first, as every erasure transaction does:
@@ -1508,7 +1508,7 @@ true only for tests and simulations that move time forward, never for real data)
         }
         // One `replayed` event per data subject whose keys changed (the chain format names a
         // data subject on every event).
-        let reference = replay_reference(since_epoch);
+        let reference = replay_reference(since_datetime_epoch);
         for (org, subject) in &affected {
             self.event(
                 &mut tx,
@@ -1728,7 +1728,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
         let head_row: Option<(String, Option<String>, i64, i64)> = conn
             .exec_first(
                 format!(
-                    "SELECT last_row_hash, last_erasure_event_id, unchained_event_count, unchained_until_epoch \
+                    "SELECT last_row_hash, last_erasure_event_id, unchained_event_count, unchained_until_datetime_epoch \
                      FROM {k}.data_subject_erasure_chain_head WHERE chain_name = ?"
                 ),
                 (ERASURE_CHAIN,),

@@ -536,10 +536,10 @@ impl Sql {
                 "SELECT 1 FROM {a}.wire_replay_guard WHERE sender_org_id = ? AND channel = ? AND message_id = ?"
             ),
             replay_record: format!(
-                "INSERT INTO {a}.wire_replay_guard (sender_org_id, channel, message_id, expires_at, recorded_at) \
+                "INSERT INTO {a}.wire_replay_guard (sender_org_id, channel, message_id, expires_datetime, recorded_at) \
                  VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))"
             ),
-            replay_purge: format!("DELETE FROM {a}.wire_replay_guard WHERE expires_at < ?"),
+            replay_purge: format!("DELETE FROM {a}.wire_replay_guard WHERE expires_datetime < ?"),
             seq_last: format!(
                 "SELECT last_sequence FROM {a}.wire_sequence_state \
                  WHERE sender_org_id = ? AND channel = ? AND session_id = ? AND stream_id = ?"

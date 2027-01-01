@@ -27,7 +27,7 @@ database. Data written by 0.1.0 is not read (there is no upgrade script; we are 
 - Chain formats `AUDIT_EVENT:v2`, `ERASURE_EVENT:v2` and `AUDIT_CHECKPOINT:v2` (field
   `created_datetime_epoch`): the epoch in the hash is in microseconds. The new tags make an older
   library refuse the new data instead of misreading it.
-- Erasure replay after a restore takes `since_epoch` (microseconds; a value in milliseconds or
+- Erasure replay after a restore takes `since_datetime_epoch` (microseconds; a value in milliseconds or
   later than now is refused).
 - Policy-pack imports write their epochs in microseconds.
 
@@ -150,7 +150,7 @@ What to check when updating:
   afterwards adds an event without a hash, and `verify_event_chain` (and so the replay) then fails
   until the schema owner, having checked the event, records it in the chain head:
   `UPDATE data_subject_erasure_chain_head SET unchained_event_count = <events without a hash>,
-  unchained_until_epoch = <newest one's event_datetime_epoch> WHERE chain_name =
+  unchained_until_datetime_epoch = <newest one's event_datetime_epoch> WHERE chain_name =
   'data_subject_erasure_events'`. An older library also does not move the erasure counter, whose
   row the schema no longer seeds, so engines of this version notice its erasures only when their
   key cache expires.
@@ -196,7 +196,7 @@ What to check when updating:
   (Rust `Erasure`, C library erasure handle) recomputes the chain and fails if an event was
   changed outside the library or inserted between two others, if a chained event or the head is missing, or if the
   events written before the chain began changed: the head records their number
-  (`unchained_event_count`) and the newest one's time (`unchained_until_epoch`) when the library
+  (`unchained_event_count`) and the newest one's time (`unchained_until_datetime_epoch`) when the library
   creates it. The result includes `last_row_hash` and `last_erasure_event_id`: keep them, with the
   event count, outside the database, and compare them at the next verification to detect events
   removed with the head set back, or a chain rebuilt by someone who can write to the database.

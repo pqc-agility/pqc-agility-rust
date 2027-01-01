@@ -104,20 +104,20 @@ pub fn check_subject(org_id: Option<&str>, data_subject_id: &str) -> Provisionin
     Ok(())
 }
 
-/// Checks the `since_epoch` of a replay: Unix microseconds (10^14 or more, which a time in
+/// Checks the `since_datetime_epoch` of a replay: Unix microseconds (10^14 or more, which a time in
 /// milliseconds or seconds is not), and not later than `now_us`. Refusing both keeps a unit
 /// mistake from replaying nothing or everything.
-pub fn check_replay_since(since_epoch: u64, now_us: u64) -> ProvisioningResult<()> {
-    if since_epoch < crate::time::MIN_EPOCH_US || since_epoch > now_us {
-        return Err(ProvisioningError::Invalid("since_epoch"));
+pub fn check_replay_since(since_datetime_epoch: u64, now_us: u64) -> ProvisioningResult<()> {
+    if since_datetime_epoch < crate::time::MIN_EPOCH_US || since_datetime_epoch > now_us {
+        return Err(ProvisioningError::Invalid("since_datetime_epoch"));
     }
     Ok(())
 }
 
 /// The reference of the `replayed` event: the replay and the backup time it started from.
 #[must_use]
-pub fn replay_reference(since_epoch: u64) -> String {
-    format!("replay after restore, since_epoch {since_epoch}")
+pub fn replay_reference(since_datetime_epoch: u64) -> String {
+    format!("replay after restore, since_datetime_epoch {since_datetime_epoch}")
 }
 
 /// A reference (basis, request, reason) is 1 to 200 characters.

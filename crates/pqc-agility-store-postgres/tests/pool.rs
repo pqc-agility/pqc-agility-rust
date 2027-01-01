@@ -229,7 +229,7 @@ fn times_do_not_depend_on_the_session_time_zone() {
     );
     let mut conn = pool.get().unwrap();
     let row = conn.client().unwrap().query_one(
-        "SELECT (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint \
+        "SELECT (EXTRACT(EPOCH FROM expires_datetime) * 1000)::bigint \
          FROM app_service_example.wire_replay_guard WHERE message_id = $1::text::uuid",
         &[&id],
     );

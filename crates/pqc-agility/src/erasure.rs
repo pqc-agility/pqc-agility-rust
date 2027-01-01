@@ -358,22 +358,22 @@ impl Erasure {
     }
 
     /// After a restore of the subject keys (`security_subject_keys`) from a backup taken at
-    /// `since_epoch`, applies again what happened since: every key erased since is deleted
+    /// `since_datetime_epoch`, applies again what happened since: every key erased since is deleted
     /// again, every key with a tombstone is deleted, and legal holds are set from the hold
     /// records. Verifies the erasure event chain first ([`Self::verify_event_chain`]) and
     /// replays nothing if it fails: the events must be the library's. The events and hold
     /// records live in `security_keys`, which is backed up separately; restore it first if it
     /// was lost too. Safe to repeat.
     ///
-    /// `since_epoch` is Unix microseconds, not later than now (`invalid_request` otherwise).
+    /// `since_datetime_epoch` is Unix microseconds, not later than now (`invalid_request` otherwise).
     /// A key created after its erasure event is kept. Each data subject whose keys changed gets
     /// a `replayed` erasure event recorded under `actor`.
     pub fn replay_erasure_events(
         &self,
-        since_epoch: u64,
+        since_datetime_epoch: u64,
         actor: &ActorContext,
     ) -> ProvisioningResult<ReplayReport> {
         self.verify_event_chain()?;
-        both!(self, s => s.replay_erasure_events(since_epoch, actor))
+        both!(self, s => s.replay_erasure_events(since_datetime_epoch, actor))
     }
 }
