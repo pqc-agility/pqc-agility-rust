@@ -270,6 +270,26 @@ fn clean_name(v: &str, max: usize) -> Option<String> {
 /// Why an engine cannot read the key change marks at open. Only a missing table or column
 /// points to the schema upgrade; a connection, login or TLS failure keeps its own reason, so a
 /// wrong password is not reported as a missing upgrade.
+/// A PostgreSQL pool for a database created from this library's schema series.
+fn pg_pool(
+    cfg: &pqc_agility_store_postgres::PgConfig,
+) -> Result<pqc_agility_store_postgres::PgPool> {
+    let pool = cfg.pool()?;
+    let found = pqc_agility_store_postgres::schema_series(&pool, &cfg.keys_schema)?;
+    pqc_agility_core::check_schema_series(&found).map_err(Error::config)?;
+    Ok(pool)
+}
+
+/// A MySQL or MariaDB pool for a database created from this library's schema series.
+fn mysql_pool(
+    cfg: &pqc_agility_store_mysql::MySqlConfig,
+) -> Result<pqc_agility_store_mysql::MySqlPool> {
+    let pool = cfg.pool()?;
+    let found = pqc_agility_store_mysql::schema_series(&pool, &cfg.keys_schema)?;
+    pqc_agility_core::check_schema_series(&found).map_err(Error::config)?;
+    Ok(pool)
+}
+
 fn change_marks_error(e: &StoreError) -> Error {
     use pqc_agility_core::crypto_core::StoreDetail;
     use pqc_agility_core::engine::StoreErrorKind;
@@ -1355,7 +1375,7 @@ impl FromConfig for Engine {
         let (metadata, secrets, policies, subject, wire): Ports = if kind == DatabaseKind::Postgres
         {
             let cfg = d.pg_config()?;
-            let pool = cfg.pool()?;
+            let pool = pg_pool(&cfg)?;
             let secrets: Arc<dyn SecretKeyStore> = match (&external, &d.secrets) {
                 (Some((reader, _)), _) => reader.clone(),
                 (None, Secrets::DevDatabase(schema)) => Arc::new(
@@ -1392,7 +1412,7 @@ impl FromConfig for Engine {
             (store.clone(), secrets, store, subject, wire)
         } else {
             let cfg = d.mysql_config()?;
-            let pool = cfg.pool()?;
+            let pool = mysql_pool(&cfg)?;
             let secrets: Arc<dyn SecretKeyStore> = match (&external, &d.secrets) {
                 (Some((reader, _)), _) => reader.clone(),
                 (None, Secrets::DevDatabase(schema)) => Arc::new(
@@ -1501,7 +1521,7 @@ impl Provisioning {
         let inner = if kind == DatabaseKind::Postgres {
             use pqc_agility_store_postgres as pg;
             let cfg = d.pg_config()?;
-            let pool = cfg.pool()?;
+            let pool = pg_pool(&cfg)?;
             let writer: Arc<dyn SecretKeyWriter> = match (&external, &d.secrets) {
                 (Some((_, writer)), _) => writer.clone(),
                 (None, Secrets::DevDatabase(schema)) => {
@@ -1523,7 +1543,7 @@ impl Provisioning {
         } else {
             use pqc_agility_store_mysql as my;
             let cfg = d.mysql_config()?;
-            let pool = cfg.pool()?;
+            let pool = mysql_pool(&cfg)?;
             let writer: Arc<dyn SecretKeyWriter> = match (&external, &d.secrets) {
                 (Some((_, writer)), _) => writer.clone(),
                 (None, Secrets::DevDatabase(schema)) => {

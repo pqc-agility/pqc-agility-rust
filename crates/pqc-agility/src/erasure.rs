@@ -51,7 +51,7 @@ impl Erasure {
         let erasure = if d.database == DatabaseKind::Postgres {
             let cfg = d.pg_config()?;
             Self::Postgres(pqc_agility_store_postgres::erasure::PgErasureService::new(
-                cfg.pool()?,
+                crate::pg_pool(&cfg)?,
                 &cfg.keys_schema,
                 &cfg.subject_schema,
                 chain,
@@ -59,7 +59,7 @@ impl Erasure {
         } else {
             let cfg = d.mysql_config()?;
             Self::MySql(pqc_agility_store_mysql::erasure::MySqlErasureService::new(
-                cfg.pool()?,
+                crate::mysql_pool(&cfg)?,
                 &cfg.keys_schema,
                 &cfg.subject_schema,
                 chain,

@@ -1623,3 +1623,40 @@ fn datetime_and_epoch_agree_to_the_microsecond() {
         "every epoch a whole millisecond: {rows:?}"
     );
 }
+
+/// The schema records its series; the library reads it with each role that opens a handle, and
+/// refuses another series.
+#[test]
+fn schema_versions_name_the_series() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = require_env!();
+    let series = |pool: &pqc_agility_store_mysql::MySqlPool| {
+        pqc_agility_store_mysql::schema_series(pool, "security_keys").unwrap()
+    };
+    assert_eq!(
+        series(&e.prov_pool),
+        vec![pqc_agility_core::SCHEMA_SERIES.to_owned()]
+    );
+    let erase = config(&e.host, e.port, "pqca_erase", "erase-test-only")
+        .pool()
+        .unwrap();
+    assert!(pqc_agility_core::check_schema_series(&series(&erase)).is_ok());
+    let tamper = config(&e.host, e.port, "pqca_tamper", "tamper-test-only")
+        .pool()
+        .unwrap();
+    let mut c = tamper.get_conn().unwrap();
+    c.exec_drop(
+        "UPDATE security_keys.schema_versions SET schema_series = ?",
+        ("0.1",),
+    )
+    .unwrap();
+    let old = pqc_agility_core::check_schema_series(&series(&e.prov_pool));
+    c.exec_drop(
+        "UPDATE security_keys.schema_versions SET schema_series = ?",
+        (pqc_agility_core::SCHEMA_SERIES,),
+    )
+    .unwrap();
+    assert!(old.unwrap_err().contains("created from the 0.1 schema"));
+}

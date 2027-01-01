@@ -1678,3 +1678,44 @@ fn datetime_and_epoch_agree_to_the_microsecond() {
         "every epoch a whole millisecond: {rows:?}"
     );
 }
+
+/// The schema records its series; the library reads it with each role that opens a handle, and
+/// refuses another series or a missing table (a database created before 0.2.0).
+#[test]
+fn schema_versions_name_the_series() {
+    let _g = serial();
+    let e = require_env!();
+    let series =
+        |pool: &PgPool| pqc_agility_store_postgres::schema_series(pool, "security_keys").unwrap();
+    assert_eq!(
+        series(&e.prov_pool),
+        vec![pqc_agility_core::SCHEMA_SERIES.to_owned()]
+    );
+    let erase = config(&e.host, e.port, "pqca_erase", "erase-test-only")
+        .pool()
+        .unwrap();
+    assert!(pqc_agility_core::check_schema_series(&series(&erase)).is_ok());
+    // No table: a database created before 0.2.0.
+    let none = pqc_agility_store_postgres::schema_series(&e.prov_pool, "no_such_schema").unwrap();
+    assert!(
+        pqc_agility_core::check_schema_series(&none)
+            .unwrap_err()
+            .contains("new database")
+    );
+    // Another series is named.
+    let tamper = config(&e.host, e.port, "pqca_tamper", "tamper-test-only")
+        .pool()
+        .unwrap();
+    let mut conn = tamper.get().unwrap();
+    let set = |c: &mut postgres::Client, v: &str| {
+        c.execute(
+            "UPDATE security_keys.schema_versions SET schema_series = $1::text",
+            &[&v],
+        )
+        .unwrap();
+    };
+    set(conn.client().unwrap(), "0.1");
+    let old = pqc_agility_core::check_schema_series(&series(&e.prov_pool));
+    set(conn.client().unwrap(), pqc_agility_core::SCHEMA_SERIES);
+    assert!(old.unwrap_err().contains("created from the 0.1 schema"));
+}

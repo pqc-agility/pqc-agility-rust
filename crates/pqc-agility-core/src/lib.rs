@@ -62,3 +62,44 @@ pub mod time;
 pub mod wire;
 
 pub use error::Error;
+
+/// The schema series this library opens. Its schema records the series in
+/// `security_keys.schema_versions`; a database created from another series' schema (or from
+/// one before the table existed) is refused at startup.
+pub const SCHEMA_SERIES: &str = "0.2";
+
+/// Checks the series read from `schema_versions` (empty: the table is missing or has no row).
+///
+/// # Errors
+///
+/// A message naming what was found and what this library needs.
+pub fn check_schema_series(found: &[String]) -> Result<(), String> {
+    match found {
+        [s] if s == SCHEMA_SERIES => Ok(()),
+        [] => Err(format!(
+            "the database was not created from the {SCHEMA_SERIES} schema (security_keys.schema_versions \
+is missing or empty): 0.2.0 started afresh and needs a new database (see the fresh-start notes in \
+the 0.2.0 changelog)"
+        )),
+        other => Err(format!(
+            "the database was created from the {} schema; this library needs a database created \
+from the {SCHEMA_SERIES} schema (see the fresh-start notes in the 0.2.0 changelog)",
+            other.join(", ")
+        )),
+    }
+}
+
+#[cfg(test)]
+mod schema_series_tests {
+    use super::{SCHEMA_SERIES, check_schema_series};
+
+    #[test]
+    fn only_this_series_opens() {
+        assert!(check_schema_series(&[SCHEMA_SERIES.to_owned()]).is_ok());
+        let none = check_schema_series(&[]).unwrap_err();
+        assert!(none.contains("not created from the 0.2 schema") && none.contains("new database"));
+        let old = check_schema_series(&["0.1".to_owned()]).unwrap_err();
+        assert!(old.contains("created from the 0.1 schema"), "{old}");
+        assert!(check_schema_series(&["0.2".to_owned(), "0.3".to_owned()]).is_err());
+    }
+}

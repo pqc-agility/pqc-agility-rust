@@ -50,6 +50,22 @@ mod pool;
 pub mod provisioning;
 
 pub use pool::{MySqlPool, PooledConn};
+
+/// The schema series recorded in `{keys_schema}.schema_versions`; empty when the table is missing
+/// (a database created before 0.2.0). Check it with [`pqc_agility_core::check_schema_series`].
+///
+/// # Errors
+///
+/// An invalid schema name, or a connection or query failure other than a missing table.
+pub fn schema_series(pool: &MySqlPool, keys_schema: &str) -> StoreResult<Vec<String>> {
+    let k = ident(keys_schema)?;
+    let mut c = pool.get_conn().map_err(db)?;
+    match c.query::<String, _>(format!("SELECT schema_series FROM {k}.schema_versions")) {
+        Ok(rows) => Ok(rows),
+        Err(mysql::Error::MySqlError(e)) if e.code == 1146 => Ok(Vec::new()),
+        Err(e) => Err(db(e)),
+    }
+}
 mod time;
 
 /// Connection settings. [`MySqlConfig::from_env`] reads them from the environment.

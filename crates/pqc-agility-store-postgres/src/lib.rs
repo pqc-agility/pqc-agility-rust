@@ -46,6 +46,28 @@ mod timed;
 
 pub use pool::{PgConfig, PgConn, PgPool};
 
+/// The schema series recorded in `{keys_schema}.schema_versions`; empty when the table is missing
+/// (a database created before 0.2.0). Check it with [`pqc_agility_core::check_schema_series`].
+///
+/// # Errors
+///
+/// An invalid schema name, or a connection or query failure other than a missing table.
+pub fn schema_series(pool: &PgPool, keys_schema: &str) -> StoreResult<Vec<String>> {
+    let k = ident(keys_schema)?;
+    let mut c = pool.get()?;
+    match c.client()?.query(
+        &format!("SELECT schema_series FROM {k}.schema_versions"),
+        &[],
+    ) {
+        Ok(rows) => rows
+            .iter()
+            .map(|r| r.try_get::<_, String>(0).map_err(db))
+            .collect(),
+        Err(e) if e.code().is_some_and(|c| c.code() == "42P01") => Ok(Vec::new()),
+        Err(e) => Err(db(e)),
+    }
+}
+
 /// Schema names are interpolated into statements, so only `[a-z0-9_]` is accepted.
 fn ident(name: &str) -> StoreResult<&str> {
     if !name.is_empty()

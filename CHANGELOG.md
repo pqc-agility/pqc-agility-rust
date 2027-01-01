@@ -45,6 +45,10 @@ database. Data written by 0.1.0 is not read (there is no upgrade script; we are 
 
 ### Added
 
+- The schema records its series: table `security_keys.schema_versions` holds one row, `0.2`.
+  Opening an engine, provisioning or erasure handle reads it and refuses a database created
+  from another series, or one without the table (created before 0.2.0), with one message that
+  names what was found. The erasure operator role reads the table (new grant).
 - Configuration `erasure.allow_simulated_dates` (default false). A simulated future date
   (`simulate_future_date`, the `*_simulate_future_date` methods) is refused unless it is true:
   set it only for tests that move time forward, never where erasure runs on real data.
