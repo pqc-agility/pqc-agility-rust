@@ -153,12 +153,12 @@ pub fn check_not_after_clock_today(today: &str) -> Result<(), &'static str> {
 /// `Asia/Kolkata` or `America/New_York`, whose rules include daylight saving. Times are still
 /// stored in UTC; only the calendar date of "today" depends on the zone.
 #[derive(Clone, Debug)]
-pub struct ErasureTimeZone {
+pub struct TimeZone {
     tz: jiff::tz::TimeZone,
     name: String,
 }
 
-impl ErasureTimeZone {
+impl TimeZone {
     /// UTC, the default.
     pub fn utc() -> Self {
         Self {
@@ -231,7 +231,7 @@ ignores daylight saving; {hint}"
     fn check_at(&self, today: &str, zone_today: &str) -> Result<(), &'static str> {
         match (days_from_civil(today), days_from_civil(zone_today)) {
             (Some(day), Some(now)) if day > now => Err(
-                "today is after today's date in the configured erasure time zone: a later day \
+                "today is after today's date in the configured time zone (`time_zone`): a later day \
 would erase data before its retention ends; pass today's date (or use process_due_today; a test \
 that moves time forward passes a later date with simulate_future_date)",
             ),
@@ -325,17 +325,12 @@ mod tests {
             "America/New_York",
             "Europe/London",
         ] {
-            assert!(super::ErasureTimeZone::parse(good).is_ok(), "{good}");
+            assert!(super::TimeZone::parse(good).is_ok(), "{good}");
         }
-        assert_eq!(
-            super::ErasureTimeZone::parse("Etc/UTC").unwrap().name(),
-            "UTC"
-        );
+        assert_eq!(super::TimeZone::parse("Etc/UTC").unwrap().name(), "UTC");
         // A link (an older name) is accepted as written; the current name is preferred.
         assert_eq!(
-            super::ErasureTimeZone::parse("Asia/Calcutta")
-                .unwrap()
-                .name(),
+            super::TimeZone::parse("Asia/Calcutta").unwrap().name(),
             "Asia/Calcutta"
         );
         for (bad, says) in [
@@ -352,14 +347,14 @@ mod tests {
             ("asia/kolkata", "write it as \"Asia/Kolkata\""),
             ("../../etc/passwd", "not in the time zone database"),
         ] {
-            let e = super::ErasureTimeZone::parse(bad).unwrap_err();
+            let e = super::TimeZone::parse(bad).unwrap_err();
             assert!(e.contains(says), "{bad}: {e}");
         }
     }
 
     #[test]
     fn erasure_time_zone_dates() {
-        let z = |n| super::ErasureTimeZone::parse(n).unwrap();
+        let z = |n| super::TimeZone::parse(n).unwrap();
         let (utc, ist, ny) = (z("UTC"), z("Asia/Kolkata"), z("America/New_York"));
         // 2026-12-31T18:29:59Z and 18:30:00Z: the day turns in India (UTC+05:30) at 18:30 UTC.
         assert_eq!(ist.today_at(1_798_741_799).unwrap(), "2026-12-31");

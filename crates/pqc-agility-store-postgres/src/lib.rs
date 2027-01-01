@@ -825,10 +825,8 @@ impl WireChannelPolicyRepository for PgStore {
     }
 }
 
-fn to_system_time(epoch_ms: u64) -> SystemTime {
-    SystemTime::UNIX_EPOCH
-        .checked_add(std::time::Duration::from_millis(epoch_ms))
-        .unwrap_or(SystemTime::UNIX_EPOCH)
+fn to_system_time(datetime_epoch: u64) -> SystemTime {
+    UtcMicros::from_epoch_us(datetime_epoch).system_time()
 }
 
 impl ReplayGuardStore for PgStore {
@@ -845,7 +843,7 @@ impl ReplayGuardStore for PgStore {
         sender_org_id: &str,
         channel: Channel,
         message_id: &str,
-        expires_at_ms: u64,
+        expires_datetime_epoch: u64,
     ) -> StoreResult<bool> {
         self.app()?;
         let (sender, id) = (uid(sender_org_id)?, uid(message_id)?);
@@ -855,7 +853,7 @@ impl ReplayGuardStore for PgStore {
                 &sender,
                 &channel.as_str(),
                 &id,
-                &to_system_time(expires_at_ms),
+                &to_system_time(expires_datetime_epoch),
                 &UtcMicros::now().system_time(),
             ],
         )?;

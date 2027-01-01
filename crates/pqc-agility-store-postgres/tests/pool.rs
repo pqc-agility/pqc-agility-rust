@@ -221,17 +221,17 @@ fn times_do_not_depend_on_the_session_time_zone() {
     };
     let secrets = Arc::new(DevSecretStore::new(pool.clone(), "security_keys_dev").unwrap());
     let store = PgStore::with_pool(pool.clone(), &config, secrets).unwrap();
-    let expires_at_ms: u64 = 1_900_000_000_000;
+    let expires_datetime_epoch: u64 = 1_900_000_000_123_456;
     assert!(
         store
-            .record(ACTOR, Channel::Webhook, &id, expires_at_ms)
+            .record(ACTOR, Channel::Webhook, &id, expires_datetime_epoch)
             .unwrap()
     );
     let mut conn = pool.get().unwrap();
     let row = conn.client().unwrap().query_one(
-        "SELECT (EXTRACT(EPOCH FROM expires_datetime) * 1000)::bigint \
+        "SELECT (EXTRACT(EPOCH FROM expires_datetime) * 1000000)::bigint \
          FROM app_service_example.wire_replay_guard WHERE message_id = $1::text::uuid",
         &[&id],
     );
-    assert_eq!(row.unwrap().get::<_, i64>(0), 1_900_000_000_000);
+    assert_eq!(row.unwrap().get::<_, i64>(0), 1_900_000_000_123_456);
 }

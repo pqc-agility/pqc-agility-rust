@@ -36,8 +36,8 @@ use pqc_agility_core::erasure::{
 use pqc_agility_core::ids::is_canonical_uuid;
 use pqc_agility_core::provisioning::{hex, unhex32};
 use pqc_agility_core::retention::{
-    ErasureTimeZone, LabelDecision, RetentionConstraint, RetentionRule,
-    check_not_after_clock_today, decide, is_date,
+    LabelDecision, RetentionConstraint, RetentionRule, TimeZone, check_not_after_clock_today,
+    decide, is_date,
 };
 use pqc_agility_core::time::chain_event_mismatch;
 
@@ -62,7 +62,7 @@ pub struct MySqlErasureService {
     k: String,
     s: String,
     chain: Arc<ProviderChain>,
-    time_zone: Option<ErasureTimeZone>,
+    time_zone: Option<TimeZone>,
     allow_simulated_dates: bool,
 }
 
@@ -127,25 +127,25 @@ true only for tests and simulations that move time forward, never for real data)
         }
     }
 
-    /// Reckons erasure dates in `time_zone` (an IANA name, see [`ErasureTimeZone::parse`]): [`Self::today`]
+    /// Reckons erasure dates in `time_zone` (an IANA name, see [`TimeZone::parse`]): [`Self::today`]
     /// and [`Self::process_due_today`] use it, and the future-day refusal becomes exact (no day of
     /// tolerance). Without it, today is the UTC date and the refusal allows one day.
     #[must_use]
-    pub fn with_time_zone(mut self, time_zone: ErasureTimeZone) -> Self {
+    pub fn with_time_zone(mut self, time_zone: TimeZone) -> Self {
         self.time_zone = Some(time_zone);
         self
     }
 
-    /// The configured erasure time zone, if any.
-    pub fn time_zone(&self) -> Option<&ErasureTimeZone> {
+    /// The configured time zone (`time_zone`), if any.
+    pub fn time_zone(&self) -> Option<&TimeZone> {
         self.time_zone.as_ref()
     }
 
-    /// Today's date (`YYYY-MM-DD`) in the configured erasure time zone (UTC without one).
+    /// Today's date (`YYYY-MM-DD`) in the configured time zone (`time_zone`) (UTC without one).
     pub fn today(&self) -> String {
         self.time_zone
             .as_ref()
-            .map_or_else(|| ErasureTimeZone::utc().today(), ErasureTimeZone::today)
+            .map_or_else(|| TimeZone::utc().today(), TimeZone::today)
     }
 
     fn check_today(&self, today: &str) -> ProvisioningResult<()> {
@@ -757,7 +757,7 @@ true only for tests and simulations that move time forward, never for real data)
     /// Records an erasure request (for one label, or all) and erases every label in scope whose
     /// constraints have passed on `today` (`YYYY-MM-DD`); the rest is deferred.
     ///
-    /// `today` is today's date from the clock, in the configured erasure time zone (UTC without one): a
+    /// `today` is today's date from the clock, in the configured time zone (`time_zone`) (UTC without one): a
     /// later day is refused (without a zone, a day more than one day after the clock's UTC date) (`invalid_request`), as it would erase data before its retention ends
     /// ([`Self::request_erasure_simulate_future_date`] for tests).
     pub fn request_erasure(
@@ -915,7 +915,7 @@ true only for tests and simulations that move time forward, never for real data)
     /// erased, so the application can clear the subject's blind indexes for those labels
     /// (`StorageBinding::clear_blind_indexes_for_subject`) and erase its own mapping data.
     ///
-    /// `today` is today's date from the clock, in the configured erasure time zone (UTC without one): a
+    /// `today` is today's date from the clock, in the configured time zone (`time_zone`) (UTC without one): a
     /// later day is refused (without a zone, a day more than one day after the clock's UTC date) (`invalid_request`), as it would erase data before its retention ends
     /// ([`Self::process_due_simulate_future_date`] for tests).
     pub fn process_due(
@@ -928,7 +928,7 @@ true only for tests and simulations that move time forward, never for real data)
         self.process_due_on(today, limit, actor)
     }
 
-    /// [`Self::process_due`] for today's date in the configured erasure time zone (UTC without one):
+    /// [`Self::process_due`] for today's date in the configured time zone (`time_zone`) (UTC without one):
     /// what a daily job calls, so it never passes a date.
     pub fn process_due_today(
         &self,
@@ -1527,7 +1527,7 @@ true only for tests and simulations that move time forward, never for real data)
         })
     }
 
-    /// Verifies the erasure event chain (`ERASURE_EVENT:v2`, contracts Section 4.4): follows
+    /// Verifies the erasure event chain (`ERASURE_EVENT:v1`, contracts Section 4.4): follows
     /// the links from the start, recomputes every `row_hash` from the stored fields, and requires
     /// the last event to match the chain head and every chained event to be reached. Events
     /// written before the upgrade that added the chain have no hashes: they are counted, and the
@@ -1554,7 +1554,7 @@ true only for tests and simulations that move time forward, never for real data)
     }
 
     /// [`Self::verify_event_chain`] (or [`Self::verify_event_chain_with`] when `previous` is
-    /// given), and checks the chain against signed checkpoints (`AUDIT_CHECKPOINT:v2` with
+    /// given), and checks the chain against signed checkpoints (`AUDIT_CHECKPOINT:v1` with
     /// chain name `data_subject_erasure_events`, contracts Section 4.5): each signature under the
     /// trusted public key of its signer (from configuration, never from the database), and that
     /// the chain after each checkpoint's event count ends at its hash and event. A rebuilt chain,
@@ -1835,7 +1835,11 @@ the stored ones); to check the chain alone, use verify_event_chain",
                 }
                 .row_hash(&prev)
                 .map_err(|_| tampered(format!("erasure event {id} was altered")))?;
-                if stored.as_deref() != Some(hex(&computed).as_str()) {
+                // An epoch in milliseconds was written before 0.2.0: its hash may match, so the
+                // range is checked too.
+                if epoch < pqc_agility_core::time::MIN_EPOCH_US
+                    || stored.as_deref() != Some(hex(&computed).as_str())
+                {
                     return Err(tampered(chain_event_mismatch("erasure", &id, epoch)));
                 }
                 prev = computed;

@@ -13,14 +13,14 @@ const SWEEP_AT: usize = 1024;
 
 pub(crate) struct TtlCache<K, V> {
     map: Mutex<HashMap<K, (V, u64)>>,
-    ttl_ms: u64,
+    ttl_us: u64,
 }
 
 impl<K: Eq + Hash, V: Clone> TtlCache<K, V> {
-    pub(crate) fn new(ttl_ms: u64) -> Self {
+    pub(crate) fn new(ttl_us: u64) -> Self {
         Self {
             map: Mutex::new(HashMap::new()),
-            ttl_ms,
+            ttl_us,
         }
     }
 
@@ -29,10 +29,10 @@ impl<K: Eq + Hash, V: Clone> TtlCache<K, V> {
         self.map.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn get(&self, key: &K, now_ms: u64) -> Option<V> {
+    pub(crate) fn get(&self, key: &K, now_us: u64) -> Option<V> {
         self.lock()
             .get(key)
-            .filter(|(_, expires)| now_ms < *expires)
+            .filter(|(_, expires)| now_us < *expires)
             .map(|(v, _)| v.clone())
     }
 
@@ -42,10 +42,10 @@ impl<K: Eq + Hash, V: Clone> TtlCache<K, V> {
         &self,
         key: K,
         value: V,
-        now_ms: u64,
+        now_us: u64,
         still_valid: impl FnOnce() -> bool,
     ) {
-        self.insert_for_if(key, value, now_ms, self.ttl_ms, still_valid);
+        self.insert_for_if(key, value, now_us, self.ttl_us, still_valid);
     }
 
     /// [`Self::insert_for`] and [`Self::insert_if`] together.
@@ -53,11 +53,11 @@ impl<K: Eq + Hash, V: Clone> TtlCache<K, V> {
         &self,
         key: K,
         value: V,
-        now_ms: u64,
-        ttl_ms: u64,
+        now_us: u64,
+        ttl_us: u64,
         still_valid: impl FnOnce() -> bool,
     ) {
-        if ttl_ms == 0 {
+        if ttl_us == 0 {
             return;
         }
         let mut map = self.lock();
@@ -65,9 +65,9 @@ impl<K: Eq + Hash, V: Clone> TtlCache<K, V> {
             return;
         }
         if map.len() >= SWEEP_AT {
-            map.retain(|_, (_, expires)| now_ms < *expires);
+            map.retain(|_, (_, expires)| now_us < *expires);
         }
-        map.insert(key, (value, now_ms.saturating_add(ttl_ms)));
+        map.insert(key, (value, now_us.saturating_add(ttl_us)));
     }
 
     pub(crate) fn retain(&self, mut keep: impl FnMut(&K, &V) -> bool) {

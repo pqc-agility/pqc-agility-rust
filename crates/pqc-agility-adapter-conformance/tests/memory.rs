@@ -129,7 +129,7 @@ impl pqc_agility_core::engine::ReplayGuardStore for ForgetfulReplayGuard {
         _sender: &str,
         _channel: pqc_agility_core::wire::Channel,
         _message_id: &str,
-        _expires_at_ms: u64,
+        _expires_datetime_epoch: u64,
     ) -> pqc_agility_core::engine::StoreResult<bool> {
         Ok(true)
     }

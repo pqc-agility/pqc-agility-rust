@@ -743,13 +743,13 @@ fn retention_aware_erasure() {
 /// today.
 fn today_guards(svc: &MySqlErasureService, fresh: impl Fn() -> MySqlErasureService) {
     use pqc_agility_core::provisioning::ProvisioningResult;
-    use pqc_agility_core::retention::ErasureTimeZone;
+    use pqc_agility_core::retention::TimeZone;
     use std::collections::HashMap;
     let refused = |r: ProvisioningResult<()>, says: &str| {
         let e = r.unwrap_err().to_string();
         assert!(e.starts_with("invalid request") && e.contains(says), "{e}");
     };
-    let utc = ErasureTimeZone::utc().today();
+    let utc = TimeZone::utc().today();
     assert_eq!(svc.today(), utc);
     assert!(svc.time_zone().is_none());
     let after_tomorrow = add_days(&utc, 2).unwrap();
@@ -779,10 +779,10 @@ fn today_guards(svc: &MySqlErasureService, fresh: impl Fn() -> MySqlErasureServi
         "no checkpoints to check",
     );
 
-    let zone = ErasureTimeZone::parse("Pacific/Kiritimati").unwrap();
+    let zone = TimeZone::parse("Pacific/Kiritimati").unwrap();
     let zoned = fresh().with_time_zone(zone.clone());
     assert_eq!(
-        zoned.time_zone().map(ErasureTimeZone::name),
+        zoned.time_zone().map(TimeZone::name),
         Some("Pacific/Kiritimati")
     );
     let today = zoned.today();
@@ -791,7 +791,7 @@ fn today_guards(svc: &MySqlErasureService, fresh: impl Fn() -> MySqlErasureServi
         zoned
             .process_due(&add_days(&today, 1).unwrap(), 1, &actor("JOB"))
             .map(|_| ()),
-        "configured erasure time zone",
+        "configured time zone",
     );
     refused(
         zoned
@@ -804,7 +804,7 @@ fn today_guards(svc: &MySqlErasureService, fresh: impl Fn() -> MySqlErasureServi
                 &actor("DSR"),
             )
             .map(|_| ()),
-        "configured erasure time zone",
+        "configured time zone",
     );
     zoned.process_due(&today, 1, &actor("JOB")).unwrap();
     zoned.process_due_today(1, &actor("JOB")).unwrap();
@@ -1298,7 +1298,7 @@ fn long_chain(svc: &MySqlErasureService, tamper: &MySqlPool, org: &str, subject:
     assert_eq!(svc.verify_event_chain().unwrap(), report);
 }
 
-/// Signed checkpoints of the erasure event chain (`AUDIT_CHECKPOINT:v2`, chain name
+/// Signed checkpoints of the erasure event chain (`AUDIT_CHECKPOINT:v1`, chain name
 /// `data_subject_erasure_events`): written by the erasure operator, verified under trusted keys;
 /// a forged, unknown-key, audit-chain, or past-the-end checkpoint fails, and a chain rebuilt with
 /// valid hashes, which the hash chain alone accepts, fails against the checkpoint.

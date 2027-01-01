@@ -38,8 +38,8 @@ impl Outcome {
 /// One security event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecurityEvent {
-    /// Unix milliseconds.
-    pub time_ms: u64,
+    /// microseconds since 1970-01-01T00:00Z.
+    pub event_datetime_epoch: u64,
     /// The engine's service name.
     pub service: String,
     /// Engine operation (for example, `open_field`).
@@ -56,7 +56,7 @@ impl SecurityEvent {
     /// One JSON object, without a trailing newline.
     pub fn to_json(&self) -> String {
         serde_json::json!({
-            "time_ms": self.time_ms,
+            "event_datetime_epoch": self.event_datetime_epoch,
             "service": self.service,
             "operation": self.operation,
             "outcome": self.outcome.as_str(),
@@ -145,8 +145,8 @@ impl EventSink for MemorySink {
 /// them on its own schedule and exports them to its monitoring (ASVS 16.3.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SecurityCounts {
-    /// When counting started (the engine opened), Unix milliseconds.
-    pub since_ms: u64,
+    /// When counting started (the engine opened), microseconds since 1970-01-01T00:00Z.
+    pub since_datetime_epoch: u64,
     /// All failures.
     pub failures: u64,
     /// Failures by reason code ([`Reason::as_str`]); reasons with no failure are absent.
@@ -156,10 +156,10 @@ pub struct SecurityCounts {
 }
 
 impl SecurityCounts {
-    /// An empty count started at `since_ms`.
-    pub fn new(since_ms: u64) -> Self {
+    /// An empty count started at `since_datetime_epoch`.
+    pub fn new(since_datetime_epoch: u64) -> Self {
         Self {
-            since_ms,
+            since_datetime_epoch,
             ..Self::default()
         }
     }
@@ -176,7 +176,7 @@ impl SecurityCounts {
     /// The counts as one JSON object.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
-            "since_ms": self.since_ms,
+            "since_datetime_epoch": self.since_datetime_epoch,
             "failures": self.failures,
             "by_reason": self.by_reason,
             "by_operation": self.by_operation,
@@ -196,7 +196,7 @@ mod tests {
     fn json_lines() {
         let sink = JsonLinesSink::new(Vec::new());
         let e = SecurityEvent {
-            time_ms: 1,
+            event_datetime_epoch: 1,
             service: "crm".into(),
             operation: "open_field",
             outcome: Outcome::Failure,

@@ -44,7 +44,7 @@ const TTL_S: u64 = 300;
 struct ManualClock(AtomicU64);
 
 impl Clock for ManualClock {
-    fn now_epoch_ms(&self) -> u64 {
+    fn now_datetime_epoch(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
 }
@@ -269,7 +269,7 @@ fn erasure_and_cache_lifetime() {
             .open_subject_field(&ctx(ROW_A), &va, ALICE)
             .is_ok()
     );
-    s.clock.0.fetch_add(TTL_S * 1000, Ordering::SeqCst);
+    s.clock.0.fetch_add(TTL_S * 1_000_000, Ordering::SeqCst);
     assert_eq!(
         reason(other_process.open_subject_field(&ctx(ROW_A), &va, ALICE)),
         Reason::KeyNotFound

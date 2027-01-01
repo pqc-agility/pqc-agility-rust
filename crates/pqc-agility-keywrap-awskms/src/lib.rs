@@ -242,7 +242,7 @@ pub fn ml_dsa_65_public_key_from_spki(spki: &[u8]) -> Option<Vec<u8>> {
     (raw.len() == 1952).then(|| raw.to_vec())
 }
 
-/// Signs audit checkpoints (`AUDIT_CHECKPOINT:v2`) with an AWS KMS ML-DSA-65 key (key spec
+/// Signs audit checkpoints (`AUDIT_CHECKPOINT:v1`) with an AWS KMS ML-DSA-65 key (key spec
 /// `ML_DSA_65`, usage `SIGN_VERIFY`), so the private key never leaves KMS. `Sign` is called with
 /// `MessageType` `RAW` (checkpoint inputs are far below the 4 KB limit) and
 /// `ML_DSA_SHAKE_256`. The credentials need `kms:Sign` and `kms:GetPublicKey` on the key only.

@@ -141,7 +141,7 @@ impl ErasureHandle {
             "process_due" => {
                 let limit = opt_u32(&req, "limit")?.unwrap_or(100);
                 let allow = bool_field(&req, "simulate_future_date", false)?;
-                // Without `today`: today's date in the configured erasure time zone.
+                // Without `today`: today's date in the configured time zone (`time_zone`).
                 let erased = match opt_str(&req, "today")? {
                     None if allow => {
                         return Err(FfiError::request(

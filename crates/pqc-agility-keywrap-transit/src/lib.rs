@@ -232,7 +232,7 @@ pub const CHECKPOINT_KEY_TYPE: &str = "mldsa-65";
 const UNSUPPORTED: &str = "the Transit key must be of type mldsa-65, which needs OpenBao 2.7.0 or later; \
      HashiCorp Vault offers ML-DSA only in Vault Enterprise (key type ml-dsa), which this adapter does not support";
 
-/// Signs audit checkpoints (`AUDIT_CHECKPOINT:v2`) with an ML-DSA-65 key held in OpenBao Transit,
+/// Signs audit checkpoints (`AUDIT_CHECKPOINT:v1`) with an ML-DSA-65 key held in OpenBao Transit,
 /// so the private key never leaves OpenBao. The token needs only `update` on
 /// `{mount}/sign/{key}` and `read` on `{mount}/keys/{key}` (for the public key).
 ///

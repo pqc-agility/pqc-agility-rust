@@ -33,12 +33,12 @@ const ACME: &str = "0190f1a2-7b3c-7d4e-8f50-123456789abc";
 const BANK: &str = "0190f1a2-7e00-7c44-9d55-0123456789ab";
 const CP_BANK: &str = "0190f1a2-0000-7000-8000-00000000b001"; // Acme's record of Bank
 const CP_ACME: &str = "0190f1a2-0000-7000-8000-00000000a001"; // Bank's record of Acme
-const T0: u64 = 1_765_000_000_000;
+const T0: u64 = 1_765_000_000_000_000;
 
 struct ManualClock(AtomicU64);
 
 impl Clock for ManualClock {
-    fn now_epoch_ms(&self) -> u64 {
+    fn now_datetime_epoch(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
 }
@@ -146,11 +146,12 @@ impl ReplayGuardStore for ExpiryLog {
         sender_org_id: &str,
         channel: Channel,
         message_id: &str,
-        expires_at_ms: u64,
+        expires_datetime_epoch: u64,
     ) -> StoreResult<bool> {
-        self.last_expiry.store(expires_at_ms, Ordering::SeqCst);
+        self.last_expiry
+            .store(expires_datetime_epoch, Ordering::SeqCst);
         self.store
-            .record(sender_org_id, channel, message_id, expires_at_ms)
+            .record(sender_org_id, channel, message_id, expires_datetime_epoch)
     }
     fn last_sequence(
         &self,
@@ -489,12 +490,12 @@ fn stale_messages_are_rejected_and_not_recorded() {
     let (acme, bank) = partners();
     let json = acme.engine.seal_wire(&b2b(M2), b"x").unwrap();
     let at = rx(Channel::B2b, Some("POST /v1/payments"));
-    bank.clock.0.store(T0 + 300_001, Ordering::SeqCst);
+    bank.clock.0.store(T0 + 300_000_001, Ordering::SeqCst);
     assert_eq!(
         reason(bank.engine.open_wire(&json, &at)),
         Reason::StaleTimestamp
     );
-    bank.clock.0.store(T0 + 1_000, Ordering::SeqCst);
+    bank.clock.0.store(T0 + 1_000_000, Ordering::SeqCst);
     // Not recorded by the failed attempt, so it still opens once.
     assert!(bank.engine.open_wire(&json, &at).is_ok());
     let _ = acme.clock.0.load(Ordering::SeqCst);
@@ -508,12 +509,12 @@ fn a_message_from_the_future_is_guarded_while_it_is_fresh() {
     let mut log = None;
     let (acme, bank) = partners_with(Some(&mut log));
     let log = log.unwrap();
-    let ahead = 200_000; // the sender's clock, within the 300-second window
+    let ahead = 200_000_000; // the sender's clock, within the 300-second window
     acme.clock.0.store(T0 + ahead, Ordering::SeqCst);
     let json = acme.engine.seal_wire(&b2b(M2), b"x").unwrap();
     let at = rx(Channel::B2b, Some("POST /v1/payments"));
     assert!(bank.engine.open_wire(&json, &at).is_ok());
-    let fresh_until = T0 + ahead + 300_000;
+    let fresh_until = T0 + ahead + 300_000_000;
     assert!(
         log.last_expiry.load(Ordering::SeqCst) > fresh_until,
         "the replay guard expires at {} but the message is fresh until {fresh_until}",
@@ -732,7 +733,7 @@ fn keys_and_partners_are_cached_within_the_lifetime() {
 
     // After the key-cache lifetime everything is loaded again.
     for p in [&acme, &bank] {
-        p.clock.0.fetch_add(300_000, Ordering::SeqCst);
+        p.clock.0.fetch_add(300_000_000, Ordering::SeqCst);
     }
     let f21 = acme.engine.seal_wire(&ws(21), b"x").unwrap();
     open(&f21).unwrap();

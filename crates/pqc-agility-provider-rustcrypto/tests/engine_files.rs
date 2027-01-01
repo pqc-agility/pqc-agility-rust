@@ -32,7 +32,7 @@ const DOCS: &str = "documents";
 
 struct ManualClock(AtomicU64);
 impl Clock for ManualClock {
-    fn now_epoch_ms(&self) -> u64 {
+    fn now_datetime_epoch(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
 }
@@ -52,7 +52,7 @@ fn setup(ds: &str, kem: Option<&str>) -> Setup {
         false,
     ));
     let store = Arc::new(MemoryStore::new());
-    let clock = Arc::new(ManualClock(AtomicU64::new(1_765_000_000_000)));
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_765_000_000_000_000)));
     let engine = Engine::new(
         "docs",
         chain.clone(),

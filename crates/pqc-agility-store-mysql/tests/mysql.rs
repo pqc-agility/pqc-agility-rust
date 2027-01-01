@@ -38,7 +38,7 @@ const ACTOR: &str = "0190f1a2-0000-7000-8000-000000000001";
 
 struct ManualClock(AtomicU64);
 impl Clock for ManualClock {
-    fn now_epoch_ms(&self) -> u64 {
+    fn now_datetime_epoch(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
 }
@@ -96,8 +96,12 @@ fn env() -> Option<Env> {
         prov_store,
         prov_secrets,
         erase,
-        clock: Arc::new(ManualClock(AtomicU64::new(now_ms()))),
+        clock: Arc::new(ManualClock(AtomicU64::new(now_us()))),
     })
+}
+
+fn now_us() -> u64 {
+    pqc_agility_core::time::UtcMicros::now().epoch_us()
 }
 
 fn now_ms() -> u64 {
@@ -417,7 +421,7 @@ fn wire_between_two_organizations() {
     assert!(e.rt.seen(&acme, Channel::B2b, &message_id).unwrap());
     assert!(
         !e.rt
-            .record(&acme, Channel::B2b, &message_id, now_ms())
+            .record(&acme, Channel::B2b, &message_id, now_us())
             .unwrap()
     );
 

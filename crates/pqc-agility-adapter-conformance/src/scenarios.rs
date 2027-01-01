@@ -61,11 +61,8 @@ pub(crate) fn storage() -> Vec<(&'static str, StorageFn)> {
     ]
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+fn now_us() -> u64 {
+    pqc_agility_core::time::UtcMicros::now().epoch_us()
 }
 
 // ----------------------------------------------------------------------------- key metadata
@@ -212,7 +209,7 @@ pub(crate) fn fp_01(cx: &Ctx<'_>, p: &dyn FieldPolicyRepository) -> Outcome {
 
 fn rg_01(cx: &Ctx<'_>, r: &dyn ReplayGuardStore) -> Outcome {
     let (sender, id) = (cx.uuid()?, cx.uuid()?);
-    let later = now_ms().saturating_add(60_000);
+    let later = now_us().saturating_add(60_000_000);
     ensure(!st(r.seen(&sender, Channel::B2b, &id), "seen")?, || {
         "new id already seen".into()
     })?;
@@ -238,7 +235,7 @@ fn rg_01(cx: &Ctx<'_>, r: &dyn ReplayGuardStore) -> Outcome {
 
 fn rg_02(cx: &Ctx<'_>, r: &dyn ReplayGuardStore) -> Outcome {
     let (a, b, id) = (cx.uuid()?, cx.uuid()?, cx.uuid()?);
-    let later = now_ms().saturating_add(60_000);
+    let later = now_us().saturating_add(60_000_000);
     let [c1, c2] = CHANNELS;
     st(r.record(&a, c1, &id, later), "record")?;
     ensure(
@@ -299,7 +296,7 @@ fn rg_04(cx: &Ctx<'_>, r: &dyn ReplayGuardStore) -> Outcome {
 fn rg_05(cx: &Ctx<'_>, r: &dyn ReplayGuardStore) -> Outcome {
     const WORKERS: usize = 8;
     let (sender, id, session) = (cx.uuid()?, cx.uuid()?, cx.uuid()?);
-    let later = now_ms().saturating_add(60_000);
+    let later = now_us().saturating_add(60_000_000);
     let results: Vec<(StoreOutcome, StoreOutcome)> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..WORKERS)
             .map(|_| {

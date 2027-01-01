@@ -777,12 +777,12 @@ fn wire_envelopes(r: &mut Recorder, keygen: &ProviderChain) {
             json!({"signer": signer(false), "recipient": recipient(true)}),
         )["keys_id"]
             .clone();
-        let now: u64 = 1_790_000_000_000;
+        let now: u64 = 1_790_000_000_000_000;
         let header = json!({"channel": "b2b", "sender_org_id": sender, "receiver_org_id": receiver,
             "signer_key_label": "payments-sign", "signer_key_version": 1,
             "recipient_key_label": "payments-in", "recipient_key_version": 2,
             "message_id": "0190f1a2-0000-7000-8000-0000000000c3", "endpoint": "POST /v1/payments",
-            "timestamp_epoch_ms": now.to_string()});
+            "sent_datetime_epoch": now.to_string()});
         let sealed = r.ok(
             "seal_wire",
             json!({"keys_id": send, "header": header, "payload_b64": b64(b"{\"amount\":\"10.00\"}")}),
@@ -792,7 +792,7 @@ fn wire_envelopes(r: &mut Recorder, keygen: &ProviderChain) {
         let open = |keys: &Value, envelope: &str, extra: Value| {
             with(
                 json!({"keys_id": keys, "envelope": envelope, "receiver_org_id": receiver,
-                       "channel": "b2b", "now_epoch_ms": now + 1000, "window_ms": 300_000,
+                       "channel": "b2b", "now_datetime_epoch": now + 1_000_000, "window_seconds": 300,
                        "endpoint": "POST /v1/payments"}),
                 extra,
             )
@@ -804,7 +804,11 @@ fn wire_envelopes(r: &mut Recorder, keygen: &ProviderChain) {
         );
         r.err(
             "open_wire",
-            open(&recv, &env, json!({"now_epoch_ms": now + 600_000})),
+            open(
+                &recv,
+                &env,
+                json!({"now_datetime_epoch": now + 600_000_000}),
+            ),
         );
         r.err(
             "open_wire",

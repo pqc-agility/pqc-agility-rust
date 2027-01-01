@@ -9,7 +9,7 @@
 //! * [`signed_inputs`]: typed builders for `DB_FIELD:v1`, `BLIND_INDEX:v1`, `WIRE:v1`, and `LOG_FIELD:v1` (Sections 9.3–9.7).
 //! * [`kem_dek`]: `KEM_DEK:v1` data-key derivation with HKDF-SHA-256 (Section 9.2).
 //! * [`file_format`]: the `FILE:v1` object layout (Section 9.4).
-//! * [`audit`]: the `AUDIT_EVENT:v2` hash chain of the key lifecycle audit log.
+//! * [`audit`]: the `AUDIT_EVENT:v1` hash chain of the key lifecycle audit log.
 //! * [`provider`]: the backend-neutral cryptographic provider port.
 //! * [`chain`]: the provider chain and the startup capability check (Sections 6.1, 6.2, 6.4).
 //! * [`hybrid`]: the `X25519MLKEM768` post-quantum hybrid KEM composed from provider components.

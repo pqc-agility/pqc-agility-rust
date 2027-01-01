@@ -37,7 +37,7 @@ const LABEL: &str = "patient-pii";
 
 struct ManualClock(AtomicU64);
 impl Clock for ManualClock {
-    fn now_epoch_ms(&self) -> u64 {
+    fn now_datetime_epoch(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
 }

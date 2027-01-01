@@ -650,9 +650,9 @@ struct Deployment {
     key_ttl_by_label: Vec<(String, u64)>,
     accept_v1_subject_values: bool,
     audit_checkpoints: Value,
-    /// `erasure.time_zone`: the IANA zone in which erasure dates are reckoned (none: UTC, with one
+    /// `time_zone`: the IANA zone in which calendar dates (erasure dates among them) are reckoned (none: UTC, with one
     /// day of tolerance in the future-day refusal).
-    erasure_time_zone: Option<pqc_agility_core::retention::ErasureTimeZone>,
+    time_zone: Option<pqc_agility_core::retention::TimeZone>,
     /// `erasure.allow_simulated_dates`: allows erasure as of a later date (tests only; off by
     /// default).
     erasure_allow_simulated_dates: bool,
@@ -794,6 +794,7 @@ impl Deployment {
                 "erasure",
                 "provisioning",
                 "language_runtime",
+                "time_zone",
             ],
         )?;
         if c.get("config_version").and_then(Value::as_u64) != Some(1) {
@@ -997,13 +998,13 @@ impl Deployment {
         let audit_checkpoints = c.get("audit_checkpoints").cloned().unwrap_or(Value::Null);
         AuditCheckpoints::check(&audit_checkpoints)?;
         let erasure = c.get("erasure").cloned().unwrap_or(Value::Null);
-        only_keys(&erasure, "erasure", &["time_zone", "allow_simulated_dates"])?;
+        only_keys(&erasure, "erasure", &["allow_simulated_dates"])?;
         let erasure_allow_simulated_dates = bool_field(&erasure, "allow_simulated_dates", false)
             .map_err(|_| Error::config("erasure.allow_simulated_dates must be true or false"))?;
-        let erasure_time_zone = cfg(opt_str(&erasure, "time_zone"))?
+        let time_zone = cfg(opt_str(&c, "time_zone"))?
             .map(|name| {
-                pqc_agility_core::retention::ErasureTimeZone::parse(name)
-                    .map_err(|e| Error::config(format!("erasure.time_zone: {e}")))
+                pqc_agility_core::retention::TimeZone::parse(name)
+                    .map_err(|e| Error::config(format!("time_zone: {e}")))
             })
             .transpose()?;
 
@@ -1039,7 +1040,7 @@ impl Deployment {
             key_ttl_by_label,
             accept_v1_subject_values,
             audit_checkpoints,
-            erasure_time_zone,
+            time_zone,
             erasure_allow_simulated_dates,
             provisioning,
             language_runtime,

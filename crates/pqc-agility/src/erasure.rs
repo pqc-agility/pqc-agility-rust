@@ -65,7 +65,7 @@ impl Erasure {
                 chain,
             )?)
         };
-        let erasure = match d.erasure_time_zone.clone() {
+        let erasure = match d.time_zone.clone() {
             Some(zone) => erasure.with_time_zone(zone),
             None => erasure,
         }
@@ -138,7 +138,7 @@ impl Erasure {
     /// Requests erasure (`key_label` `None`: every label): erases what no rule or legal hold
     /// keeps, and defers the rest. `today` is today's date ([`Self::today`]): a later day is refused
     /// (`invalid_request`), as it would erase data before its retention ends. With
-    /// `erasure.time_zone` the refusal is exact; without it, today is the UTC date and one day of
+    /// `time_zone` the refusal is exact; without it, today is the UTC date and one day of
     /// tolerance allows a local date ahead of UTC.
     pub fn request_erasure(
         &self,
@@ -180,8 +180,8 @@ impl Erasure {
         both!(self, s => s.process_due(today, limit, actor))
     }
 
-    /// [`Self::process_due`] for today's date in the configured erasure time zone
-    /// (`erasure.time_zone`; UTC without one): what a daily job calls, so it never passes a date.
+    /// [`Self::process_due`] for today's date in the configured time zone
+    /// (`time_zone`; UTC without one): what a daily job calls, so it never passes a date.
     pub fn process_due_today(
         &self,
         limit: u32,
@@ -190,13 +190,13 @@ impl Erasure {
         both!(self, s => s.process_due_today(limit, actor))
     }
 
-    /// Today's date (`YYYY-MM-DD`) in the configured erasure time zone (`erasure.time_zone`; UTC
+    /// Today's date (`YYYY-MM-DD`) in the configured time zone (`time_zone`; UTC
     /// without one): the date to pass to [`Self::request_erasure`] and to retention rules.
     pub fn today(&self) -> String {
         both!(self, s => s.today())
     }
 
-    /// The configured erasure time zone (`erasure.time_zone`), if any.
+    /// The configured time zone (`time_zone`), if any.
     pub fn time_zone(&self) -> Option<&str> {
         both!(self, s => s.time_zone().map(|z| z.name()))
     }
@@ -208,7 +208,7 @@ impl Erasure {
         }
     }
 
-    fn with_time_zone(self, zone: pqc_agility_core::retention::ErasureTimeZone) -> Self {
+    fn with_time_zone(self, zone: pqc_agility_core::retention::TimeZone) -> Self {
         match self {
             Self::Postgres(s) => Self::Postgres(s.with_time_zone(zone)),
             Self::MySql(s) => Self::MySql(s.with_time_zone(zone)),
@@ -277,7 +277,7 @@ impl Erasure {
         both!(self, s => s.reinstate(org_id, data_subject_id, key_label, actor))
     }
 
-    /// Verifies the erasure event chain (`ERASURE_EVENT:v2`): fails if an event was changed
+    /// Verifies the erasure event chain (`ERASURE_EVENT:v1`): fails if an event was changed
     /// outside the library or inserted between two others, if an event in the chain or the head
     /// is missing, if the head names another last event, or if the events written before the
     /// chain began (no hashes; counted, not checked) changed in number or gained a later one.
@@ -304,7 +304,7 @@ impl Erasure {
         both!(self, s => s.verify_event_chain_with(previous))
     }
 
-    /// Writes a signed checkpoint of the erasure event chain (`AUDIT_CHECKPOINT:v2` with chain
+    /// Writes a signed checkpoint of the erasure event chain (`AUDIT_CHECKPOINT:v1` with chain
     /// name `data_subject_erasure_events`; contracts Section 4.5) with the signer of the
     /// configuration's `audit_checkpoints` section, which serves both chains. The erasure
     /// operator's credentials need permission to sign with that key. Copy the result

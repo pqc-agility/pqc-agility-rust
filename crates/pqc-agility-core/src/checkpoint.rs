@@ -1,4 +1,4 @@
-//! Signed audit checkpoints (`AUDIT_CHECKPOINT:v2`, interface contracts Section 4.5).
+//! Signed audit checkpoints (`AUDIT_CHECKPOINT:v1`, interface contracts Section 4.5).
 //!
 //! The audit hash chain (Section 4.4) detects a changed event, but someone who can write to the
 //! database can rebuild the whole chain after a change. A checkpoint records the chain at one
@@ -56,10 +56,10 @@ pub struct AuditCheckpoint {
 }
 
 impl AuditCheckpoint {
-    /// The canonical `AUDIT_CHECKPOINT:v2` input (vectors `audit-checkpoint-003` and `erasure-checkpoint-002`).
+    /// The canonical `AUDIT_CHECKPOINT:v1` input (vectors `audit-checkpoint-003` and `erasure-checkpoint-002`).
     pub fn signed_input(&self) -> Result<Vec<u8>, crate::error::Error> {
         canonical(&[
-            Field::Utf8("AUDIT_CHECKPOINT:v2"),
+            Field::Utf8("AUDIT_CHECKPOINT:v1"),
             Field::Uuid(&self.checkpoint_id),
             Field::Utf8(&self.chain_name),
             Field::U64(self.event_count),
@@ -74,7 +74,7 @@ impl AuditCheckpoint {
     /// The JSON form, for the copy kept outside the database.
     pub fn to_json(&self) -> Value {
         json!({
-            "format": "AUDIT_CHECKPOINT:v2",
+            "format": "AUDIT_CHECKPOINT:v1",
             "checkpoint_id": self.checkpoint_id,
             "chain_name": self.chain_name,
             "event_count": self.event_count.to_string(),
@@ -99,7 +99,7 @@ impl AuditCheckpoint {
             Some(Value::Number(x)) => x.as_u64().ok_or_else(|| format!("checkpoint {k}")),
             _ => Err(format!("checkpoint {k}")),
         };
-        if s("format")? != "AUDIT_CHECKPOINT:v2" {
+        if s("format")? != "AUDIT_CHECKPOINT:v1" {
             return Err("checkpoint format".into());
         }
         let last_audit_event_id = match v.get("last_audit_event_id") {

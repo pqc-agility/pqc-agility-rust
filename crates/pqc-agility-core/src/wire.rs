@@ -57,8 +57,8 @@ pub struct WireHeader {
     pub stream_id: Option<u64>,
     /// Strictly increasing per session and stream (`ws`, `wt`).
     pub sequence: Option<u64>,
-    /// Sender's clock, milliseconds since the Unix epoch.
-    pub timestamp_epoch_ms: u64,
+    /// Sender's clock, microseconds since 1970-01-01T00:00Z.
+    pub sent_datetime_epoch: u64,
 }
 
 /// A complete envelope.
@@ -90,7 +90,7 @@ const FIELDS: &[&str] = &[
     "session_id",
     "stream_id",
     "sequence",
-    "timestamp_epoch_ms",
+    "sent_datetime_epoch",
     "kem_ciphertext",
     "iv",
     "ciphertext",
@@ -266,9 +266,9 @@ impl WireEnvelope {
             session_id: r.string("session_id")?,
             stream_id: r.u64("stream_id")?,
             sequence: r.u64("sequence")?,
-            timestamp_epoch_ms: r
-                .u64("timestamp_epoch_ms")?
-                .ok_or(EnvelopeError::Missing("timestamp_epoch_ms"))?,
+            sent_datetime_epoch: r
+                .u64("sent_datetime_epoch")?
+                .ok_or(EnvelopeError::Missing("sent_datetime_epoch"))?,
         };
         validate_header(&header)?;
         Ok(Self {
@@ -319,8 +319,8 @@ impl WireEnvelope {
         m.insert("stream_id".into(), opt_u64(h.stream_id));
         m.insert("sequence".into(), opt_u64(h.sequence));
         m.insert(
-            "timestamp_epoch_ms".into(),
-            Value::String(h.timestamp_epoch_ms.to_string()),
+            "sent_datetime_epoch".into(),
+            Value::String(h.sent_datetime_epoch.to_string()),
         );
         m.insert(
             "kem_ciphertext".into(),
@@ -371,7 +371,7 @@ pub fn signed_input(
         session_id: h.session_id.as_deref(),
         stream_id: h.stream_id,
         sequence: h.sequence,
-        timestamp_epoch_ms: h.timestamp_epoch_ms,
+        sent_datetime_epoch: h.sent_datetime_epoch,
         payload: Payload {
             kem_ciphertext,
             iv,

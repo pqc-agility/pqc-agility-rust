@@ -15,8 +15,9 @@ database. Data written by 0.1.0 is not read (there is no upgrade script; we are 
 - Create a new database from the 0.2.0 schema, protect your data again with 0.2.0 (read it with
   0.1.0-beta.15, write it with 0.2.0), and retire the old database. Keep the old backups only as
   long as your retention rules require; 0.2.0 does not read them.
-- Chain verification reports an event written before 0.2.0 by name ("written before 0.2.0 ...
-  needs a new database") instead of as altered.
+- Chain verification refuses an event written before 0.2.0 (an epoch in milliseconds, below
+  10^14) and names it ("written before 0.2.0 ... needs a new database"), even when its hash
+  matches.
 
 ### Changed
 
@@ -24,12 +25,23 @@ database. Data written by 0.1.0 is not read (there is no upgrade script; we are 
   `*_datetime_epoch` (microseconds since 1970-01-01T00:00Z) come from one clock reading, so they
   agree to the microsecond. MySQL no longer pads milliseconds. UUIDv7 identifiers keep
   milliseconds, as RFC 9562 defines them.
-- Chain formats `AUDIT_EVENT:v2`, `ERASURE_EVENT:v2` and `AUDIT_CHECKPOINT:v2` (field
-  `created_datetime_epoch`): the epoch in the hash is in microseconds. The new tags make an older
-  library refuse the new data instead of misreading it.
+- The labels stay as they are (`AUDIT_EVENT:v1`, `ERASURE_EVENT:v1`, `AUDIT_CHECKPOINT:v1`,
+  `WIRE:v1`); only the epochs in them are now in microseconds, and the checkpoint field is
+  `created_datetime_epoch`. An older library does not refuse 0.2.0 data by its label: it would
+  read the times as milliseconds. Run one version against one database, and update every
+  service together.
+- Messages: the envelope field `sent_datetime_epoch` (was `timestamp_epoch_ms`) is in
+  microseconds. Opening takes `now_datetime_epoch` (microseconds) and `window_seconds` (was
+  `now_epoch_ms` and `window_ms`). A message from a 0.1.0 sender is refused as stale.
+- The `Clock` port (`now_datetime_epoch`), security log events (`event_datetime_epoch`, counts
+  `since_datetime_epoch`) and the replay guard's expiry (`expires_datetime`) are in
+  microseconds.
 - Erasure replay after a restore takes `since_datetime_epoch` (microseconds; a value in milliseconds or
   later than now is refused).
 - Policy-pack imports write their epochs in microseconds.
+- One time zone for the library: top-level `time_zone` (was `erasure.time_zone`, now refused by
+  name) names the IANA zone for every calendar date the library reckons, erasure dates among
+  them. The core type is `retention::TimeZone` (was `retention::ErasureTimeZone`).
 
 ### Added
 

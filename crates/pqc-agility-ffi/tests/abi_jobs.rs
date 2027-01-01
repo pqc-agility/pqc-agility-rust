@@ -609,12 +609,12 @@ fn jobs(db: Db, host: &str, port: &str) {
         .unwrap_err()["reason"],
         "invalid_request"
     );
-    // Today's date in the erasure time zone (none configured: the UTC date), and the daily job
+    // Today's date in the configured time zone (none configured: the UTC date), and the daily job
     // without a date; simulate_future_date without a day is refused.
     let today = h.erasure("today", &json!({})).unwrap();
     assert_eq!(
         today,
-        json!({"today": pqc_agility_core::retention::ErasureTimeZone::utc().today(), "time_zone": null})
+        json!({"today": pqc_agility_core::retention::TimeZone::utc().today(), "time_zone": null})
     );
     let none_due = h
         .erasure("process_due", &json!({"limit": 1000, "actor": operator}))
@@ -630,9 +630,9 @@ fn jobs(db: Db, host: &str, port: &str) {
     );
     // A named zone: today in that zone, and the refusal is exact (tomorrow there is refused).
     let mut zoned = erasure_config.clone();
-    zoned["erasure"] = json!({"time_zone": "Pacific/Kiritimati"});
+    zoned["time_zone"] = json!("Pacific/Kiritimati");
     let z = open(pqca_erasure_open as Open, &zoned);
-    let kiritimati = pqc_agility_core::retention::ErasureTimeZone::parse("Pacific/Kiritimati")
+    let kiritimati = pqc_agility_core::retention::TimeZone::parse("Pacific/Kiritimati")
         .unwrap()
         .today();
     assert_eq!(
@@ -651,6 +651,11 @@ fn jobs(db: Db, host: &str, port: &str) {
         "invalid_request"
     );
     pqca_erasure_close(z);
+    // One time zone for the library, at the top level: the old place is refused by name.
+    let mut old = erasure_config.clone();
+    old["erasure"] = json!({"time_zone": "Asia/Kolkata"});
+    let e = open_err(pqca_erasure_open as Open, &old);
+    assert!(e.contains("erasure") && e.contains("time_zone"), "{e}");
     for (zone, says) in [
         ("IST", "ambiguous"),
         ("+05:30", "ambiguous"),
@@ -659,12 +664,9 @@ fn jobs(db: Db, host: &str, port: &str) {
         ("Mars/Olympus_Mons", "not in the time zone database"),
     ] {
         let mut bad = erasure_config.clone();
-        bad["erasure"] = json!({"time_zone": zone});
+        bad["time_zone"] = json!(zone);
         let e = open_err(pqca_erasure_open as Open, &bad);
-        assert!(
-            e.contains("erasure.time_zone") && e.contains(says),
-            "{zone}: {e}"
-        );
+        assert!(e.contains("time_zone: ") && e.contains(says), "{zone}: {e}");
     }
     // A simulated date only where erasure.allow_simulated_dates is true (tests only).
     let simulated = json!({"today": "2032-01-01", "limit": 1000, "actor": operator,

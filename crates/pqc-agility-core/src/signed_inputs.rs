@@ -239,8 +239,8 @@ pub struct Wire<'a> {
     pub stream_id: Option<u64>,
     /// Strictly increasing sequence (ws, wt).
     pub sequence: Option<u64>,
-    /// Sender timestamp in milliseconds since the Unix epoch.
-    pub timestamp_epoch_ms: u64,
+    /// Sender timestamp in microseconds since 1970-01-01T00:00Z.
+    pub sent_datetime_epoch: u64,
     /// Protected payload.
     pub payload: Payload<'a>,
 }
@@ -264,7 +264,7 @@ impl Wire<'_> {
             Field::opt_utf8(self.session_id),
             Field::opt_u64(self.stream_id),
             Field::opt_u64(self.sequence),
-            Field::U64(self.timestamp_epoch_ms),
+            Field::U64(self.sent_datetime_epoch),
             Field::opt_bytes(self.payload.kem_ciphertext),
             Field::Bytes(self.payload.iv),
             Field::Bytes(self.payload.ciphertext),

@@ -6,7 +6,7 @@
 //! 2. locks and changes the target rows (incrementing `record_version`);
 //! 3. writes a full snapshot of every changed row to its `*_history` table (`INSERT … SELECT`,
 //!    column lists read from the catalog at start-up);
-//! 4. appends `AUDIT_EVENT:v2` events to `key_lifecycle_audit_log`, linking each `row_hash` to the
+//! 4. appends `AUDIT_EVENT:v1` events to `key_lifecycle_audit_log`, linking each `row_hash` to the
 //!    previous one, and advances the head.
 //!
 //! Callers enforce their own role checks; rotation jobs additionally require a second person to
@@ -2319,7 +2319,11 @@ impl MySqlProvisioning {
             let computed = event
                 .row_hash(&prev)
                 .map_err(|_| ProvisioningError::Store(StoreError::data("audit event encoding")))?;
-            if hex(&computed) != stored {
+            // An epoch in milliseconds was written before 0.2.0: its hash may match, so the
+            // range is checked too.
+            if event.event_datetime_epoch < pqc_agility_core::time::MIN_EPOCH_US
+                || hex(&computed) != stored
+            {
                 return Err(ProvisioningError::Store(StoreError::data(
                     chain_event_mismatch("audit", &r.0, event.event_datetime_epoch),
                 )));

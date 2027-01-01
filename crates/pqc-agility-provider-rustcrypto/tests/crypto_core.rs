@@ -574,7 +574,7 @@ mod wire_tests {
 
     const SENDER: &str = "0190f1a2-7b3c-7d4e-8f50-123456789abc";
     const RECEIVER: &str = "0190f1a2-7e00-7c44-9d55-0123456789ab";
-    const NOW: u64 = 1_765_000_000_000;
+    const NOW: u64 = 1_765_000_000_000_000;
 
     fn binding(org: &str, label: &str, version: u32) -> Binding {
         Binding {
@@ -635,7 +635,7 @@ mod wire_tests {
             session_id,
             stream_id,
             sequence,
-            timestamp_epoch_ms: NOW,
+            sent_datetime_epoch: NOW,
         }
     }
 
@@ -643,8 +643,8 @@ mod wire_tests {
         WireOpenContext {
             receiver_org_id: RECEIVER.into(),
             channel,
-            now_epoch_ms: NOW + 1_000,
-            window_ms: 300_000,
+            now_datetime_epoch: NOW + 1_000_000,
+            window_seconds: 300,
             last_sequence: Some(6),
             message_id_seen: false,
             endpoint: None,
@@ -729,7 +729,7 @@ mod wire_tests {
             "too old",
             &env,
             &WireOpenContext {
-                now_epoch_ms: NOW + 300_001,
+                now_datetime_epoch: NOW + 300_000_001,
                 ..c.clone()
             },
             Reason::StaleTimestamp,
@@ -738,7 +738,7 @@ mod wire_tests {
             "from the future",
             &env,
             &WireOpenContext {
-                now_epoch_ms: NOW - 300_001,
+                now_datetime_epoch: NOW - 300_000_001,
                 ..c.clone()
             },
             Reason::StaleTimestamp,
@@ -765,7 +765,7 @@ mod wire_tests {
         t.header.endpoint = Some("POST /v1/refunds".into());
         check("endpoint changed", &t, &c, Reason::SignatureInvalid);
         let mut t = env.clone();
-        t.header.timestamp_epoch_ms += 1;
+        t.header.sent_datetime_epoch += 1;
         check("timestamp changed", &t, &c, Reason::SignatureInvalid);
         let mut t = env.clone();
         t.kem_ciphertext.as_mut().unwrap()[0] ^= 1;
@@ -861,7 +861,7 @@ mod wire_tests {
             }),
         };
         let c = WireOpenContext {
-            now_epoch_ms: NOW,
+            now_datetime_epoch: NOW,
             last_sequence: None,
             ..ctx(Channel::Webhook)
         };

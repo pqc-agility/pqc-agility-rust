@@ -642,10 +642,10 @@ pub struct WireOpenContext {
     pub receiver_org_id: String,
     /// The channel the envelope arrived on.
     pub channel: Channel,
-    /// The receiver's clock, milliseconds since the Unix epoch.
-    pub now_epoch_ms: u64,
-    /// Replay window (`replay_window_seconds` in milliseconds); timestamps further away are rejected.
-    pub window_ms: u64,
+    /// The receiver's clock, microseconds since 1970-01-01T00:00Z.
+    pub now_datetime_epoch: u64,
+    /// Replay window in seconds (`replay_window_seconds`); timestamps further away are rejected.
+    pub window_seconds: u32,
     /// The last accepted sequence for this session (and stream), if any (`ws`, `wt`).
     pub last_sequence: Option<u64>,
     /// Whether the envelope's `message_id` is already in the replay store (`b2b`, `webhook`).
@@ -1137,7 +1137,9 @@ impl CryptoCore {
             return fail(Reason::KeyStatusNotUsable);
         }
         // Step 4: freshness.
-        if ctx.now_epoch_ms.abs_diff(h.timestamp_epoch_ms) > ctx.window_ms {
+        if ctx.now_datetime_epoch.abs_diff(h.sent_datetime_epoch)
+            > u64::from(ctx.window_seconds).saturating_mul(1_000_000)
+        {
             return fail(Reason::StaleTimestamp);
         }
         if matches!(h.channel, Channel::Ws | Channel::Wt)

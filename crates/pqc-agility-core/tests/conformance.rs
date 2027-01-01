@@ -277,10 +277,10 @@ fn canonical_suite_generic_runner() {
                     "{id} nonce"
                 );
             }
-            "audit_checkpoint_v2" => check_audit_checkpoint(v),
+            "audit_checkpoint_v1" => check_audit_checkpoint(v),
             "file_object_v1" => check_file_object(&doc, v),
-            "audit_chain_v2" => check_audit_chain(v),
-            "erasure_chain_v2" => check_erasure_chain(v),
+            "audit_chain_v1" => check_audit_chain(v),
+            "erasure_chain_v1" => check_erasure_chain(v),
             "jcs_details_v1" => check_jcs(v),
             other => panic!("{id}: unknown operation {other}"),
         }
@@ -612,7 +612,7 @@ fn typed_wire_builder() {
             session_id: s(f, "session_id"),
             stream_id: u64_of(f, "stream_id"),
             sequence: u64_of(f, "sequence"),
-            timestamp_epoch_ms: u64_of(f, "timestamp_epoch_ms").unwrap(),
+            sent_datetime_epoch: u64_of(f, "sent_datetime_epoch").unwrap(),
             payload: Payload {
                 kem_ciphertext: None,
                 iv: &iv,

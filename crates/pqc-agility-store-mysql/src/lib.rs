@@ -887,12 +887,12 @@ impl MySqlStore {
     }
 
     /// Deletes replay records that left their window (run periodically).
-    pub fn purge_expired_replay(&self, now_epoch_ms: u64) -> StoreResult<u64> {
+    pub fn purge_expired_replay(&self, now_datetime_epoch: u64) -> StoreResult<u64> {
         self.app()?;
         let mut c = self.conn()?;
         c.exec_drop(
             &self.sql.replay_purge,
-            (time::UtcMicros::from_epoch_us(now_epoch_ms.saturating_mul(1000)).datetime(),),
+            (time::UtcMicros::from_epoch_us(now_datetime_epoch).datetime(),),
         )
         .map_err(db)?;
         Ok(c.affected_rows())
@@ -1205,14 +1205,14 @@ impl ReplayGuardStore for MySqlStore {
         sender_org_id: &str,
         channel: Channel,
         message_id: &str,
-        expires_at_ms: u64,
+        expires_datetime_epoch: u64,
     ) -> StoreResult<bool> {
         self.app()?;
         let params = (
             sender_org_id,
             channel.as_str(),
             message_id,
-            time::UtcMicros::from_epoch_us(expires_at_ms.saturating_mul(1000)).datetime(),
+            time::UtcMicros::from_epoch_us(expires_datetime_epoch).datetime(),
         );
         match self.conn()?.exec_drop(&self.sql.replay_record, params) {
             Ok(()) => Ok(true),

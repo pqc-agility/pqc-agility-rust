@@ -94,8 +94,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// below it is a millisecond value, written before 0.2.0.
 pub const MIN_EPOCH_US: u64 = 100_000_000_000_000;
 
-/// The message for a chain event whose stored hash does not match: altered, or written before
-/// 0.2.0 (an epoch in milliseconds, under the v1 formats), which 0.2.0 does not read.
+/// The message for a chain event that fails verification: altered, or written before 0.2.0 (an
+/// epoch in milliseconds), which 0.2.0 does not read. The labels did not change in 0.2.0, so such
+/// an event can still hash correctly: verifiers also refuse an epoch below [`MIN_EPOCH_US`].
 #[must_use]
 pub fn chain_event_mismatch(kind: &str, id: &str, epoch: u64) -> String {
     if epoch < MIN_EPOCH_US {

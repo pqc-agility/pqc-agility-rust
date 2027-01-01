@@ -45,7 +45,7 @@ pub struct ErasureDecision {
     pub completed: bool,
 }
 
-/// Result of verifying the erasure event chain (`ERASURE_EVENT:v2`).
+/// Result of verifying the erasure event chain (`ERASURE_EVENT:v1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventChainReport {
     /// Events in the chain, all checked.

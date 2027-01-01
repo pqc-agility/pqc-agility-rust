@@ -37,7 +37,7 @@ const ROW: &str = "0190f1a2-7c00-7a11-9b22-0123456789ab";
 struct ManualClock(AtomicU64);
 
 impl Clock for ManualClock {
-    fn now_epoch_ms(&self) -> u64 {
+    fn now_datetime_epoch(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
 }
@@ -261,7 +261,7 @@ fn failures_are_counted_by_reason_and_operation() {
         .unwrap();
     s.engine.open_field(&ctx("email"), &v).unwrap();
     let none = s.engine.security_counts();
-    assert_eq!(none.since_ms, 1_000_000);
+    assert_eq!(none.since_datetime_epoch, 1_000_000);
     assert_eq!(none.failures, 0, "successes are not counted");
     assert!(none.by_reason.is_empty() && none.by_operation.is_empty());
 
@@ -414,7 +414,7 @@ fn without_the_check_a_change_waits_for_the_key_time_limit_of_its_label() {
         "still cached: no check"
     );
     let t = s.clock.0.load(Ordering::SeqCst);
-    s.clock.0.store(t + 10_000, Ordering::SeqCst);
+    s.clock.0.store(t + 10_000_000, Ordering::SeqCst);
     assert_eq!(
         reason(s.engine.open_field(&ctx("email"), &v)),
         Reason::KeyStatusNotUsable,
@@ -600,7 +600,7 @@ fn a_store_without_key_changes_is_counted_and_does_not_fail_the_operation() {
             &spec("HMAC-SHA512", None, true),
         )
         .unwrap();
-    s.clock.0.store(1_030_000, Ordering::SeqCst);
+    s.clock.0.store(31_000_000, Ordering::SeqCst);
     engine
         .protect_field(&ctx("email"), b"bob@example.com", Some(ORG))
         .unwrap();
@@ -752,7 +752,7 @@ fn rotation_cache_and_status() {
         s.engine.open_field(&ctx("email"), &old).is_ok(),
         "still cached"
     );
-    s.clock.0.fetch_add(300_001, Ordering::SeqCst);
+    s.clock.0.fetch_add(300_000_001, Ordering::SeqCst);
     assert_eq!(
         reason(s.engine.open_field(&ctx("email"), &old)),
         Reason::KeyStatusNotUsable
@@ -1114,11 +1114,11 @@ fn a_periodic_task_is_not_postponed_by_a_clock_set_back() {
             .unwrap();
     };
     // A year ahead: the task runs, and is next due a year and a day from the start.
-    s.clock.0.fetch_add(365 * 86_400_000, Ordering::SeqCst);
+    s.clock.0.fetch_add(365 * 86_400_000_000, Ordering::SeqCst);
     call();
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     // Set back to the right time: the task runs again rather than waiting a year.
-    s.clock.0.fetch_sub(365 * 86_400_000, Ordering::SeqCst);
+    s.clock.0.fetch_sub(365 * 86_400_000_000, Ordering::SeqCst);
     call();
     assert_eq!(runs.load(Ordering::SeqCst), 2);
     call();
@@ -1163,11 +1163,11 @@ fn a_periodic_task_runs_once_per_interval_on_the_next_call() {
     };
     call();
     assert_eq!(runs.load(Ordering::SeqCst), 0, "not due before a day");
-    s.clock.0.fetch_add(86_400_000, Ordering::SeqCst);
+    s.clock.0.fetch_add(86_400_000_000, Ordering::SeqCst);
     call();
     call();
     assert_eq!(runs.load(Ordering::SeqCst), 1, "once when due");
-    s.clock.0.fetch_add(86_400_000, Ordering::SeqCst);
+    s.clock.0.fetch_add(86_400_000_000, Ordering::SeqCst);
     call();
     assert_eq!(runs.load(Ordering::SeqCst), 2, "again a day later");
 }
@@ -1540,7 +1540,7 @@ fn classical_signatures_still_verify() {
         },
         None,
     );
-    s.clock.0.fetch_add(301_000, Ordering::SeqCst);
+    s.clock.0.fetch_add(301_000_000, Ordering::SeqCst);
     assert_eq!(
         *s.engine.open_field(&field, &v).unwrap(),
         b"alice@example.com"

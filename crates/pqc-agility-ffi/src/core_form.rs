@@ -257,8 +257,8 @@ fn wire_header(req: &Value) -> FfiResult<WireHeader> {
         session_id: own("session_id")?,
         stream_id: opt_u64_any(h, "stream_id")?,
         sequence: opt_u64_any(h, "sequence")?,
-        timestamp_epoch_ms: opt_u64_any(h, "timestamp_epoch_ms")?
-            .ok_or_else(|| FfiError::request("timestamp_epoch_ms is required"))?,
+        sent_datetime_epoch: opt_u64_any(h, "sent_datetime_epoch")?
+            .ok_or_else(|| FfiError::request("sent_datetime_epoch is required"))?,
     })
 }
 
@@ -277,7 +277,7 @@ fn header_json(h: &WireHeader) -> Value {
         "session_id": h.session_id,
         "stream_id": u(h.stream_id),
         "sequence": u(h.sequence),
-        "timestamp_epoch_ms": h.timestamp_epoch_ms.to_string(),
+        "sent_datetime_epoch": h.sent_datetime_epoch.to_string(),
     })
 }
 
@@ -342,6 +342,7 @@ impl CoreHandle {
                 "audit_checkpoints",
                 "erasure",
                 "provisioning",
+                "time_zone",
             ],
         )?;
         let subject_values = c.get("subject_values").cloned().unwrap_or(Value::Null);
@@ -349,10 +350,10 @@ impl CoreHandle {
         let accept_v1_subject_values = cfg(bool_field(&subject_values, "accept_v1", true))?;
         // Used by the erasure handle; checked here too, so one configuration fails the same way.
         let erasure = c.get("erasure").cloned().unwrap_or(Value::Null);
-        only_keys(&erasure, "erasure", &["time_zone", "allow_simulated_dates"])?;
-        if let Some(name) = cfg(opt_str(&erasure, "time_zone"))? {
-            pqc_agility_core::retention::ErasureTimeZone::parse(name)
-                .map_err(|e| FfiError::config(format!("erasure.time_zone: {e}")))?;
+        only_keys(&erasure, "erasure", &["allow_simulated_dates"])?;
+        if let Some(name) = cfg(opt_str(&c, "time_zone"))? {
+            pqc_agility_core::retention::TimeZone::parse(name)
+                .map_err(|e| FfiError::config(format!("time_zone: {e}")))?;
         }
         if erasure
             .get("allow_simulated_dates")
@@ -844,10 +845,15 @@ impl CoreHandle {
                 let ctx = WireOpenContext {
                     receiver_org_id: str_field(req, "receiver_org_id")?.to_owned(),
                     channel: channel(str_field(req, "channel")?)?,
-                    now_epoch_ms: opt_u64_any(req, "now_epoch_ms")?
-                        .ok_or_else(|| FfiError::request("now_epoch_ms is required"))?,
-                    window_ms: opt_u64_any(req, "window_ms")?
-                        .ok_or_else(|| FfiError::request("window_ms is required"))?,
+                    now_datetime_epoch: opt_u64_any(req, "now_datetime_epoch")?
+                        .ok_or_else(|| FfiError::request("now_datetime_epoch is required"))?,
+                    window_seconds: opt_u64_any(req, "window_seconds")?
+                        .and_then(|w| u32::try_from(w).ok())
+                        .ok_or_else(|| {
+                            FfiError::request(
+                                "window_seconds is required (seconds, at most 2^32 - 1)",
+                            )
+                        })?,
                     last_sequence: opt_u64_any(req, "last_sequence")?,
                     message_id_seen: crate::bool_field(req, "message_id_seen", false)?,
                     endpoint: opt_str(req, "endpoint")?.map(str::to_owned),
@@ -1537,12 +1543,12 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let now: u64 = 1_790_000_000_000;
+        let now: u64 = 1_790_000_000_000_000;
         let header = json!({"channel": "b2b", "sender_org_id": sender, "receiver_org_id": receiver,
             "signer_key_label": "payments-sign", "signer_key_version": 1,
             "recipient_key_label": "payments-in", "recipient_key_version": 2,
             "message_id": "0190f1a2-0000-7000-8000-0000000000c3", "endpoint": "POST /v1/payments",
-            "timestamp_epoch_ms": now.to_string()});
+            "sent_datetime_epoch": now.to_string()});
         let sealed = call(
             &core,
             "seal_wire",
@@ -1562,8 +1568,8 @@ mod tests {
                 "open_wire",
                 &with(
                     json!({"keys_id": keys, "envelope": envelope,
-                "receiver_org_id": receiver, "channel": "b2b", "now_epoch_ms": now + 1000,
-                "window_ms": 300_000, "endpoint": "POST /v1/payments"}),
+                "receiver_org_id": receiver, "channel": "b2b", "now_datetime_epoch": now + 1_000_000,
+                "window_seconds": 300, "endpoint": "POST /v1/payments"}),
                     extra,
                 ),
             )
@@ -1585,7 +1591,7 @@ mod tests {
             reason(open(
                 &recv_keys,
                 &env,
-                json!({"now_epoch_ms": now + 600_000})
+                json!({"now_datetime_epoch": now + 600_000_000})
             )),
             "stale_timestamp"
         );
