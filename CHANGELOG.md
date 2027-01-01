@@ -25,9 +25,9 @@ database. Data written by 0.1.0 is not read (there is no upgrade script; we are 
   agree to the microsecond. MySQL no longer pads milliseconds. UUIDv7 identifiers keep
   milliseconds, as RFC 9562 defines them.
 - Chain formats `AUDIT_EVENT:v2`, `ERASURE_EVENT:v2` and `AUDIT_CHECKPOINT:v2` (field
-  `created_epoch_us`): the epoch in the hash is in microseconds. The new tags make an older
+  `created_datetime_epoch`): the epoch in the hash is in microseconds. The new tags make an older
   library refuse the new data instead of misreading it.
-- Erasure replay after a restore takes `since_epoch_us` (microseconds; a value in milliseconds or
+- Erasure replay after a restore takes `since_epoch` (microseconds; a value in milliseconds or
   later than now is refused).
 - Policy-pack imports write their epochs in microseconds.
 

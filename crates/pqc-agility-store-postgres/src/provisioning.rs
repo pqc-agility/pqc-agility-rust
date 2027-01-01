@@ -2239,7 +2239,7 @@ impl PgProvisioning {
                     .map_err(|_| ProvisioningError::Store(StoreError::data("event count")))?,
                 last_row_hash: t.prev_hash,
                 last_audit_event_id,
-                created_epoch_us: t.now_us,
+                created_datetime_epoch: t.now_us,
             },
         )?;
         let event_count = i64::try_from(cp.event_count)
@@ -2248,7 +2248,7 @@ impl PgProvisioning {
         t.tx.execute(
             &format!(
                 "INSERT INTO {k}.audit_checkpoints (checkpoint_id, chain_name, event_count, last_row_hash, \
-                 last_audit_event_id, created_epoch_us, signature_algorithm, signer_key_id, signature, created_datetime) \
+                 last_audit_event_id, created_datetime_epoch, signature_algorithm, signer_key_id, signature, created_datetime) \
                  VALUES ($1::text::uuid, $2, $3, $4, $5::text::uuid, $6, $7, $8, $9, $10)"
             ),
             &[
@@ -2279,8 +2279,8 @@ impl PgProvisioning {
             .query(
                 &format!(
                     "SELECT checkpoint_id::text, chain_name, event_count, last_row_hash::text, \
-                     last_audit_event_id::text, created_epoch_us, signature_algorithm, signer_key_id, signature \
-                     FROM {k}.audit_checkpoints WHERE chain_name = $1 ORDER BY event_count, created_epoch_us"
+                     last_audit_event_id::text, created_datetime_epoch, signature_algorithm, signer_key_id, signature \
+                     FROM {k}.audit_checkpoints WHERE chain_name = $1 ORDER BY event_count, created_datetime_epoch"
                 ),
                 &[&AUDIT_CHAIN],
             )
@@ -2294,8 +2294,8 @@ impl PgProvisioning {
                     event_count: u64::try_from(col::<i64>(r, 2)?).map_err(|_| bad("event_count"))?,
                     last_row_hash: unhex32(&text(r, 3)?)?,
                     last_audit_event_id: opt_text(r, 4)?,
-                    created_epoch_us: u64::try_from(col::<i64>(r, 5)?)
-                        .map_err(|_| bad("created_epoch_us"))?,
+                    created_datetime_epoch: u64::try_from(col::<i64>(r, 5)?)
+                        .map_err(|_| bad("created_datetime_epoch"))?,
                     signature_algorithm: text(r, 6)?,
                     signer_key_id: text(r, 7)?,
                     signature: STANDARD.decode(text(r, 8)?).map_err(|_| bad("signature"))?,

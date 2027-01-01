@@ -1339,7 +1339,7 @@ true only for tests and simulations that move time forward, never for real data)
     }
 
     /// After a restore of `security_subject_keys`, replays the erasure events at or after
-    /// `since_epoch_us` (a backup's time), in the order they happened: every subject key erased
+    /// `since_epoch` (a backup's time), in the order they happened: every subject key erased
     /// is deleted again, and so is every key that still has a tombstone. Legal holds are then set
     /// again from the hold records: every key of a subject with an open hold is held, with the
     /// reason of its latest one, and a key held at the backup whose holds were all released
@@ -1347,7 +1347,7 @@ true only for tests and simulations that move time forward, never for real data)
     /// up separately. This method does not verify the chain: run [`Self::verify_event_chain`]
     /// first, as the `Erasure` facade does, and replay nothing if it fails.
     ///
-    /// `since_epoch_us` is Unix microseconds, not later than now. A key created after the
+    /// `since_epoch` is Unix microseconds, not later than now. A key created after the
     /// erasure event (a new key for the same label) is kept; its creation time comes from the
     /// application server's clock and the event's from the erasure service's, so keep the
     /// clocks synchronized. Every data subject whose keys changed gets a `replayed` event in the
@@ -1355,13 +1355,13 @@ true only for tests and simulations that move time forward, never for real data)
     /// head first.
     pub fn replay_erasure_events(
         &self,
-        since_epoch_us: u64,
+        since_epoch: u64,
         actor: &ActorContext,
     ) -> ProvisioningResult<ReplayReport> {
         check_actor(actor)?;
-        check_replay_since(since_epoch_us, time::now().epoch_us())?;
-        let since = i64::try_from(since_epoch_us)
-            .map_err(|_| ProvisioningError::Invalid("since_epoch_us"))?;
+        check_replay_since(since_epoch, time::now().epoch_us())?;
+        let since =
+            i64::try_from(since_epoch).map_err(|_| ProvisioningError::Invalid("since_epoch"))?;
         let (k, s) = (&self.k, &self.s);
         let mut conn = self.pool.get_conn().map_err(dbe)?;
         // One transaction that locks the chain head first, as every erasure transaction does:
@@ -1508,7 +1508,7 @@ true only for tests and simulations that move time forward, never for real data)
         }
         // One `replayed` event per data subject whose keys changed (the chain format names a
         // data subject on every event).
-        let reference = replay_reference(since_epoch_us);
+        let reference = replay_reference(since_epoch);
         for (org, subject) in &affected {
             self.event(
                 &mut tx,
@@ -1614,13 +1614,13 @@ the stored ones); to check the chain alone, use verify_event_chain",
                     .ok_or(ProvisioningError::Store(StoreError::data("event count")))?,
                 last_row_hash,
                 last_audit_event_id: last.flatten(),
-                created_epoch_us: clock.epoch_us(),
+                created_datetime_epoch: clock.epoch_us(),
             },
         )?;
         tx.exec_drop(
             format!(
                 "INSERT INTO {k}.data_subject_erasure_checkpoints (checkpoint_id, chain_name, event_count, \
-                 last_row_hash, last_erasure_event_id, created_epoch_us, signature_algorithm, signer_key_id, \
+                 last_row_hash, last_erasure_event_id, created_datetime_epoch, signature_algorithm, signer_key_id, \
                  signature, created_datetime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ),
             Vec::<mysql::Value>::from([
@@ -1629,7 +1629,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
                 cp.event_count.into(),
                 hex(&cp.last_row_hash).into(),
                 cp.last_audit_event_id.clone().into(),
-                cp.created_epoch_us.into(),
+                cp.created_datetime_epoch.into(),
                 cp.signature_algorithm.clone().into(),
                 cp.signer_key_id.clone().into(),
                 STANDARD.encode(&cp.signature).into(),
@@ -1662,9 +1662,9 @@ the stored ones); to check the chain alone, use verify_event_chain",
             .exec(
                 format!(
                     "SELECT checkpoint_id, chain_name, event_count, last_row_hash, last_erasure_event_id, \
-                     created_epoch_us, signature_algorithm, signer_key_id, signature \
+                     created_datetime_epoch, signature_algorithm, signer_key_id, signature \
                      FROM {k}.data_subject_erasure_checkpoints WHERE chain_name = ? \
-                     ORDER BY event_count, created_epoch_us"
+                     ORDER BY event_count, created_datetime_epoch"
                 ),
                 (ERASURE_CHAIN,),
             )
@@ -1677,7 +1677,7 @@ the stored ones); to check the chain alone, use verify_event_chain",
                     event_count: r.2,
                     last_row_hash: unhex32(&r.3)?,
                     last_audit_event_id: r.4,
-                    created_epoch_us: r.5,
+                    created_datetime_epoch: r.5,
                     signature_algorithm: r.6,
                     signer_key_id: r.7,
                     signature: STANDARD.decode(&r.8).map_err(|_| {

@@ -67,7 +67,7 @@ fn head(id: &str, count: u64) -> CheckpointHead {
         event_count: count,
         last_row_hash: if count == 0 { GENESIS } else { [7u8; 32] },
         last_audit_event_id: (count > 0).then(|| "0190f1a2-9000-7a02-8b03-0123456789ab".into()),
-        created_epoch_us: 1_766_016_060_000,
+        created_datetime_epoch: 1_766_016_060_000,
     }
 }
 

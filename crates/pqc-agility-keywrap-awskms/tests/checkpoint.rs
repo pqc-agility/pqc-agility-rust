@@ -150,7 +150,7 @@ fn kms_signs_checkpoints_that_verify() {
             event_count: 0,
             last_row_hash: GENESIS,
             last_audit_event_id: None,
-            created_epoch_us: 1_766_016_060_000,
+            created_datetime_epoch: 1_766_016_060_000,
         },
     )
     .unwrap();

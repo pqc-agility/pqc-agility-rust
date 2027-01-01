@@ -2148,14 +2148,14 @@ impl MySqlProvisioning {
                     .ok_or(ProvisioningError::Store(StoreError::data("event count")))?,
                 last_row_hash: t.prev_hash,
                 last_audit_event_id: last.flatten(),
-                created_epoch_us: t.now.epoch_us(),
+                created_datetime_epoch: t.now.epoch_us(),
             },
         )?;
         t.tx
             .exec_drop(
                 format!(
                     "INSERT INTO {k}.audit_checkpoints (checkpoint_id, chain_name, event_count, last_row_hash, \
-                     last_audit_event_id, created_epoch_us, signature_algorithm, signer_key_id, signature, created_datetime) \
+                     last_audit_event_id, created_datetime_epoch, signature_algorithm, signer_key_id, signature, created_datetime) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ),
                 Vec::<mysql::Value>::from([
@@ -2164,7 +2164,7 @@ impl MySqlProvisioning {
                     cp.event_count.into(),
                     hex(&cp.last_row_hash).into(),
                     cp.last_audit_event_id.clone().into(),
-                    cp.created_epoch_us.into(),
+                    cp.created_datetime_epoch.into(),
                     cp.signature_algorithm.clone().into(),
                     cp.signer_key_id.clone().into(),
                     STANDARD.encode(&cp.signature).into(),
@@ -2195,9 +2195,9 @@ impl MySqlProvisioning {
         let rows: Vec<Row> = conn
             .exec(
                 format!(
-                    "SELECT checkpoint_id, chain_name, event_count, last_row_hash, last_audit_event_id, created_epoch_us, \
+                    "SELECT checkpoint_id, chain_name, event_count, last_row_hash, last_audit_event_id, created_datetime_epoch, \
                      signature_algorithm, signer_key_id, signature FROM {k}.audit_checkpoints WHERE chain_name = ? \
-                     ORDER BY event_count, created_epoch_us"
+                     ORDER BY event_count, created_datetime_epoch"
                 ),
                 (CHAIN,),
             )
@@ -2210,7 +2210,7 @@ impl MySqlProvisioning {
                     event_count: r.2,
                     last_row_hash: unhex32(&r.3)?,
                     last_audit_event_id: r.4,
-                    created_epoch_us: r.5,
+                    created_datetime_epoch: r.5,
                     signature_algorithm: r.6,
                     signer_key_id: r.7,
                     signature: STANDARD.decode(&r.8).map_err(|_| {

@@ -196,7 +196,7 @@ fn check_audit_checkpoint(v: &Value) {
             .try_into()
             .unwrap(),
         last_audit_event_id: field("last_audit_event_id"),
-        created_epoch_us: n("created_epoch_us"),
+        created_datetime_epoch: n("created_datetime_epoch"),
         signature_algorithm: field("signature_algorithm").unwrap(),
         signer_key_id: field("signer_key_id").unwrap(),
         signature: Vec::new(),

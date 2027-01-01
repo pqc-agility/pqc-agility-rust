@@ -1049,7 +1049,7 @@ fn fixes_after_review(
             .replay_erasure_events(bad, &actor("RESTORE-3"))
             .unwrap_err();
         assert!(
-            matches!(err, ProvisioningError::Invalid("since_epoch_us")),
+            matches!(err, ProvisioningError::Invalid("since_epoch")),
             "{err:?}"
         );
     }
@@ -1110,7 +1110,7 @@ fn fixes_after_review(
             &jack,
         ),
         some(&[&format!(
-            "{} replay after restore, since_epoch_us {since}",
+            "{} replay after restore, since_epoch {since}",
             restore.actor_id
         )])
     );
@@ -1345,7 +1345,7 @@ fn erasure_checkpoints(svc: &MySqlErasureService, tamper: &MySqlPool) {
         event_count: count,
         last_row_hash: cp.last_row_hash,
         last_audit_event_id: cp.last_audit_event_id.clone(),
-        created_epoch_us: cp.created_epoch_us,
+        created_datetime_epoch: cp.created_datetime_epoch,
     };
     // Unknown signer key; a signature by another key under the trusted key's id.
     let err = check(std::slice::from_ref(&copy), &HashMap::new())

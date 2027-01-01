@@ -46,7 +46,7 @@ pub struct AuditCheckpoint {
     /// The last event; `None` for an empty chain.
     pub last_audit_event_id: Option<String>,
     /// When the checkpoint was written.
-    pub created_epoch_us: u64,
+    pub created_datetime_epoch: u64,
     /// `ML-DSA-65`.
     pub signature_algorithm: String,
     /// Which key signed it (KMS key ARN, Transit key and version, or key file fingerprint).
@@ -65,7 +65,7 @@ impl AuditCheckpoint {
             Field::U64(self.event_count),
             Field::Bytes(&self.last_row_hash),
             Field::opt_uuid(self.last_audit_event_id.as_deref()),
-            Field::U64(self.created_epoch_us),
+            Field::U64(self.created_datetime_epoch),
             Field::Utf8(&self.signature_algorithm),
             Field::Utf8(&self.signer_key_id),
         ])
@@ -80,7 +80,7 @@ impl AuditCheckpoint {
             "event_count": self.event_count.to_string(),
             "last_row_hash": hex(&self.last_row_hash),
             "last_audit_event_id": self.last_audit_event_id,
-            "created_epoch_us": self.created_epoch_us.to_string(),
+            "created_datetime_epoch": self.created_datetime_epoch.to_string(),
             "signature_algorithm": self.signature_algorithm,
             "signer_key_id": self.signer_key_id,
             "signature_b64": STANDARD.encode(&self.signature),
@@ -114,7 +114,7 @@ impl AuditCheckpoint {
             last_row_hash: crate::provisioning::unhex32(s("last_row_hash")?)
                 .map_err(|_| "checkpoint last_row_hash".to_owned())?,
             last_audit_event_id,
-            created_epoch_us: n("created_epoch_us")?,
+            created_datetime_epoch: n("created_datetime_epoch")?,
             signature_algorithm: s("signature_algorithm")?.to_owned(),
             signer_key_id: s("signer_key_id")?.to_owned(),
             signature: STANDARD
@@ -149,7 +149,7 @@ pub struct CheckpointHead {
     /// Last event, if any.
     pub last_audit_event_id: Option<String>,
     /// Now.
-    pub created_epoch_us: u64,
+    pub created_datetime_epoch: u64,
 }
 
 /// Signs a checkpoint of [`AUDIT_CHAIN`].
@@ -183,7 +183,7 @@ pub fn sign_checkpoint_for(
         event_count: head.event_count,
         last_row_hash: head.last_row_hash,
         last_audit_event_id: head.last_audit_event_id,
-        created_epoch_us: head.created_epoch_us,
+        created_datetime_epoch: head.created_datetime_epoch,
         signature_algorithm: CHECKPOINT_ALGORITHM.into(),
         signer_key_id: signer.key_id().to_owned(),
         signature: Vec::new(),
