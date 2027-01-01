@@ -10,6 +10,12 @@ says what to check when you update.
 0.2.0 starts afresh: every stored time is in microseconds, and a 0.2.0 library needs a new
 database. Data written by 0.1.0 is not read (there is no upgrade script; we are in beta).
 
+Words used below: an *epoch* is a point in time as a number of microseconds since
+1970-01-01T00:00Z (UTC), not a key epoch or rotation round. A *handle* is an open engine,
+provisioning or erasure service. The *chains* are the hash-linked audit event log and erasure
+event log. Names here are the Rust and C library names; each package's changelog gives its own
+(for example `nowDatetimeEpoch` in Node.js, Java and PHP, `now_datetime_epoch` in Python).
+
 ### Fresh-start notes
 
 A 0.2.0 library opens only a database created from the 0.2.0 schema. Moving from 0.1.0:
