@@ -7,6 +7,8 @@ says what to check when you update.
 
 ## [Unreleased]
 
+## [0.2.0-beta.1] - 2027-01-01
+
 0.2.0 starts afresh: every stored time is in microseconds, and a 0.2.0 library needs a new
 database. Data written by 0.1.0 is not read (there is no upgrade script; we are in beta).
 
@@ -619,7 +621,8 @@ listed here, with that fixed.
 
 First public beta.
 
-[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.15...HEAD
+[Unreleased]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.2.0-beta.1...HEAD
+[0.2.0-beta.1]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.15...v0.2.0-beta.1
 [0.1.0-beta.15]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.14...v0.1.0-beta.15
 [0.1.0-beta.14]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.13...v0.1.0-beta.14
 [0.1.0-beta.13]: https://github.com/pqc-agility/pqc-agility-rust/compare/v0.1.0-beta.12...v0.1.0-beta.13
