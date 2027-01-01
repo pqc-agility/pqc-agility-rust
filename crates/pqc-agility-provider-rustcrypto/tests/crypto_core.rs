@@ -689,6 +689,43 @@ mod wire_tests {
         }
     }
 
+    /// Times in milliseconds (as before 0.2.0) and windows outside one second to one day are the
+    /// caller's mistake: refused before any key is used.
+    #[test]
+    fn times_in_milliseconds_and_bad_windows_are_refused() {
+        let f = Fixture::new();
+        let (seal, open) = wire_keys(&f, "HMAC-SHA512", None);
+        let mut ms = header(Channel::Webhook);
+        ms.sent_datetime_epoch = NOW / 1000;
+        assert_eq!(
+            reason(f.core.seal_wire(&seal, &ms, b"p")),
+            Reason::InvalidInput
+        );
+        let sealed = f
+            .core
+            .seal_wire(&seal, &header(Channel::Webhook), b"p")
+            .unwrap();
+        let env = WireEnvelope::parse(&sealed.to_json()).unwrap();
+        let mut c = ctx(Channel::Webhook);
+        c.now_datetime_epoch /= 1000;
+        assert_eq!(
+            reason(f.core.open_wire(&open, &env, &c)),
+            Reason::InvalidInput
+        );
+        for window in [0, 86_401] {
+            let mut c = ctx(Channel::Webhook);
+            c.window_seconds = window;
+            assert_eq!(
+                reason(f.core.open_wire(&open, &env, &c)),
+                Reason::InvalidInput,
+                "{window}"
+            );
+        }
+        let mut c = ctx(Channel::Webhook);
+        c.window_seconds = 86_400;
+        assert!(f.core.open_wire(&open, &env, &c).is_ok());
+    }
+
     #[test]
     fn receiver_checks_fail_before_any_decryption() {
         let f = Fixture::new();

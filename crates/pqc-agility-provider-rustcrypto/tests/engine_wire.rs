@@ -38,8 +38,8 @@ const T0: u64 = 1_765_000_000_000_000;
 struct ManualClock(AtomicU64);
 
 impl Clock for ManualClock {
-    fn now_datetime_epoch(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+    fn now_datetime_epoch(&self) -> pqc_agility_core::time::UtcMicros {
+        pqc_agility_core::time::UtcMicros::from_epoch_us(self.0.load(Ordering::SeqCst))
     }
 }
 
@@ -146,10 +146,10 @@ impl ReplayGuardStore for ExpiryLog {
         sender_org_id: &str,
         channel: Channel,
         message_id: &str,
-        expires_datetime_epoch: u64,
+        expires_datetime_epoch: pqc_agility_core::time::UtcMicros,
     ) -> StoreResult<bool> {
         self.last_expiry
-            .store(expires_datetime_epoch, Ordering::SeqCst);
+            .store(expires_datetime_epoch.epoch_us(), Ordering::SeqCst);
         self.store
             .record(sender_org_id, channel, message_id, expires_datetime_epoch)
     }

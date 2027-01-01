@@ -559,9 +559,9 @@ impl PgStore {
     }
 
     /// Deletes replay records that left their window (run periodically).
-    pub fn purge_expired_replay(&self, now: SystemTime) -> StoreResult<u64> {
+    pub fn purge_expired_replay(&self, now: pqc_agility_core::time::UtcMicros) -> StoreResult<u64> {
         self.app()?;
-        self.execute(&self.sql.replay_purge, &[&now])
+        self.execute(&self.sql.replay_purge, &[&now.system_time()])
     }
 
     /// Records what each provider serves on this node after the startup capability check, and
@@ -847,10 +847,6 @@ impl WireChannelPolicyRepository for PgStore {
     }
 }
 
-fn to_system_time(datetime_epoch: u64) -> SystemTime {
-    UtcMicros::from_epoch_us(datetime_epoch).system_time()
-}
-
 impl ReplayGuardStore for PgStore {
     fn seen(&self, sender_org_id: &str, channel: Channel, message_id: &str) -> StoreResult<bool> {
         self.app()?;
@@ -865,7 +861,7 @@ impl ReplayGuardStore for PgStore {
         sender_org_id: &str,
         channel: Channel,
         message_id: &str,
-        expires_datetime_epoch: u64,
+        expires_datetime_epoch: pqc_agility_core::time::UtcMicros,
     ) -> StoreResult<bool> {
         self.app()?;
         let (sender, id) = (uid(sender_org_id)?, uid(message_id)?);
@@ -875,7 +871,7 @@ impl ReplayGuardStore for PgStore {
                 &sender,
                 &channel.as_str(),
                 &id,
-                &to_system_time(expires_datetime_epoch),
+                &expires_datetime_epoch.system_time(),
                 &UtcMicros::now().system_time(),
             ],
         )?;

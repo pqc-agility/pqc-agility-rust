@@ -154,7 +154,7 @@ pub trait AsyncReplayGuardStore: Send + Sync {
         sender_org_id: &'a str,
         channel: Channel,
         message_id: &'a str,
-        expires_datetime_epoch: u64,
+        expires_datetime_epoch: crate::time::UtcMicros,
     ) -> PortFuture<'a, bool>;
     /// See [`ReplayGuardStore::last_sequence`].
     fn last_sequence<'a>(
@@ -418,7 +418,7 @@ impl<T: ReplayGuardStore + ?Sized> AsyncReplayGuardStore for Inline<T> {
         sender_org_id: &'a str,
         channel: Channel,
         message_id: &'a str,
-        expires_datetime_epoch: u64,
+        expires_datetime_epoch: crate::time::UtcMicros,
     ) -> PortFuture<'a, bool> {
         ready(
             self.0
@@ -780,7 +780,7 @@ impl<T: ReplayGuardStore + ?Sized + 'static> AsyncReplayGuardStore for Offload<T
         sender_org_id: &'a str,
         channel: Channel,
         message_id: &'a str,
-        expires_datetime_epoch: u64,
+        expires_datetime_epoch: crate::time::UtcMicros,
     ) -> PortFuture<'a, bool> {
         let (o, m) = (sender_org_id.to_owned(), message_id.to_owned());
         self.run(move |s| s.record(&o, channel, &m, expires_datetime_epoch))

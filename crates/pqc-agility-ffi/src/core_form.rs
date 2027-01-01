@@ -367,7 +367,14 @@ impl CoreHandle {
             return Err(FfiError::config("config_version must be 1"));
         }
         match cfg(opt_str(&c, "profile"))? {
-            Some("development" | "production") => {}
+            Some("development") => {}
+            Some("production") => {
+                if erasure.get("allow_simulated_dates") == Some(&Value::Bool(true)) {
+                    return Err(FfiError::config(
+                        "erasure.allow_simulated_dates is refused in the production profile: it is for tests that move time forward",
+                    ));
+                }
+            }
             _ => {
                 return Err(FfiError::config(
                     "profile must be development or production",
@@ -836,7 +843,13 @@ impl CoreHandle {
             "seal_wire" => {
                 let keys = self.wire_keys(req)?;
                 let payload = b64_field(req, "payload_b64")?;
-                let env = self.core.seal_wire(&keys, &wire_header(req)?, &payload)?;
+                let header = wire_header(req)?;
+                if header.sent_datetime_epoch < pqc_agility_core::time::MIN_EPOCH_US {
+                    return Err(FfiError::request(
+                        "header.sent_datetime_epoch must be microseconds since the Unix epoch (at least 10^14)",
+                    ));
+                }
+                let env = self.core.seal_wire(&keys, &header, &payload)?;
                 json!({ "envelope": env.to_json() }).to_string()
             }
             "open_wire" => {
@@ -846,13 +859,17 @@ impl CoreHandle {
                     receiver_org_id: str_field(req, "receiver_org_id")?.to_owned(),
                     channel: channel(str_field(req, "channel")?)?,
                     now_datetime_epoch: opt_u64_any(req, "now_datetime_epoch")?
-                        .ok_or_else(|| FfiError::request("now_datetime_epoch is required"))?,
-                    window_seconds: opt_u64_any(req, "window_seconds")?
-                        .and_then(|w| u32::try_from(w).ok())
+                        .filter(|n| *n >= pqc_agility_core::time::MIN_EPOCH_US)
                         .ok_or_else(|| {
                             FfiError::request(
-                                "window_seconds is required (seconds, at most 2^32 - 1)",
+                                "now_datetime_epoch is required: microseconds since the Unix epoch (at least 10^14)",
                             )
+                        })?,
+                    window_seconds: opt_u64_any(req, "window_seconds")?
+                        .and_then(|w| u32::try_from(w).ok())
+                        .filter(|w| (1..=pqc_agility_core::limits::MAX_WIRE_WINDOW_SECONDS).contains(w))
+                        .ok_or_else(|| {
+                            FfiError::request("window_seconds is required: 1 to 86400 seconds")
                         })?,
                     last_sequence: opt_u64_any(req, "last_sequence")?,
                     message_id_seen: crate::bool_field(req, "message_id_seen", false)?,
@@ -1107,6 +1124,18 @@ mod tests {
         assert!(
             CoreHandle::open(r#"{"config_version": 1, "profile": "development", "oops": 1}"#)
                 .is_err()
+        );
+        // Simulated dates are for tests: refused in production, accepted in development.
+        let e = CoreHandle::open(
+            r#"{"config_version": 1, "profile": "production", "erasure": {"allow_simulated_dates": true}}"#,
+        )
+        .unwrap_err();
+        assert!(e.message.contains("production profile"), "{e:?}");
+        assert!(
+            CoreHandle::open(
+                r#"{"config_version": 1, "profile": "development", "erasure": {"allow_simulated_dates": true}}"#
+            )
+            .is_ok()
         );
     }
 

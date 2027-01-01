@@ -64,13 +64,22 @@ What the library says when something is left over:
   0.1.0 sender is refused as stale.
 - The `Clock` port (`now_datetime_epoch`), security log events (`event_datetime_epoch`, counts
   `since_datetime_epoch`) and the replay guard's expiry (`expires_datetime`) are in
-  microseconds.
+  microseconds. The `Clock` returns, and the replay guard's `record` and
+  `purge_expired_replay` take, a `time::UtcMicros`, so a value in milliseconds cannot be passed
+  by mistake.
+- Message sealing refuses a `sent_datetime_epoch` below 10^14 (a time in milliseconds), and
+  opening refuses such a `now_datetime_epoch` and a `window_seconds` outside 1 to 86400
+  (`invalid_request`).
 - Erasure replay after a restore takes `since_datetime_epoch` (microseconds; a value in milliseconds or
   later than now is refused).
 - Policy-pack imports write their epochs in microseconds.
 - One time zone for the library: top-level `time_zone` (was `erasure.time_zone`, now refused by
-  name) names the IANA zone for every calendar date the library reckons, erasure dates among
-  them. The core type is `retention::TimeZone` (was `retention::ErasureTimeZone`).
+  name) names the IANA zone for every calendar date the library reckons: erasure dates, and the
+  policy dates (profile assignments, algorithm dates) that a new key version is checked against.
+  Without it, both use the UTC date; stored times stay UTC. The CBOM export's inventory window
+  stays on its UTC timestamp. The core type is `retention::TimeZone` (was
+  `retention::ErasureTimeZone`); the provisioning services take it with `with_time_zone`, as the
+  erasure services do.
 
 ### Added
 
@@ -82,6 +91,9 @@ What the library says when something is left over:
   (`simulate_future_date`, the `*_simulate_future_date` methods) is refused unless it is true:
   set it only for tests that move time forward, never where erasure runs on real data. Tests
   that simulated dates in 0.1.0-beta.15 need this setting.
+  The production profile refuses it (`invalid_config`).
+- The schema checks every `*_datetime_epoch` column: the database refuses a value below 10^14
+  (1973-03-03 in microseconds), so a time in milliseconds or seconds cannot be stored.
 - Fuzz target `core_requests`: core operations as JSON requests through the C library.
 
 ## [0.1.0-beta.15] - 2027-01-01

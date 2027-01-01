@@ -1073,6 +1073,10 @@ impl CryptoCore {
         if payload.len() > crate::limits::MAX_WIRE_PAYLOAD {
             return fail(Reason::InvalidInput);
         }
+        // A send time in milliseconds (as before 0.2.0) or seconds is a caller's mistake.
+        if header.sent_datetime_epoch < crate::time::MIN_EPOCH_US {
+            return fail(Reason::InvalidInput);
+        }
         let signer = binding_of(
             &header.sender_org_id,
             &header.signer_key_label,
@@ -1116,6 +1120,13 @@ impl CryptoCore {
         ctx: &WireOpenContext,
     ) -> CoreResult<WireOpened> {
         let h = &env.header;
+        // The receiver's clock in microseconds and a window of 1 second to 1 day: a clock in
+        // milliseconds would stretch the window a thousandfold.
+        if ctx.now_datetime_epoch < crate::time::MIN_EPOCH_US
+            || !(1..=crate::limits::MAX_WIRE_WINDOW_SECONDS).contains(&ctx.window_seconds)
+        {
+            return fail(Reason::InvalidInput);
+        }
         // Step 2: the envelope is for this receiver and channel.
         if h.receiver_org_id != ctx.receiver_org_id || h.channel != ctx.channel {
             return fail(Reason::ContextMismatch);

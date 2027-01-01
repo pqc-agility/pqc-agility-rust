@@ -1186,7 +1186,7 @@ fn fixes_after_review(
             pool,
             "UPDATE security_keys.data_subject_legal_holds SET \
              released_datetime = CASE WHEN $2 THEN now() END, \
-             released_datetime_epoch = CASE WHEN $2 THEN 1 END, \
+             released_datetime_epoch = CASE WHEN $2 THEN 100000000000000 END, \
              released_by_sm_memb_id = CASE WHEN $2 THEN placed_by_sm_memb_id END \
              WHERE legal_hold_id = $1::text::uuid",
             &[&jack_hold, &closed],
@@ -1218,7 +1218,7 @@ fn fixes_after_review(
             pool,
             "UPDATE security_keys.data_subject_legal_holds SET \
              released_datetime = CASE WHEN $2::text IS NULL THEN NULL ELSE now() END, \
-             released_datetime_epoch = CASE WHEN $2::text IS NULL THEN NULL ELSE 1 END, \
+             released_datetime_epoch = CASE WHEN $2::text IS NULL THEN NULL ELSE 100000000000000 END, \
              released_by_sm_memb_id = $2::text::uuid, release_ref = $3 \
              WHERE legal_hold_id = $1::text::uuid",
             &[&jack_hold, &by, &reference],
@@ -1305,31 +1305,28 @@ fn long_chain(svc: &PgErasureService, tamper: &PgPool, org: &str, subject: &str)
     set_ref("LC-1");
     assert!(err.contains("was altered"), "{err}");
     assert_eq!(svc.verify_event_chain().unwrap(), report);
-    // An event written before 0.2.0 (epoch in milliseconds) is named as such, not as altered.
-    let epoch: i64 = tamper
-        .get()
-        .unwrap()
-        .client()
-        .unwrap()
+    // An epoch in milliseconds (as before 0.2.0) is refused by the schema's CHECK; the chain
+    // verifier names one anyway where a database lacks the CHECK (pqc-agility-core's
+    // time::chain_event_mismatch test).
+    let mut t = tamper.get().unwrap();
+    let t = t.client().unwrap();
+    let epoch: i64 = t
         .query_one(
             "SELECT event_datetime_epoch FROM security_keys.data_subject_erasure_events WHERE erasure_event_id = $1::text::uuid",
             &[&last.as_str()],
         )
         .unwrap()
         .get(0);
-    let set_epoch = |e: i64| {
-        exec(
-            tamper,
+    let err = t
+        .execute(
             "UPDATE security_keys.data_subject_erasure_events SET event_datetime_epoch = $1 WHERE erasure_event_id = $2::text::uuid",
-            &[&e, &last.as_str()],
+            &[&(epoch / 1000), &last.as_str()],
         )
-    };
-    assert_eq!(set_epoch(epoch / 1000), 1);
-    let err = svc.verify_event_chain().unwrap_err().to_string();
-    set_epoch(epoch);
-    assert!(
-        err.contains("before 0.2.0") && err.contains("new database"),
-        "{err}"
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(&postgres::error::SqlState::CHECK_VIOLATION),
+        "{err:?}"
     );
     assert_eq!(svc.verify_event_chain().unwrap(), report);
 }

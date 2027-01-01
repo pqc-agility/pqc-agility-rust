@@ -44,8 +44,8 @@ const TTL_S: u64 = 300;
 struct ManualClock(AtomicU64);
 
 impl Clock for ManualClock {
-    fn now_datetime_epoch(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+    fn now_datetime_epoch(&self) -> pqc_agility_core::time::UtcMicros {
+        pqc_agility_core::time::UtcMicros::from_epoch_us(self.0.load(Ordering::SeqCst))
     }
 }
 

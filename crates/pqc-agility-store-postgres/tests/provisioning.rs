@@ -781,7 +781,9 @@ fn counterparties_and_tampered_audit_chain() {
     );
     assert_eq!(p.verify_audit_chain().unwrap(), before);
 
-    // An epoch in milliseconds (as before 0.2.0) is named as written before 0.2.0, or altered.
+    // An epoch in milliseconds (as before 0.2.0) is refused by the schema's CHECK; the chain
+    // verifier names one anyway where a database lacks the CHECK (pqc-agility-core's
+    // time::chain_event_mismatch test).
     let epoch: i64 = c
         .query_one(
             "SELECT event_datetime_epoch FROM security_keys.key_lifecycle_audit_log WHERE audit_event_id = $1::text::uuid",
@@ -789,19 +791,16 @@ fn counterparties_and_tampered_audit_chain() {
         )
         .unwrap()
         .get(0);
-    let set_epoch = |c: &mut postgres::Client, v: i64| {
-        c.execute(
+    let err = c
+        .execute(
             "UPDATE security_keys.key_lifecycle_audit_log SET event_datetime_epoch = $1 WHERE audit_event_id = $2::text::uuid",
-            &[&v, &id],
+            &[&(epoch / 1000), &id],
         )
-        .unwrap();
-    };
-    set_epoch(c, epoch / 1000);
-    let err = p.verify_audit_chain().unwrap_err().to_string();
-    set_epoch(c, epoch);
-    assert!(
-        err.contains("before 0.2.0") && err.contains("new database"),
-        "{err}"
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(&postgres::error::SqlState::CHECK_VIOLATION),
+        "{err:?}"
     );
     assert_eq!(p.verify_audit_chain().unwrap(), before);
 }
@@ -1119,7 +1118,7 @@ fn minimum_security_category_governs_new_keys_and_evaluation() {
         let c = conn.client().unwrap();
         c.execute(
             "INSERT INTO security_keys.crypto_policy_profiles (profile_id, profile_name, minimum_security_category, created_datetime, \
-             created_datetime_epoch, created_by_sm_memb_id) VALUES ($1::text::uuid, $2, 5, now() AT TIME ZONE 'UTC', 0, $3::text::uuid)",
+             created_datetime_epoch, created_by_sm_memb_id) VALUES ($1::text::uuid, $2, 5, now() AT TIME ZONE 'UTC', 100000000000000, $3::text::uuid)",
             &[&profile_id, &name, &who.actor_id],
         )
         .unwrap();
@@ -1133,7 +1132,7 @@ fn minimum_security_category_governs_new_keys_and_evaluation() {
         c.execute(
             "INSERT INTO security_keys.crypto_policy_profile_algorithm_settings (profile_id, algorithm_id, enabled, last_updated_datetime, \
              last_updated_datetime_epoch, last_updated_by_sm_memb_id) SELECT $1::text::uuid, algorithm_id, TRUE, now() AT TIME ZONE 'UTC', \
-             0, $2::text::uuid FROM security_keys.crypto_algorithm_registry \
+             100000000000000, $2::text::uuid FROM security_keys.crypto_algorithm_registry \
              WHERE algorithm_name IN ('AES-256-CTR', 'ML-DSA-65', 'ML-DSA-87', 'HMAC-SHA512')",
             &[&profile_id, &who.actor_id],
         )
@@ -1343,7 +1342,7 @@ fn live_cbom_shows_the_current_keys_and_modules() {
                 "INSERT INTO security_keys.crypto_provider_inventory (observation_id, node_id, service_name, \
                  library_version, language_runtime, backend, provider_name, provider_version, algorithms_json, \
                  connections_json, observed_datetime, observed_datetime_epoch) VALUES (gen_random_uuid(), 'n', $1, \
-                 '0', 'x', 'core', 'aws-lc-rs', '1', '[]', '{}', now(), 1)",
+                 '0', 'x', 'core', 'aws-lc-rs', '1', '[]', '{}', now(), 100000000000000)",
                 &[&forged],
             )
             .unwrap();

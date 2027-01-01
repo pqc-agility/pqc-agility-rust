@@ -641,8 +641,9 @@ pub trait FieldPolicyRepository: Send + Sync {
 
 /// `IClock`.
 pub trait Clock: Send + Sync {
-    /// Microseconds since 1970-01-01T00:00Z (UTC).
-    fn now_datetime_epoch(&self) -> u64;
+    /// Now, in microseconds since 1970-01-01T00:00Z (UTC). A typed value, so a clock in
+    /// milliseconds cannot be passed by mistake.
+    fn now_datetime_epoch(&self) -> crate::time::UtcMicros;
 }
 
 /// The system clock.
@@ -650,8 +651,8 @@ pub trait Clock: Send + Sync {
 pub struct SystemClock;
 
 impl Clock for SystemClock {
-    fn now_datetime_epoch(&self) -> u64 {
-        crate::time::UtcMicros::now().epoch_us()
+    fn now_datetime_epoch(&self) -> crate::time::UtcMicros {
+        crate::time::UtcMicros::now()
     }
 }
 
@@ -754,7 +755,7 @@ pub trait ReplayGuardStore: Send + Sync {
         sender_org_id: &str,
         channel: Channel,
         message_id: &str,
-        expires_at_us: u64,
+        expires_datetime_epoch: crate::time::UtcMicros,
     ) -> StoreResult<bool>;
     /// The last accepted sequence of a session and stream (stream 0 on WebSockets).
     fn last_sequence(
@@ -1044,7 +1045,7 @@ impl KeyResolver {
         &self,
         binding: &Binding,
     ) -> CoreResult<Arc<AuthenticationKey>> {
-        let now = self.clock.now_datetime_epoch();
+        let now = self.clock.now_datetime_epoch().epoch_us();
         let generation = self.generation();
         if let Some(k) = self.own_authentication.get(binding, now) {
             return Ok(k);
@@ -1067,7 +1068,7 @@ impl KeyResolver {
         &self,
         binding: &Binding,
     ) -> CoreResult<Arc<AuthenticationKey>> {
-        let now = self.clock.now_datetime_epoch();
+        let now = self.clock.now_datetime_epoch().epoch_us();
         let generation = self.generation();
         if let Some(k) = self
             .own_authentication
@@ -1097,7 +1098,7 @@ impl KeyResolver {
     /// organization). A decapsulation key is not loaded for it; a symmetric key is, since it both
     /// encrypts and decrypts. A cached key that can also decrypt is used as it is.
     pub async fn cached_encapsulation(&self, binding: &Binding) -> CoreResult<Arc<EncryptionKey>> {
-        let now = self.clock.now_datetime_epoch();
+        let now = self.clock.now_datetime_epoch().epoch_us();
         let generation = self.generation();
         if let Some(k) = self
             .own_encryption
@@ -1125,7 +1126,7 @@ impl KeyResolver {
 
     /// This deployment's encryption key for a binding, cached (wire envelopes).
     pub async fn cached_encryption(&self, binding: &Binding) -> CoreResult<Arc<EncryptionKey>> {
-        let now = self.clock.now_datetime_epoch();
+        let now = self.clock.now_datetime_epoch().epoch_us();
         let generation = self.generation();
         if let Some(k) = self.own_encryption.get(binding, now) {
             return Ok(k);
@@ -1190,7 +1191,7 @@ impl KeyResolver {
     /// The stored-text encodings of one key version, from its metadata only: no key material
     /// is read.
     pub async fn encodings(&self, binding: &Binding) -> CoreResult<ValueEncodings> {
-        let now = self.clock.now_datetime_epoch();
+        let now = self.clock.now_datetime_epoch().epoch_us();
         if let Some(keys) = self.cached(binding, now, false, false) {
             return Ok(keys.encodings);
         }
@@ -1228,7 +1229,7 @@ impl KeyResolver {
     /// The blind-index keys of one key version, for searching: its encryption and signature
     /// keys are not loaded.
     pub async fn resolve_blind_index(&self, binding: &Binding) -> CoreResult<BlindIndexKeys> {
-        let now = self.clock.now_datetime_epoch();
+        let now = self.clock.now_datetime_epoch().epoch_us();
         let generation = self.generation();
         if let Some(keys) = self.cached(binding, now, false, false) {
             return Ok(BlindIndexKeys::Resolved(keys));
@@ -1277,7 +1278,7 @@ impl KeyResolver {
         to_open: bool,
         to_sign: bool,
     ) -> CoreResult<Arc<ResolvedFieldKeys>> {
-        let now = self.clock.now_datetime_epoch();
+        let now = self.clock.now_datetime_epoch().epoch_us();
         if let Some(keys) = self.cached(binding, now, to_open, to_sign) {
             return Ok(keys);
         }
@@ -1671,7 +1672,7 @@ impl AsyncEngine {
         key_cache_ttl_seconds: u64,
     ) -> Self {
         let ttl_us = key_cache_ttl_seconds.saturating_mul(1_000_000);
-        let opened_us = clock.now_datetime_epoch();
+        let opened_us = clock.now_datetime_epoch().epoch_us();
         Self {
             service_name: service_name.to_owned(),
             core: CryptoCore::new(chain.clone()),
@@ -1716,7 +1717,12 @@ impl AsyncEngine {
         let every_us = every_seconds.saturating_mul(1_000_000);
         self.periodic = Some(Periodic {
             every_us,
-            next_us: AtomicU64::new(self.clock.now_datetime_epoch().saturating_add(every_us)),
+            next_us: AtomicU64::new(
+                self.clock
+                    .now_datetime_epoch()
+                    .epoch_us()
+                    .saturating_add(every_us),
+            ),
             task,
         });
         self
@@ -1725,7 +1731,7 @@ impl AsyncEngine {
     /// Runs the periodic task when it is due; of concurrent calls, only one runs it.
     fn run_periodic(&self) {
         if let Some(p) = &self.periodic {
-            let now = self.clock.now_datetime_epoch();
+            let now = self.clock.now_datetime_epoch().epoch_us();
             let due = p.next_us.load(Ordering::SeqCst);
             // A wall clock set back (after running ahead) must not postpone the task for longer
             // than one interval.
@@ -1760,7 +1766,7 @@ impl AsyncEngine {
             Ok(_) => return result,
             Err(e) => (Outcome::Failure, Some(*e)),
         };
-        let now = self.clock.now_datetime_epoch();
+        let now = self.clock.now_datetime_epoch().epoch_us();
         let error = error.map(|e| match e.correlation_id() {
             Some(_) => e,
             None => match self.resolver.chain.new_uuid_v7(now / 1000) {
@@ -1962,7 +1968,7 @@ impl AsyncEngine {
             counterparty_id.map(str::to_owned),
             channel.as_str(),
         );
-        let now = self.clock.now_datetime_epoch();
+        let now = self.clock.now_datetime_epoch().epoch_us();
         let generation = self.resolver.generation();
         let p = match self.wire_cache.policies.get(&key, now) {
             Some(p) => p,
@@ -1996,7 +2002,7 @@ impl AsyncEngine {
         label: &str,
     ) -> CoreResult<Arc<EncryptionKey>> {
         let ports = self.wire_ports()?;
-        let now = self.clock.now_datetime_epoch();
+        let now = self.clock.now_datetime_epoch().epoch_us();
         let generation = self.resolver.generation();
         let not_found = || CryptoError::new(Reason::KeyNotFound);
         let vkey = (cp_id.to_owned(), label.to_owned());
@@ -2042,7 +2048,7 @@ impl AsyncEngine {
 
     async fn counterparty_by_id(&self, cp_id: &str) -> CoreResult<Counterparty> {
         let ports = self.wire_ports()?;
-        let now = self.clock.now_datetime_epoch();
+        let now = self.clock.now_datetime_epoch().epoch_us();
         let generation = self.resolver.generation();
         if let Some(cp) = self.wire_cache.by_id.get(&cp_id.to_owned(), now) {
             return Ok(cp);
@@ -2113,7 +2119,7 @@ impl AsyncEngine {
                 session_id: req.session_id.clone(),
                 stream_id: req.stream_id,
                 sequence: req.sequence,
-                sent_datetime_epoch: self.clock.now_datetime_epoch(),
+                sent_datetime_epoch: self.clock.now_datetime_epoch().epoch_us(),
             };
             let keys = ResolvedWireKeys { signer, recipient };
             Ok(self.core.seal_wire(&keys, &header, payload)?.to_json())
@@ -2140,7 +2146,7 @@ impl AsyncEngine {
                 None
             } else {
                 let key = (rx.org_id.clone(), h.sender_org_id.clone());
-                let now = self.clock.now_datetime_epoch();
+                let now = self.clock.now_datetime_epoch().epoch_us();
                 let generation = self.resolver.generation();
                 let cp = match self.wire_cache.by_partner_org.get(&key, now) {
                     Some(cp) => cp,
@@ -2178,7 +2184,7 @@ impl AsyncEngine {
                         h.signer_key_label.clone(),
                         h.signer_key_version,
                     );
-                    let now = self.clock.now_datetime_epoch();
+                    let now = self.clock.now_datetime_epoch().epoch_us();
                     let generation = self.resolver.generation();
                     match self.wire_cache.signature.get(&key, now) {
                         Some(k) => k,
@@ -2234,7 +2240,7 @@ impl AsyncEngine {
                     .map_err(|e| store(e.on_table(AppTable::WireSequenceState)))?,
                 None => None,
             };
-            let now = self.clock.now_datetime_epoch();
+            let now = self.clock.now_datetime_epoch().epoch_us();
             let window_us = u64::from(policy.replay_window_seconds).saturating_mul(1_000_000);
             let ctx = WireOpenContext {
                 receiver_org_id: rx.org_id.clone(),
@@ -2260,9 +2266,11 @@ impl AsyncEngine {
                         &h.sender_org_id,
                         h.channel,
                         id,
-                        now.max(h.sent_datetime_epoch)
-                            .saturating_add(window_us)
-                            .saturating_add(REPLAY_PURGE_MARGIN_US),
+                        crate::time::UtcMicros::from_epoch_us(
+                            now.max(h.sent_datetime_epoch)
+                                .saturating_add(window_us)
+                                .saturating_add(REPLAY_PURGE_MARGIN_US),
+                        ),
                     )
                     .await
                     .map_err(|e| store(e.on_table(AppTable::WireReplayGuard)))?
@@ -3187,7 +3195,7 @@ impl AsyncEngine {
     fn new_uuid_v7(&self) -> CoreResult<String> {
         self.resolver
             .chain
-            .new_uuid_v7(self.clock.now_datetime_epoch() / 1000)
+            .new_uuid_v7(self.clock.now_datetime_epoch().epoch_us() / 1000)
             .ok_or(CryptoError::new(Reason::ProviderFailure))
     }
 
@@ -3225,7 +3233,7 @@ impl AsyncEngine {
 
     /// A cached subject key; an expired one is removed, so its key material is dropped.
     fn cached_subject_key(&self, k: &SubjectCacheKey) -> Option<SubjectKey> {
-        let now = self.clock.now_datetime_epoch();
+        let now = self.clock.now_datetime_epoch().epoch_us();
         let mut cache = self.subject_cache();
         match cache.get(k) {
             Some(e) if now < e.expires_at_us => Some(e.key.clone()),
@@ -3252,7 +3260,7 @@ impl AsyncEngine {
         key: SubjectKey,
         still_valid: impl FnOnce() -> bool,
     ) {
-        let now = self.clock.now_datetime_epoch();
+        let now = self.clock.now_datetime_epoch().epoch_us();
         let ttl = self.resolver.ttl_for(&k.2);
         if ttl == 0 {
             return;
@@ -4293,8 +4301,8 @@ mod subject_cache {
 
     struct TestClock(AtomicU64);
     impl Clock for TestClock {
-        fn now_datetime_epoch(&self) -> u64 {
-            self.0.load(Ordering::SeqCst)
+        fn now_datetime_epoch(&self) -> crate::time::UtcMicros {
+            crate::time::UtcMicros::from_epoch_us(self.0.load(Ordering::SeqCst))
         }
     }
 

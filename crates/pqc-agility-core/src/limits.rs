@@ -33,6 +33,10 @@ pub const MAX_KEY_LABEL: usize = 200;
 pub const MAX_WIRE_ENVELOPE: usize = 16 * 1024 * 1024;
 /// A wire payload before encryption: 8 MiB (its Base64 form stays within the envelope limit).
 pub const MAX_WIRE_PAYLOAD: usize = 8 * 1024 * 1024;
+
+/// The longest freshness window a receiver may open messages with (one day, as the schema's
+/// `replay_window_seconds`); the shortest is one second.
+pub const MAX_WIRE_WINDOW_SECONDS: u32 = 86_400;
 /// A policy data pack as JSON text: 16 MiB.
 pub const MAX_POLICY_PACK: usize = 16 * 1024 * 1024;
 

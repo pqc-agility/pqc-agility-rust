@@ -539,7 +539,7 @@ impl ReplayGuardStore for MemoryStore {
         sender_org_id: &str,
         channel: Channel,
         message_id: &str,
-        expires_datetime_epoch: u64,
+        expires_datetime_epoch: crate::time::UtcMicros,
     ) -> StoreResult<bool> {
         let previous = self.inner().replay_ids.insert(
             (
@@ -547,7 +547,7 @@ impl ReplayGuardStore for MemoryStore {
                 channel.as_str(),
                 message_id.to_owned(),
             ),
-            expires_datetime_epoch,
+            expires_datetime_epoch.epoch_us(),
         );
         Ok(previous.is_none())
     }

@@ -94,7 +94,7 @@ impl Fixture for PgFixture {
                 &format!(
                     "INSERT INTO {APP}.customers_example (customer_id, org_id, data_subject_id, display_name, key_label, \
                      key_version, created_datetime, created_datetime_epoch) VALUES ($1::text::uuid, $2::text::uuid, \
-                     $3::text::uuid, 'conformance', 'conf-placeholder', 0, now() AT TIME ZONE 'UTC', 0)"
+                     $3::text::uuid, 'conformance', 'conf-placeholder', 0, now() AT TIME ZONE 'UTC', 100000000000000)"
                 ),
                 &[pk, &org_id, &data_subject_id],
             )

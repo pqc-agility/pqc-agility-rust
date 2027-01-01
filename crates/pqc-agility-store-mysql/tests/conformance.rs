@@ -96,7 +96,7 @@ impl Fixture for MySqlFixture {
                     format!(
                         "INSERT INTO {APP}.customers_example (customer_id, org_id, data_subject_id, display_name, key_label, \
                          key_version, created_datetime, created_datetime_epoch) VALUES (?, ?, ?, 'conformance', 'conf-placeholder', 0, \
-                         UTC_TIMESTAMP(6), 0)"
+                         UTC_TIMESTAMP(6), 100000000000000)"
                     ),
                     (pk, org_id, data_subject_id),
                 )

@@ -89,6 +89,7 @@ pub struct MySqlProvisioning {
     chain: Arc<ProviderChain>,
     secrets: Arc<dyn SecretKeyWriter>,
     config: ProvisioningConfig,
+    time_zone: Option<pqc_agility_core::retention::TimeZone>,
     /// `INSERT INTO t_history (...) SELECT ... FROM t WHERE pk = ?`, per tracked table.
     snapshots: Vec<(&'static str, String)>,
     /// Rows whose current state differs from their latest history snapshot, per tracked table.
@@ -99,6 +100,7 @@ impl std::fmt::Debug for MySqlProvisioning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MySqlProvisioning")
             .field("config", &self.config)
+            .field("time_zone", &self.time_zone.as_ref().map(|z| z.name()))
             .finish_non_exhaustive()
     }
 }
@@ -172,9 +174,27 @@ impl MySqlProvisioning {
             chain,
             secrets,
             config,
+            time_zone: None,
             snapshots,
             out_of_band,
         })
+    }
+
+    /// Reckons policy dates in `time_zone` (an IANA name, see [`TimeZone::parse`](pqc_agility_core::retention::TimeZone::parse)):
+    /// the profile assignments and algorithm dates that a new key version is checked against
+    /// use today's date there. Without it, today is the UTC date. Stored times stay UTC either way.
+    #[must_use]
+    pub fn with_time_zone(mut self, time_zone: pqc_agility_core::retention::TimeZone) -> Self {
+        self.time_zone = Some(time_zone);
+        self
+    }
+
+    /// Today's date for policy checks: in the configured time zone, else UTC.
+    fn policy_today(&self) -> String {
+        self.time_zone.as_ref().map_or_else(
+            || pqc_agility_core::retention::TimeZone::utc().today(),
+            pqc_agility_core::retention::TimeZone::today,
+        )
     }
 
     fn uuid(&self) -> ProvisioningResult<String> {
@@ -421,7 +441,7 @@ impl MySqlProvisioning {
             .transpose()?;
 
         if self.config.enforce_policy {
-            let today = time::now().date();
+            let today = self.policy_today();
             let snapshot = crate::policy::load_snapshot(&mut conn, &self.k)?;
             let ids = crate::policy::assigned_profiles(&mut conn, &self.k, org, &today)?;
             let profiles: Vec<_> = ids
@@ -2101,6 +2121,8 @@ impl MySqlProvisioning {
                 },
             )
             .collect::<ProvisioningResult<Vec<_>>>()?;
+        // The inventory window ends with the UTC date of the export's timestamp (not the
+        // configured time_zone): a zone behind UTC would leave out the newest observations.
         let today = timestamp.get(..10).unwrap_or_default();
         let (providers, inventory_rows_skipped) = self.provider_uses(&mut conn, today, "cbom")?;
         Ok(to_cyclonedx(

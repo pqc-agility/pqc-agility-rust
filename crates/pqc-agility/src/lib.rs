@@ -670,8 +670,9 @@ struct Deployment {
     key_ttl_by_label: Vec<(String, u64)>,
     accept_v1_subject_values: bool,
     audit_checkpoints: Value,
-    /// `time_zone`: the IANA zone in which calendar dates (erasure dates among them) are reckoned (none: UTC, with one
-    /// day of tolerance in the future-day refusal).
+    /// `time_zone`: the IANA zone in which calendar dates are reckoned, for erasure and for the
+    /// policy checks on new key versions (none: UTC, with one day of tolerance in the erasure
+    /// future-day refusal). Stored times stay UTC.
     time_zone: Option<pqc_agility_core::retention::TimeZone>,
     /// `erasure.allow_simulated_dates`: allows erasure as of a later date (tests only; off by
     /// default).
@@ -1021,6 +1022,11 @@ impl Deployment {
         only_keys(&erasure, "erasure", &["allow_simulated_dates"])?;
         let erasure_allow_simulated_dates = bool_field(&erasure, "allow_simulated_dates", false)
             .map_err(|_| Error::config("erasure.allow_simulated_dates must be true or false"))?;
+        if erasure_allow_simulated_dates && !development {
+            return Err(Error::config(
+                "erasure.allow_simulated_dates is refused in the production profile: it is for tests that move time forward",
+            ));
+        }
         let time_zone = cfg(opt_str(&c, "time_zone"))?
             .map(|name| {
                 pqc_agility_core::retention::TimeZone::parse(name)
@@ -1533,13 +1539,17 @@ impl Provisioning {
                 }
                 (None, _) => return Err(Error::config("secrets")),
             };
-            Self::Postgres(pg::provisioning::PgProvisioning::new(
+            let p = pg::provisioning::PgProvisioning::new(
                 pool,
                 &cfg.keys_schema,
                 chain,
                 writer,
                 settings,
-            )?)
+            )?;
+            Self::Postgres(match d.time_zone.clone() {
+                Some(zone) => p.with_time_zone(zone),
+                None => p,
+            })
         } else {
             use pqc_agility_store_mysql as my;
             let cfg = d.mysql_config()?;
@@ -1555,13 +1565,17 @@ impl Provisioning {
                 }
                 (None, _) => return Err(Error::config("secrets")),
             };
-            Self::MySql(my::provisioning::MySqlProvisioning::new(
+            let p = my::provisioning::MySqlProvisioning::new(
                 pool,
                 &cfg.keys_schema,
                 chain,
                 writer,
                 settings,
-            )?)
+            )?;
+            Self::MySql(match d.time_zone.clone() {
+                Some(zone) => p.with_time_zone(zone),
+                None => p,
+            })
         };
         d.warn_tls12("provisioning");
         Ok(inner)
@@ -2016,6 +2030,28 @@ mod secrets_tests {
         assert_eq!(
             (e.reason.as_str(), e.message.as_str()),
             ("invalid_config", "secrets is required to open an engine")
+        );
+    }
+
+    #[test]
+    fn simulated_dates_are_refused_in_production() {
+        let with = |profile: &str| {
+            WITHOUT_SECRETS
+                .replace(r#""production""#, &format!("{profile:?}"))
+                .replace(
+                    r#""service_name": "t","#,
+                    r#""service_name": "t", "erasure": {"allow_simulated_dates": true},"#,
+                )
+        };
+        let Err(e) = Deployment::parse(&with("production")) else {
+            panic!("production accepted simulated dates");
+        };
+        assert_eq!(e.reason, "invalid_config");
+        assert!(e.message.contains("production profile"), "{}", e.message);
+        assert!(
+            Deployment::parse(&with("development"))
+                .unwrap()
+                .erasure_allow_simulated_dates
         );
     }
 

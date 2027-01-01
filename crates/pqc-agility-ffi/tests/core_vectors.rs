@@ -798,6 +798,46 @@ fn wire_envelopes(r: &mut Recorder, keygen: &ProviderChain) {
             )
         };
         r.ok("open_wire", open(&recv, &env, json!({})));
+        // The window's edge: exactly 300 seconds after sending opens, one microsecond more is stale.
+        r.ok(
+            "open_wire",
+            open(
+                &recv,
+                &env,
+                json!({"now_datetime_epoch": now + 300_000_000}),
+            ),
+        );
+        r.err(
+            "open_wire",
+            open(
+                &recv,
+                &env,
+                json!({"now_datetime_epoch": now + 300_000_001}),
+            ),
+        );
+        // A receiver clock in milliseconds, and windows outside 1 second to 1 day, are refused.
+        r.err(
+            "open_wire",
+            open(&recv, &env, json!({"now_datetime_epoch": now / 1000})),
+        );
+        r.err("open_wire", open(&recv, &env, json!({"window_seconds": 0})));
+        r.err(
+            "open_wire",
+            open(&recv, &env, json!({"window_seconds": 86_401})),
+        );
+        // A send time in milliseconds is refused when sealing.
+        let mut ms_header = header.clone();
+        ms_header["sent_datetime_epoch"] = json!((now / 1000).to_string());
+        r.err(
+            "seal_wire",
+            json!({"keys_id": send, "header": ms_header, "payload_b64": b64(b"{}")}),
+        );
+        // The 0.1.0 field name is an unknown field.
+        let mut old: Value = serde_json::from_str(&env).unwrap();
+        let sent = old["sent_datetime_epoch"].take();
+        old.as_object_mut().unwrap().remove("sent_datetime_epoch");
+        old["timestamp_epoch_ms"] = sent;
+        r.err("parse_wire", json!({"envelope": old.to_string()}));
         r.err(
             "open_wire",
             open(&recv, &env, json!({"message_id_seen": true})),

@@ -209,7 +209,8 @@ pub(crate) fn fp_01(cx: &Ctx<'_>, p: &dyn FieldPolicyRepository) -> Outcome {
 
 fn rg_01(cx: &Ctx<'_>, r: &dyn ReplayGuardStore) -> Outcome {
     let (sender, id) = (cx.uuid()?, cx.uuid()?);
-    let later = now_us().saturating_add(60_000_000);
+    let later =
+        pqc_agility_core::time::UtcMicros::from_epoch_us(now_us().saturating_add(60_000_000));
     ensure(!st(r.seen(&sender, Channel::B2b, &id), "seen")?, || {
         "new id already seen".into()
     })?;
@@ -227,15 +228,23 @@ fn rg_01(cx: &Ctx<'_>, r: &dyn ReplayGuardStore) -> Outcome {
     // Seen does not depend on the expiry time.
     let old = cx.uuid()?;
     ensure(
-        st(r.record(&sender, Channel::B2b, &old, 1), "record")?
-            && st(r.seen(&sender, Channel::B2b, &old), "seen")?,
+        st(
+            r.record(
+                &sender,
+                Channel::B2b,
+                &old,
+                pqc_agility_core::time::UtcMicros::from_epoch_us(1),
+            ),
+            "record",
+        )? && st(r.seen(&sender, Channel::B2b, &old), "seen")?,
         || "an entry with a past expiry is not seen".into(),
     )
 }
 
 fn rg_02(cx: &Ctx<'_>, r: &dyn ReplayGuardStore) -> Outcome {
     let (a, b, id) = (cx.uuid()?, cx.uuid()?, cx.uuid()?);
-    let later = now_us().saturating_add(60_000_000);
+    let later =
+        pqc_agility_core::time::UtcMicros::from_epoch_us(now_us().saturating_add(60_000_000));
     let [c1, c2] = CHANNELS;
     st(r.record(&a, c1, &id, later), "record")?;
     ensure(
@@ -296,7 +305,8 @@ fn rg_04(cx: &Ctx<'_>, r: &dyn ReplayGuardStore) -> Outcome {
 fn rg_05(cx: &Ctx<'_>, r: &dyn ReplayGuardStore) -> Outcome {
     const WORKERS: usize = 8;
     let (sender, id, session) = (cx.uuid()?, cx.uuid()?, cx.uuid()?);
-    let later = now_us().saturating_add(60_000_000);
+    let later =
+        pqc_agility_core::time::UtcMicros::from_epoch_us(now_us().saturating_add(60_000_000));
     let results: Vec<(StoreOutcome, StoreOutcome)> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..WORKERS)
             .map(|_| {

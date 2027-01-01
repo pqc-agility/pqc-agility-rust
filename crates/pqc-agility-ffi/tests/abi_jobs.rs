@@ -191,7 +191,7 @@ fn insert_customer(db: Db, prefix: &str, customer: &str, org: &str, stored: &Val
                     "INSERT INTO app_service_example.customers_example (customer_id, org_id, \
                      display_name, email, email_ds, email_bi, key_label, key_version, \
                      created_datetime, created_datetime_epoch) VALUES ($1::text::uuid, \
-                     $2::text::uuid, 'Customer', $3, $4, $5, $6, $7, now(), 0)",
+                     $2::text::uuid, 'Customer', $3, $4, $5, $6, $7, now(), 100000000000000)",
                     &[
                         &customer,
                         &org,
@@ -217,7 +217,7 @@ fn insert_customer(db: Db, prefix: &str, customer: &str, org: &str, stored: &Val
                 "INSERT INTO app_service_example.customers_example (customer_id, org_id, \
                  display_name, email, email_ds, email_bi, key_label, key_version, \
                  created_datetime, created_datetime_epoch) VALUES (?, ?, 'Customer', ?, ?, ?, ?, \
-                 ?, NOW(6), 0)",
+                 ?, NOW(6), 100000000000000)",
                 (
                     customer,
                     org,
@@ -688,6 +688,15 @@ fn jobs(db: Db, host: &str, port: &str) {
     );
     let mut allowed = erasure_config.clone();
     allowed["erasure"] = json!({"allow_simulated_dates": true});
+    let mut production = allowed.clone();
+    production["profile"] = json!("production");
+    // Without the development secret store, which the production profile refuses first.
+    production.as_object_mut().unwrap().remove("secrets");
+    let e = open_err(pqca_erasure_open as Open, &production);
+    assert!(
+        e.contains("allow_simulated_dates is refused in the production profile"),
+        "{e}"
+    );
     let sim = open(pqca_erasure_open as Open, &allowed);
     let due = call(pqca_erasure_call, sim, "process_due", &simulated).unwrap();
     pqca_erasure_close(sim);

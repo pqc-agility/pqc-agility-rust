@@ -92,6 +92,7 @@ pub struct PgProvisioning {
     chain: Arc<ProviderChain>,
     secrets: Arc<dyn SecretKeyWriter>,
     config: ProvisioningConfig,
+    time_zone: Option<pqc_agility_core::retention::TimeZone>,
     /// `INSERT INTO t_history (...) SELECT ... FROM t WHERE pk = $7`, per tracked table.
     snapshots: Vec<(&'static str, String)>,
     /// Rows whose current state differs from their latest history snapshot, per tracked table.
@@ -102,6 +103,7 @@ impl std::fmt::Debug for PgProvisioning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PgProvisioning")
             .field("config", &self.config)
+            .field("time_zone", &self.time_zone.as_ref().map(|z| z.name()))
             .finish_non_exhaustive()
     }
 }
@@ -183,9 +185,27 @@ impl PgProvisioning {
             chain,
             secrets,
             config,
+            time_zone: None,
             snapshots,
             out_of_band,
         })
+    }
+
+    /// Reckons policy dates in `time_zone` (an IANA name, see [`TimeZone::parse`](pqc_agility_core::retention::TimeZone::parse)):
+    /// the profile assignments and algorithm dates that a new key version is checked against
+    /// use today's date there. Without it, today is the UTC date. Stored times stay UTC either way.
+    #[must_use]
+    pub fn with_time_zone(mut self, time_zone: pqc_agility_core::retention::TimeZone) -> Self {
+        self.time_zone = Some(time_zone);
+        self
+    }
+
+    /// Today's date for policy checks: in the configured time zone, else UTC.
+    fn policy_today(&self) -> String {
+        self.time_zone.as_ref().map_or_else(
+            || pqc_agility_core::retention::TimeZone::utc().today(),
+            pqc_agility_core::retention::TimeZone::today,
+        )
     }
 
     fn now_us() -> u64 {
@@ -435,9 +455,7 @@ impl PgProvisioning {
             .transpose()?;
 
         if self.config.enforce_policy {
-            let days = i64::try_from(Self::now_us() / 86_400_000_000).unwrap_or(0);
-            let today = pqc_agility_core::retention::add_days("1970-01-01", days)
-                .ok_or(ProvisioningError::Store(StoreError::data("date")))?;
+            let today = self.policy_today();
             let snapshot = crate::policy::load_snapshot(client, &self.k)?;
             let ids = crate::policy::assigned_profiles(client, &self.k, org, &today)?;
             let profiles: Vec<_> = ids
@@ -2186,6 +2204,8 @@ impl PgProvisioning {
                 })
             })
             .collect::<ProvisioningResult<Vec<_>>>()?;
+        // The inventory window ends with the UTC date of the export's timestamp (not the
+        // configured time_zone): a zone behind UTC would leave out the newest observations.
         let today = timestamp.get(..10).unwrap_or_default();
         let (providers, inventory_rows_skipped) = self.provider_uses(client, today, "cbom")?;
         Ok(to_cyclonedx(

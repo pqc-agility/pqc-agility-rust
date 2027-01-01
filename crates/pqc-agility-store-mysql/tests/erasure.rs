@@ -1154,7 +1154,7 @@ fn fixes_after_review(
             pool,
             "UPDATE security_keys.data_subject_legal_holds SET \
              released_datetime = IF(?, UTC_TIMESTAMP(6), NULL), \
-             released_datetime_epoch = IF(?, 1, NULL), \
+             released_datetime_epoch = IF(?, 100000000000000, NULL), \
              released_by_sm_memb_id = IF(?, placed_by_sm_memb_id, NULL) \
              WHERE legal_hold_id = ?",
             (closed, closed, closed, &jack_hold),
@@ -1186,7 +1186,7 @@ fn fixes_after_review(
             pool,
             "UPDATE security_keys.data_subject_legal_holds SET \
              released_datetime = IF(? IS NULL, NULL, UTC_TIMESTAMP(6)), \
-             released_datetime_epoch = IF(? IS NULL, NULL, 1), \
+             released_datetime_epoch = IF(? IS NULL, NULL, 100000000000000), \
              released_by_sm_memb_id = ?, release_ref = ? WHERE legal_hold_id = ?",
             (by, by, by, reference, &jack_hold),
         )
@@ -1271,30 +1271,25 @@ fn long_chain(svc: &MySqlErasureService, tamper: &MySqlPool, org: &str, subject:
     set_ref("LC-1");
     assert!(err.contains("was altered"), "{err}");
     assert_eq!(svc.verify_event_chain().unwrap(), report);
-    // An event written before 0.2.0 (epoch in milliseconds) is named as such, not as altered.
-    let epoch: u64 = tamper
-        .get_conn()
-        .unwrap()
+    // An epoch in milliseconds (as before 0.2.0) is refused by the schema's CHECK; the chain
+    // verifier names one anyway where a database lacks the CHECK (pqc-agility-core's
+    // time::chain_event_mismatch test).
+    let mut t = tamper.get_conn().unwrap();
+    let epoch: u64 = t
         .exec_first(
             "SELECT event_datetime_epoch FROM security_keys.data_subject_erasure_events WHERE erasure_event_id = ?",
             (last.as_str(),),
         )
         .unwrap()
         .unwrap();
-    let set_epoch = |e: u64| {
-        exec(
-            tamper,
+    let err = t
+        .exec_drop(
             "UPDATE security_keys.data_subject_erasure_events SET event_datetime_epoch = ? WHERE erasure_event_id = ?",
-            (e, last.as_str()),
+            (epoch / 1000, last.as_str()),
         )
-    };
-    assert_eq!(set_epoch(epoch / 1000), 1);
-    let err = svc.verify_event_chain().unwrap_err().to_string();
-    set_epoch(epoch);
-    assert!(
-        err.contains("before 0.2.0") && err.contains("new database"),
-        "{err}"
-    );
+        .unwrap_err()
+        .to_string();
+    assert!(err.to_lowercase().contains("constraint"), "{err}");
     assert_eq!(svc.verify_event_chain().unwrap(), report);
 }
 

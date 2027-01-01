@@ -221,7 +221,8 @@ fn times_do_not_depend_on_the_session_time_zone() {
     };
     let secrets = Arc::new(DevSecretStore::new(pool.clone(), "security_keys_dev").unwrap());
     let store = PgStore::with_pool(pool.clone(), &config, secrets).unwrap();
-    let expires_datetime_epoch: u64 = 1_900_000_000_123_456;
+    let expires_datetime_epoch =
+        pqc_agility_core::time::UtcMicros::from_epoch_us(1_900_000_000_123_456);
     assert!(
         store
             .record(ACTOR, Channel::Webhook, &id, expires_datetime_epoch)
