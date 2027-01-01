@@ -387,20 +387,26 @@ fn jobs(db: Db, host: &str, port: &str) {
         Value::String(s) => serde_json::from_str(&s).unwrap(),
         v => v,
     };
-    let tls12 = cbom["components"]
+    // One protocol entry per distinct offer: the signer's TLS 1.2 offer may be its own entry,
+    // beside the database's (a shared database may hold other services' offers too).
+    let connections: Vec<&str> = cbom["components"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["name"] == "TLS 1.2")
-        .unwrap_or_else(|| panic!("no TLS 1.2 entry"));
-    let connections = tls12["properties"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["name"] == "pqc-agility:connections")
-        .and_then(|p| p["value"].as_str())
-        .unwrap();
-    assert!(connections.contains("checkpoint_signer"), "{connections}");
+        .filter(|c| c["name"] == "TLS 1.2")
+        .filter_map(|c| {
+            c["properties"]
+                .as_array()?
+                .iter()
+                .find(|p| p["name"] == "pqc-agility:connections")
+                .and_then(|p| p["value"].as_str())
+        })
+        .collect();
+    assert!(!connections.is_empty(), "no TLS 1.2 entry");
+    assert!(
+        connections.iter().any(|c| c.contains("checkpoint_signer")),
+        "{connections:?}"
+    );
 
     let person = |n: u64, reference: &str| json!({"actor_id": uuid(n), "correlation_id": uuid(n + 100), "request_ref": reference});
     let (planner, approver) = (person(10, "CHG-1"), person(11, "CHG-1"));
