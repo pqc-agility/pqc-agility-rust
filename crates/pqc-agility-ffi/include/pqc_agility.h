@@ -13,7 +13,8 @@
  *     also the organization; the engine makes the file id): file_prefix_length, file_footer_length,
  *     seal_file_start, seal_file_chunk, seal_file_finish, open_file_start, open_file_chunk,
  *     file_chunk_location, file_chunks_for_range, verify_file_start, verify_file_chunk,
- *     verify_file_finish, file_close
+ *     verify_file_finish, file_close; read-only: providers (the provider serving each
+ *     algorithm the core serves)
  *   - provisioning: add_key_version, change_key_status, upsert_field_policy, assign_profile,
  *     evaluate_policy, list_actions, set_action_state, verify_audit_chain, export_cbom,
  *     register_counterparty, set_counterparty_status, import_counterparty_keys,
@@ -37,7 +38,7 @@
  *     primitives for native backends running auto): random_bytes, generate_key, digest, mac,
  *     mac_verify, encrypt, decrypt, kem_encapsulate, kem_decapsulate, sign, verify; and
  *     providers (read-only: {"providers": {algorithm: provider name}} for every algorithm the
- *     core serves, so a package can report its backend map; also on the engine handle)
+ *     core serves, so a package can report its backend map)
  *
  * Status codes: PQCA_OK; PQCA_ERROR (*error_json = {"reason", "message", "correlation_id"});
  * PQCA_INVALID_ARGUMENT (null pointer or text that is not UTF-8).

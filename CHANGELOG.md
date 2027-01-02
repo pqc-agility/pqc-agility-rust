@@ -31,6 +31,15 @@ says what to check when you update.
   algorithm the core serves, for the packages' `providers()`.
 - Example `backends` (framework-free): the settings and the map at startup.
 
+### Fixed
+
+- The aws-lc-rs provider reported `provider_failure` for input the caller got wrong: an ML-KEM
+  ciphertext of the wrong size, an ML-KEM public key failing the FIPS 203 encapsulation key
+  check (a coefficient above q), an X25519 low-order public key, and an ML-DSA context over
+  255 bytes. These are now `invalid_input`, as the RustCrypto and OpenSSL providers and the
+  Node.js native backend report them. Found by the new negative cross-checks between the Node.js
+  native backend and the core; the core operation vectors now include these edges.
+
 ## [0.2.0-beta.1] - 2027-01-01
 
 0.2.0 starts afresh: every stored time is in microseconds, and a 0.2.0 library needs a new

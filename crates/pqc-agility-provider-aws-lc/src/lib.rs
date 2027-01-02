@@ -204,6 +204,49 @@ fn hmac_algorithm(algorithm: &str) -> ProviderResult<hmac::Algorithm> {
     }
 }
 
+/// ML-KEM sizes in bytes: (the encapsulation key's vector, 384·k; the encapsulation key; the
+/// ciphertext). FIPS 203 Table 3.
+fn ml_kem_sizes(algorithm: &str) -> ProviderResult<(usize, usize, usize)> {
+    match algorithm {
+        "ML-KEM-768" => Ok((1152, 1184, 1088)),
+        "ML-KEM-1024" => Ok((1536, 1568, 1568)),
+        _ => Err(unsupported(algorithm)),
+    }
+}
+
+/// FIPS 203 Section 7.2, the encapsulation key check: the key has its length and every 12-bit
+/// coefficient of its vector is below q = 3329. aws-lc runs the same check inside
+/// `encapsulate` and reports only a failure; checking first reports the key as the caller's
+/// input, as the other providers and the native backends do.
+fn ml_kem_public_key(algorithm: &str, public_key: &[u8]) -> ProviderResult<()> {
+    let (t_len, ek_len, _) = ml_kem_sizes(algorithm)?;
+    let in_range = public_key.len() == ek_len
+        && public_key.get(..t_len).is_some_and(|t| {
+            t.chunks_exact(3).all(|c| match *c {
+                [b0, b1, b2] => {
+                    let (b0, b1, b2) = (u16::from(b0), u16::from(b1), u16::from(b2));
+                    (b0 | (b1 & 0x0f) << 8) < 3329 && (b1 >> 4 | b2 << 4) < 3329
+                }
+                _ => false,
+            })
+        });
+    if in_range {
+        Ok(())
+    } else {
+        Err(ProviderError::InvalidInput("KEM public key"))
+    }
+}
+
+/// FIPS 204 Section 5.2: a context of at most 255 bytes.
+fn ml_dsa_context(context: &[u8]) -> ProviderResult<()> {
+    if context.len() > 255 {
+        return Err(ProviderError::InvalidInput(
+            "ML-DSA context longer than 255 bytes",
+        ));
+    }
+    Ok(())
+}
+
 fn kem_algorithm(algorithm: &str) -> ProviderResult<&'static kem::Algorithm> {
     match algorithm {
         "ML-KEM-768" => Ok(&kem::ML_KEM_768),
@@ -553,14 +596,17 @@ impl CryptoProvider for AwsLcProvider {
         let (ciphertext, secret) = if algorithm == "X25519" {
             let eph = agreement::PrivateKey::generate(&X25519).map_err(crypto)?;
             let ct = eph.compute_public_key().map_err(crypto)?.as_ref().to_vec();
+            // With a fresh ephemeral key, agreement fails only on the peer's key: a wrong length
+            // or a low-order point (an all-zero shared secret, RFC 7748 Section 6.1).
             let z = agreement::agree(
                 &eph,
                 AgreementPublicKey::new(&X25519, public_key),
-                ProviderError::Crypto,
+                ProviderError::InvalidInput("X25519 public key"),
                 |z| Ok(Zeroizing::new(z.to_vec())),
             )?;
             (ct, z)
         } else {
+            ml_kem_public_key(algorithm, public_key)?;
             let ek = EncapsulationKey::new(kem_algorithm(algorithm)?, public_key)
                 .map_err(|_| ProviderError::InvalidInput("KEM public key"))?;
             let (ct, ss) = ek.encapsulate().map_err(crypto)?;
@@ -582,10 +628,14 @@ impl CryptoProvider for AwsLcProvider {
             Material::X25519(sk) => agreement::agree(
                 sk,
                 AgreementPublicKey::new(&X25519, ciphertext),
-                ProviderError::Crypto,
+                // The ciphertext is the peer's public key: wrong length or a low-order point.
+                ProviderError::InvalidInput("X25519 ciphertext"),
                 |z| Ok(Zeroizing::new(z.to_vec())),
             )?,
             Material::MlKem(dk, _) => {
+                if ciphertext.len() != ml_kem_sizes(algorithm)?.2 {
+                    return Err(ProviderError::InvalidInput("ML-KEM ciphertext length"));
+                }
                 let ss = dk
                     .decapsulate(Ciphertext::from(ciphertext))
                     .map_err(crypto)?;
@@ -615,6 +665,7 @@ impl CryptoProvider for AwsLcProvider {
                 Ok(kp.sign(message).as_ref().to_vec())
             }
             Material::MlDsa(kp) => {
+                ml_dsa_context(context)?;
                 let (_, _, sig_len) = mldsa(algorithm)?;
                 let mut sig = vec![0u8; sig_len];
                 let n = if context.is_empty() {

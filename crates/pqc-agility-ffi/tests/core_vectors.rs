@@ -264,6 +264,8 @@ impl CryptoProvider for Taped {
             ));
             return Ok(e);
         }
+        // A refused call recorded nothing: refuse the same public keys before replaying.
+        self.inner.kem_encapsulate(algorithm, public_key)?;
         let (a, pk, ct, ss) = self
             .tape
             .lock()
@@ -305,6 +307,11 @@ impl CryptoProvider for Taped {
                 sig.clone(),
             ));
             return Ok(sig);
+        }
+        // A refused call recorded nothing: the providers refuse a context over 255 bytes (FIPS
+        // 204 and 205) before signing, so the replay does too.
+        if context.len() > 255 {
+            return Err(ProviderError::InvalidInput("context longer than 255 bytes"));
         }
         let (a, rm, ctx, sig) = self
             .tape
@@ -472,6 +479,18 @@ impl Recorder {
 const CONFIG: &str = r#"{"config_version": 1, "profile": "development", "io": "native"}"#;
 const ORG: &str = "0190f1a2-0000-7000-8000-00000000000a";
 const ROW: &str = "0190f1a2-0000-7000-8000-000000000001";
+
+/// The bytes of a Base64 string (a `&str`, or a JSON string value).
+fn unb64(v: impl AsRef<str>) -> Vec<u8> {
+    B64.decode(v.as_ref()).unwrap()
+}
+
+/// `b` with the lowest bit of its last byte flipped.
+fn flipped(b: &[u8]) -> Vec<u8> {
+    let mut b = b.to_vec();
+    *b.last_mut().unwrap() ^= 1;
+    b
+}
 
 fn b64(b: &[u8]) -> String {
     B64.encode(b)
@@ -1035,7 +1054,40 @@ fn primitives(r: &mut Recorder, keygen: &ProviderChain) {
             "kem_decapsulate",
             json!({"algorithm": alg, "private_key_b64": sk, "ciphertext_b64": e["ciphertext_b64"]}),
         );
+        // Edges where implementations of the same standard differ: a tampered ciphertext of the
+        // right size is rejected implicitly (a deterministic secret, not an error); a ciphertext
+        // of the wrong size, and a public key failing the FIPS 203 input check (a coefficient
+        // above q) or of the wrong size, are refused as invalid_input.
+        let ct = unb64(e["ciphertext_b64"].as_str().unwrap());
+        r.ok(
+            "kem_decapsulate",
+            json!({"algorithm": alg, "private_key_b64": sk, "ciphertext_b64": b64(&flipped(&ct))}),
+        );
+        for wrong in [&ct[..ct.len() - 1], &[ct.as_slice(), &[0]].concat()[..]] {
+            r.err(
+                "kem_decapsulate",
+                json!({"algorithm": alg, "private_key_b64": sk, "ciphertext_b64": b64(wrong)}),
+            );
+        }
+        let pk_len = unb64(&pk).len();
+        r.err(
+            "kem_encapsulate",
+            json!({"algorithm": alg, "public_key_b64": b64(&vec![0xff; pk_len])}),
+        );
+        r.err(
+            "kem_encapsulate",
+            json!({"algorithm": alg, "public_key_b64": b64(&unb64(&pk)[1..])}),
+        );
     }
+    // X25519MLKEM768 with an all-zero X25519 part: a low-order point.
+    let (_, pk) = key(keygen, "X25519MLKEM768");
+    let mut low_order = unb64(&pk);
+    let n = low_order.len();
+    low_order[n - 32..].fill(0);
+    r.err(
+        "kem_encapsulate",
+        json!({"algorithm": "X25519MLKEM768", "public_key_b64": b64(&low_order)}),
+    );
     for alg in [
         "ML-DSA-65",
         "ML-DSA-87",
@@ -1060,6 +1112,25 @@ fn primitives(r: &mut Recorder, keygen: &ProviderChain) {
             "verify",
             json!({"algorithm": alg, "public_key_b64": pk, "message_b64": b64(b"another input"),
                    "signature_b64": s["signature_b64"]}),
+        );
+        // Tampered and cut signatures, a tampered public key, and a context over 255 bytes.
+        let sig = unb64(s["signature_b64"].as_str().unwrap());
+        for (public_key, signature) in [
+            (unb64(&pk), flipped(&sig)),
+            (unb64(&pk), sig[..sig.len() - 1].to_vec()),
+            (flipped(&unb64(&pk)), sig.clone()),
+        ] {
+            r.call(
+                "verify",
+                json!({"algorithm": alg, "public_key_b64": b64(&public_key), "message_b64": msg,
+                       "signature_b64": b64(&signature)}),
+            )
+            .ok();
+        }
+        r.err(
+            "sign",
+            json!({"algorithm": alg, "private_key_b64": sk, "message_b64": msg,
+                   "context_b64": b64(&[0; 256])}),
         );
     }
     r.ok("random_bytes", json!({"length": 32}));

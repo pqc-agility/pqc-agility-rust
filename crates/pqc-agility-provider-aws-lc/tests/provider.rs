@@ -650,3 +650,42 @@ fn validated_module_in_fips_mode() {
         })
     );
 }
+
+/// Input the caller got wrong is `InvalidInput`, never `Crypto` (which reads as the provider
+/// failing): the same reason the other providers and the native backends give.
+#[test]
+fn malformed_kem_and_signature_input_is_invalid_input() {
+    let invalid = |r: Result<(), ProviderError>| {
+        assert!(matches!(r, Err(ProviderError::InvalidInput(_))), "{r:?}")
+    };
+    for (alg, ek_len, ct_len) in [("ML-KEM-768", 1184, 1088), ("ML-KEM-1024", 1568, 1568)] {
+        let g = p().generate_key(alg).unwrap();
+        assert_eq!(g.public.len(), ek_len);
+        // FIPS 203 Section 7.2: a coefficient of 4095 (above q) fails the encapsulation key check.
+        invalid(p().kem_encapsulate(alg, &vec![0xff; ek_len]).map(|_| ()));
+        let mut one_high = g.public.clone();
+        one_high[0] = 0xff;
+        one_high[1] |= 0x0f;
+        invalid(p().kem_encapsulate(alg, &one_high).map(|_| ()));
+        assert!(p().kem_encapsulate(alg, &g.public).is_ok());
+        for n in [0, ct_len - 1, ct_len + 1] {
+            invalid(p().kem_decapsulate(alg, &g.handle, &vec![0; n]).map(|_| ()));
+        }
+        // A well-sized tampered ciphertext is rejected implicitly: a secret, not an error.
+        assert!(
+            p().kem_decapsulate(alg, &g.handle, &vec![0; ct_len])
+                .is_ok()
+        );
+    }
+    let x = p().generate_key("X25519").unwrap();
+    invalid(p().kem_encapsulate("X25519", &[0; 32]).map(|_| ()));
+    invalid(
+        p().kem_decapsulate("X25519", &x.handle, &[0; 32])
+            .map(|_| ()),
+    );
+    for alg in ["ML-DSA-65", "ML-DSA-87"] {
+        let g = p().generate_key(alg).unwrap();
+        invalid(p().sign(alg, &g.handle, b"m", &[0; 256]).map(|_| ()));
+        assert!(p().sign(alg, &g.handle, b"m", &[0; 255]).is_ok());
+    }
+}

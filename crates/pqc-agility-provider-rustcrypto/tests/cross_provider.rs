@@ -201,3 +201,72 @@ fn composites_across_providers() {
         );
     }
 }
+
+/// Both providers refuse the same malformed input, and with the same kind of error: input the
+/// caller got wrong is `InvalidInput`, never `Crypto`.
+#[test]
+fn malformed_input_is_refused_alike() {
+    use pqc_agility_core::provider::ProviderError;
+    let (aws, rc) = providers();
+    let kind = |r: Result<(), ProviderError>| match r {
+        Ok(()) => "accepted",
+        Err(ProviderError::InvalidInput(_)) => "invalid_input",
+        Err(ProviderError::Crypto) => "provider_failure",
+        Err(_) => "other",
+    };
+    let both: [(&str, &dyn CryptoProvider); 2] = [("aws-lc-rs", &aws), ("rustcrypto", &rc)];
+    for (alg, ek_len, ct_len) in [("ML-KEM-768", 1184, 1088), ("ML-KEM-1024", 1568, 1568)] {
+        let g = aws.generate_key(alg).unwrap();
+        for (name, p) in both {
+            let dk = transfer(&aws, p, &g.handle);
+            assert_eq!(
+                kind(p.kem_encapsulate(alg, &vec![0xff; ek_len]).map(|_| ())),
+                "invalid_input",
+                "{alg} {}",
+                name
+            );
+            assert_eq!(
+                kind(p.kem_encapsulate(alg, &g.public[1..]).map(|_| ())),
+                "invalid_input",
+                "{alg} {}",
+                name
+            );
+            for n in [0, ct_len - 1, ct_len + 1] {
+                assert_eq!(
+                    kind(p.kem_decapsulate(alg, &dk, &vec![0; n]).map(|_| ())),
+                    "invalid_input",
+                    "{alg} {n} {}",
+                    name
+                );
+            }
+        }
+    }
+    let x = aws.generate_key("X25519").unwrap();
+    for (name, p) in both {
+        let sk = transfer(&aws, p, &x.handle);
+        assert_eq!(
+            kind(p.kem_encapsulate("X25519", &[0; 32]).map(|_| ())),
+            "invalid_input",
+            "{}",
+            name
+        );
+        assert_eq!(
+            kind(p.kem_decapsulate("X25519", &sk, &[0; 32]).map(|_| ())),
+            "invalid_input",
+            "{}",
+            name
+        );
+    }
+    for alg in ["ML-DSA-65", "ML-DSA-87"] {
+        let g = aws.generate_key(alg).unwrap();
+        for (name, p) in both {
+            let sk = transfer(&aws, p, &g.handle);
+            assert_eq!(
+                kind(p.sign(alg, &sk, b"m", &[0; 256]).map(|_| ())),
+                "invalid_input",
+                "{alg} {}",
+                name
+            );
+        }
+    }
+}
