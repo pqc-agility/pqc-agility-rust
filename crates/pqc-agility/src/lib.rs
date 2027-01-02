@@ -37,6 +37,7 @@ use pqc_agility_core::provider::CryptoProvider;
 use pqc_agility_core::provisioning::{ProvisioningConfig, ProvisioningError, ProvisioningResult};
 use serde_json::Value;
 
+pub mod backends;
 pub mod erasure;
 pub mod rotation;
 
@@ -45,6 +46,7 @@ pub use pqc_agility_core::cbom::CbomOptions;
 pub use pqc_agility_core::checkpoint;
 
 mod checkpoints;
+pub use backends::{Backend, BackendMap};
 pub use checkpoints::{AuditCheckpoints, generate_checkpoint_key};
 pub use pqc_agility_core::crypto_core::{Binding, CryptoError, FieldContext, KeyStatus};
 pub use pqc_agility_core::engine::{
@@ -558,9 +560,11 @@ fn kv_path(v: &Value, key: &str) -> Result<Option<String>> {
     }
 }
 
-/// The `crypto` section: through the C ABI the backend is the Rust core.
+/// The `crypto` section. In Rust the core is the native backend; through the C ABI the language
+/// package serves `native` ([`backends`]).
 #[derive(Debug, Clone)]
 pub struct CryptoSettings {
+    backends: backends::BackendSettings,
     core_providers: Vec<String>,
     required_algorithms: Vec<String>,
     require_validated_module: bool,
@@ -582,28 +586,8 @@ impl CryptoSettings {
                 "require_validated_module",
             ],
         )?;
-        match cfg(opt_str(&crypto, "backend"))? {
-            None | Some("auto" | "core") => {}
-            Some("native") => {
-                return Err(Error::config(
-                    "crypto.backend native is provided by language packages, not by the C ABI",
-                ));
-            }
-            Some(other) => return Err(Error::config(format!("crypto.backend {other}"))),
-        }
-        let order = cfg(strings(&crypto, "provider_order"))?;
-        if !order.is_empty() && !order.iter().any(|p| p == "core") {
-            return Err(Error::config(
-                "crypto.provider_order without core cannot be served through the C ABI",
-            ));
-        }
-        if let Some(Value::Object(pins)) = crypto.get("algorithm_backends")
-            && let Some((alg, _)) = pins.iter().find(|(_, b)| b.as_str() != Some("core"))
-        {
-            return Err(Error::config(format!(
-                "crypto.algorithm_backends: {alg} is pinned to a backend the C ABI does not provide"
-            )));
-        }
+        let backends =
+            backends::BackendSettings::parse(&crypto, backends::env_backend().as_deref())?;
         let mut core_providers = cfg(strings(&crypto, "core_providers"))?;
         if crypto.get("core_providers").is_none() {
             core_providers = vec!["aws-lc".to_owned(), "rustcrypto".to_owned()];
@@ -613,10 +597,17 @@ impl CryptoSettings {
         }
 
         Ok(Self {
+            backends,
             core_providers,
             required_algorithms: cfg(strings(&crypto, "required_algorithms"))?,
             require_validated_module: cfg(bool_field(&crypto, "require_validated_module", false))?,
         })
+    }
+
+    /// Which backend and provider run each algorithm, over `chain` (this configuration's
+    /// [`Self::chain`]).
+    pub fn backend_map(&self, chain: &ProviderChain) -> Result<backends::BackendMap> {
+        backends::BackendMap::build(&self.backends, chain, self.require_validated_module)
     }
 
     /// The provider chain, with the startup capability check (Section 6.1).
@@ -644,6 +635,8 @@ impl CryptoSettings {
             });
         }
         let chain = ProviderChain::new(providers, self.require_validated_module);
+        // Fail closed on backend settings that cannot be served (Section 6.4).
+        self.backend_map(&chain)?;
         if !self.required_algorithms.is_empty() {
             let refs: Vec<&str> = self
                 .required_algorithms
@@ -662,6 +655,16 @@ impl CryptoSettings {
         }
         Ok(Arc::new(chain))
     }
+}
+
+/// Which backend and provider run each algorithm for a deployment configuration (the same for
+/// the engine, provisioning, erasure and a core built from it): reads only its `crypto` section.
+pub fn backend_map(config_json: &str) -> Result<BackendMap> {
+    let c: Value = serde_json::from_str(config_json)
+        .map_err(|_| Error::config("the configuration is not valid JSON"))?;
+    let settings = CryptoSettings::parse(&c)?;
+    let chain = settings.chain()?;
+    settings.backend_map(&chain)
 }
 
 /// A store adapter that implements the Mode C and wire ports (PostgreSQL and MySQL stores).

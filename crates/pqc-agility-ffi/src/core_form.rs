@@ -129,6 +129,8 @@ struct Verified {
 /// The core handle.
 pub struct CoreHandle {
     chain: Arc<ProviderChain>,
+    /// The core's part of the package's backend map, for the `providers` operation.
+    backend_map: pqca::BackendMap,
     core: CryptoCore,
     field_keys: Mutex<HashMap<String, KeySet>>,
     verified: Mutex<Verified>,
@@ -396,6 +398,7 @@ impl CoreHandle {
             None => settings.chain()?,
         };
         Ok(Self {
+            backend_map: settings.backend_map(&chain)?,
             core: CryptoCore::new(chain.clone()),
             chain,
             field_keys: Mutex::new(HashMap::new()),
@@ -837,6 +840,8 @@ impl CoreHandle {
 
     fn dispatch(&self, operation: &str, req: &Value) -> FfiResult<Zeroizing<String>> {
         let out = match operation {
+            // Read-only: the provider serving each algorithm the core serves.
+            "providers" => json!({ "providers": self.backend_map.providers_json() }).to_string(),
             "import_field_keys" => json!({ "keys_id": self.import_field_keys(req)? }).to_string(),
             "import_wire_keys" => json!({ "keys_id": self.import_wire_keys(req)? }).to_string(),
             "parse_wire" => json!({ "header": header_json(&envelope(req)?.header) }).to_string(),
@@ -1111,6 +1116,39 @@ mod tests {
             a.extend(b);
         }
         v
+    }
+
+    /// Through the C ABI the package serves `native`: a `native` that arrives is refused, the
+    /// rest of the shared rules apply, and `providers` names the core's provider per algorithm.
+    #[test]
+    fn backend_settings_through_the_c_abi() {
+        pqca::backends::serve_through_c_abi();
+        let open = |crypto: &str| {
+            CoreHandle::open(&format!(
+                r#"{{"config_version": 1, "profile": "development", "crypto": {crypto}}}"#
+            ))
+        };
+        let e = open(r#"{"backend": "native"}"#).unwrap_err();
+        assert!(
+            e.message.starts_with(
+                "crypto.backend native: the language package runs every algorithm in the core"
+            ),
+            "{e:?}"
+        );
+        let e = open(r#"{"algorithm_backends": {"ML-DSA-65": "native"}}"#).unwrap_err();
+        assert_eq!(
+            e.message,
+            "crypto.algorithm_backends: ML-DSA-65 is pinned to native, which cannot serve it: the language package runs every algorithm in the core"
+        );
+        let e = open(r#"{"backend": "fast"}"#).unwrap_err();
+        assert_eq!(e.message, "crypto.backend must be core, native, or auto");
+        // auto, native first: nothing is native through the C ABI, so the core serves all.
+        let core = open(r#"{"backend": "auto", "provider_order": ["native", "core"]}"#).unwrap();
+        let p = call(&core, "providers", &json!({})).unwrap();
+        assert_eq!(p["providers"]["ML-DSA-65"], "aws-lc-rs");
+        assert_eq!(p["providers"]["KMAC256"], "rustcrypto");
+        assert!(p["providers"].get("X-WING").is_none());
+        assert!(call(&core, "providers", &json!({"x": 1})).is_err());
     }
 
     #[test]

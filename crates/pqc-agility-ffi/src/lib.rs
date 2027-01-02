@@ -255,6 +255,7 @@ pub mod operations {
         "kem_decapsulate",
         "sign",
         "verify",
+        "providers",
     ];
 
     /// The request fields each operation reads, by handle kind. A request with any other field is
@@ -760,6 +761,7 @@ pub mod operations {
                 "context_b64",
             ],
         ),
+        ("providers", &[]),
     ];
 
     /// The request fields `operation` of a handle kind (`engine`, `provisioning`, `erasure`,
@@ -1766,6 +1768,8 @@ mod tests {
 
     #[test]
     fn configuration_is_checked_before_connecting() {
+        // As pqca_engine_open does: the backend settings are the package's.
+        pqca::backends::serve_through_c_abi();
         assert_eq!(err(EngineHandle::open("not json")).reason, "invalid_config");
         // A valid configuration reaches the connection step: the missing environment is reported
         // as the caller's input to fix.
@@ -1825,11 +1829,11 @@ mod tests {
         );
         refused(
             &|c| c["crypto"] = json!({"backend": "native"}),
-            "language packages",
+            "the language package runs every algorithm in the core",
         );
         refused(
-            &|c| c["crypto"] = json!({"provider_order": ["native"]}),
-            "provider_order",
+            &|c| c["crypto"] = json!({"backend": "auto", "provider_order": ["native"]}),
+            "provider_order without core",
         );
         refused(
             &|c| c["crypto"] = json!({"algorithm_backends": {"ML-DSA-65": "native"}}),

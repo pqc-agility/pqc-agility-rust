@@ -294,6 +294,9 @@ fn open_with(
     open: impl FnOnce(&str) -> Result<Service, FfiError>,
 ) -> c_int {
     clear(error_json);
+    // The backend settings are the language package's: it serves `native` and reads
+    // PQCA_CRYPTO_BACKEND (Blueprint Section 6.4).
+    pqca::backends::serve_through_c_abi();
     guarded(error_json, || {
         if out.is_null() {
             return invalid_argument(error_json, "out");

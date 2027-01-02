@@ -7,6 +7,30 @@ says what to check when you update.
 
 ## [Unreleased]
 
+### Changed
+
+- **The backend settings are the same in every language** (Blueprint Section 6.4, vectors
+  `backend-map-v1`). `crypto.backend`, `crypto.provider_order` and `crypto.algorithm_backends`,
+  with `PQCA_CRYPTO_BACKEND` overriding the backend, are checked with the same rules and messages
+  as the language packages. In a Rust application the core is the native backend: `native` is
+  accepted and served by the core's providers (`crypto.core_providers`), with one line on
+  standard error saying so. Before, `native` was refused with a message about the C ABI.
+  What to check: a configuration with `provider_order` containing a name twice, a pin of an
+  algorithm outside the registry, or a pin to a backend that cannot serve it now refuses to
+  start, naming the algorithm.
+- **Through the C ABI** the language package serves `native` and reads `PQCA_CRYPTO_BACKEND`;
+  the core no longer reads that variable there. `crypto.backend native`, a pin to `native`, and
+  `auto` without `core` are refused with "the language package runs every algorithm in the
+  core".
+
+### Added
+
+- `pqc_agility::backend_map(config_json)` and `CryptoSettings::backend_map(&chain)`: the backend
+  (`core` or `none`) and the provider (for example `aws-lc-rs`) of every registry algorithm.
+- The core handle's read-only operation `providers`: the provider serving each algorithm the
+  core serves, for the packages' `providers()`.
+- Example `backends` (framework-free): the settings and the map at startup.
+
 ## [0.2.0-beta.1] - 2027-01-01
 
 0.2.0 starts afresh: every stored time is in microseconds, and a 0.2.0 library needs a new
