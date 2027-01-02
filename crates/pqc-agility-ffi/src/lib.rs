@@ -171,6 +171,7 @@ pub mod operations {
         "verify_file_chunk",
         "verify_file_finish",
         "file_close",
+        "providers",
     ];
     /// The provisioning handle.
     pub const PROVISIONING: &[&str] = &[
@@ -389,6 +390,7 @@ pub mod operations {
         ),
         ("verify_file_finish", &["file_state_id", "footer_b64"]),
         ("file_close", &["file_state_id"]),
+        ("providers", &[]),
     ];
     pub(crate) const PROVISIONING_FIELDS: &[(&str, &[&str])] = &[
         (
@@ -1134,6 +1136,8 @@ fn cfg<T>(r: FfiResult<T>) -> FfiResult<T> {
 /// The runtime handle: the blocking engine of one service.
 pub struct EngineHandle {
     engine: Engine,
+    /// The engine's backend map, for the `providers` operation.
+    backend_map: pqca::BackendMap,
     /// The configuration, to bind rotation layouts (it holds no secrets).
     config: String,
     targets: rotation::Targets,
@@ -1154,6 +1158,7 @@ impl EngineHandle {
         use pqca::FromConfig as _;
         Ok(Self {
             engine: Engine::from_config(config_json)?,
+            backend_map: pqca::backend_map(config_json)?,
             config: config_json.to_owned(),
             targets: rotation::Targets::default(),
             files: files::FileTable::default(),
@@ -1175,6 +1180,8 @@ impl EngineHandle {
 
     fn dispatch(&self, operation: &str, req: &Value) -> FfiResult<Zeroizing<String>> {
         let out = match operation {
+            // Read-only: the provider serving each algorithm the core serves.
+            "providers" => json!({ "providers": self.backend_map.providers_json() }).to_string(),
             "protect_field" => {
                 let ctx = field_context(req)?;
                 let plaintext = Zeroizing::new(

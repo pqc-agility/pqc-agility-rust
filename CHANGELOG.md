@@ -27,8 +27,8 @@ says what to check when you update.
 
 - `pqc_agility::backend_map(config_json)` and `CryptoSettings::backend_map(&chain)`: the backend
   (`core` or `none`) and the provider (for example `aws-lc-rs`) of every registry algorithm.
-- The core handle's read-only operation `providers`: the provider serving each algorithm the
-  core serves, for the packages' `providers()`.
+- The read-only operation `providers` on the core and engine handles: the provider serving each
+  algorithm the core serves, for the packages' `providers()`.
 - Example `backends` (framework-free): the settings and the map at startup.
 
 ## [0.2.0-beta.1] - 2027-01-01

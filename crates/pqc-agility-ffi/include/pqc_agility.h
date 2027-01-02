@@ -37,7 +37,7 @@
  *     primitives for native backends running auto): random_bytes, generate_key, digest, mac,
  *     mac_verify, encrypt, decrypt, kem_encapsulate, kem_decapsulate, sign, verify; and
  *     providers (read-only: {"providers": {algorithm: provider name}} for every algorithm the
- *     core serves, so a package can report its backend map)
+ *     core serves, so a package can report its backend map; also on the engine handle)
  *
  * Status codes: PQCA_OK; PQCA_ERROR (*error_json = {"reason", "message", "correlation_id"});
  * PQCA_INVALID_ARGUMENT (null pointer or text that is not UTF-8).
